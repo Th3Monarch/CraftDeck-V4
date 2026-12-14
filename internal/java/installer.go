@@ -1,0 +1,349 @@
+package java
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"minecraft-server-manager/internal/model"
+)
+
+const adoptiumUserAgent = "CraftDeck/4.0 (https://github.com/Th3Monarch/Local-Minecraft-Installer)"
+
+type adoptiumAsset struct {
+	Binary struct {
+		Package struct {
+			Name     string `json:"name"`
+			Link     string `json:"link"`
+			Checksum string `json:"checksum"`
+			Size     int64  `json:"size"`
+		} `json:"package"`
+	} `json:"binary"`
+	Version struct {
+		Semver string `json:"semver"`
+	} `json:"version"`
+}
+
+// ManagedRuntimesDir returns %APPDATA%/MinecraftServerManager/runtimes.
+func ManagedRuntimesDir() (string, error) {
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			return "", err
+		}
+		cfgDir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(cfgDir, "MinecraftServerManager", "runtimes"), nil
+}
+
+// ProgressCallback receives progress updates during portable JRE installation.
+type ProgressCallback func(model.DownloadProgress)
+
+// InstallPortableJRE downloads and extracts an Eclipse Temurin JRE from Adoptium API v3
+// into %APPDATA%/MinecraftServerManager/runtimes/temurin-<major> without admin privileges.
+func InstallPortableJRE(ctx context.Context, major int, onProgress ProgressCallback) (model.JavaInstallation, error) {
+	if major != 8 && major != 17 && major != 21 && major != 25 {
+		return model.JavaInstallation{}, fmt.Errorf("versión de Java portable no soportada: %d (usa 8, 17, 21 o 25)", major)
+	}
+
+	runtimesRoot, err := ManagedRuntimesDir()
+	if err != nil {
+		return model.JavaInstallation{}, err
+	}
+	return installPortableJREInto(ctx, major, runtimesRoot, "", onProgress)
+}
+
+func installPortableJREInto(ctx context.Context, major int, runtimesRoot, customAPIURL string, onProgress ProgressCallback) (model.JavaInstallation, error) {
+	if onProgress != nil {
+		onProgress(model.DownloadProgress{
+			Phase:    "downloading",
+			Message:  fmt.Sprintf("Consultando Adoptium Temurin JRE %d...", major),
+			Progress: 0,
+		})
+	}
+
+	apiURL := customAPIURL
+	if apiURL == "" {
+		osName := "windows"
+		if runtime.GOOS == "linux" {
+			osName = "linux"
+		} else if runtime.GOOS == "darwin" {
+			osName = "mac"
+		}
+		arch := "x64"
+		if runtime.GOARCH == "arm64" {
+			arch = "aarch64"
+		}
+		apiURL = fmt.Sprintf("https://api.adoptium.net/v3/assets/latest/%d/hotspot?os=%s&architecture=%s&image_type=jre", major, osName, arch)
+	}
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second},
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return model.JavaInstallation{}, err
+	}
+	req.Header.Set("User-Agent", adoptiumUserAgent)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return model.JavaInstallation{}, fmt.Errorf("error consultando Adoptium API: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return model.JavaInstallation{}, fmt.Errorf("Adoptium API respondió HTTP %d", resp.StatusCode)
+	}
+
+	var assets []adoptiumAsset
+	if err := json.NewDecoder(resp.Body).Decode(&assets); err != nil {
+		return model.JavaInstallation{}, fmt.Errorf("respuesta Adoptium inválida: %w", err)
+	}
+	if len(assets) == 0 || assets[0].Binary.Package.Link == "" {
+		return model.JavaInstallation{}, fmt.Errorf("no se encontró paquete JRE %d para tu sistema", major)
+	}
+
+	pkg := assets[0].Binary.Package
+	if err := os.MkdirAll(runtimesRoot, 0o755); err != nil {
+		return model.JavaInstallation{}, err
+	}
+
+	zipPath := filepath.Join(runtimesRoot, fmt.Sprintf("temurin-%d.zip.part", major))
+	defer os.Remove(zipPath)
+
+	if err := downloadAndVerifySHA256(ctx, httpClient, pkg.Link, zipPath, pkg.Checksum, major, onProgress); err != nil {
+		return model.JavaInstallation{}, err
+	}
+
+	targetDir := filepath.Join(runtimesRoot, fmt.Sprintf("temurin-%d", major))
+	_ = os.RemoveAll(targetDir)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return model.JavaInstallation{}, err
+	}
+
+	if onProgress != nil {
+		onProgress(model.DownloadProgress{
+			Phase:    "installing",
+			Message:  fmt.Sprintf("Extrayendo Java %d portable...", major),
+			Progress: -1,
+		})
+	}
+
+	if err := extractZipSafe(zipPath, targetDir); err != nil {
+		_ = os.RemoveAll(targetDir)
+		return model.JavaInstallation{}, err
+	}
+
+	javaBin := findJavaBinaryInDir(targetDir)
+	if javaBin == "" {
+		return model.JavaInstallation{}, errors.New("se extrajo el paquete pero no se encontró bin/java.exe")
+	}
+
+	inst, ok := ProbeBinary(javaBin)
+	if !ok {
+		inst = model.JavaInstallation{
+			Path:         javaBin,
+			Version:      assets[0].Version.Semver,
+			MajorVersion: major,
+			Vendor:       "Eclipse Temurin (Portable)",
+		}
+	}
+	inst.IsManaged = true
+
+	if onProgress != nil {
+		onProgress(model.DownloadProgress{
+			Phase:    "done",
+			Message:  fmt.Sprintf("Java %d portable instalado correctamente.", inst.MajorVersion),
+			Progress: 1.0,
+		})
+	}
+
+	return inst, nil
+}
+
+// RemovePortableJRE deletes a managed portable JRE directory.
+func RemovePortableJRE(major int) error {
+	root, err := ManagedRuntimesDir()
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(root, fmt.Sprintf("temurin-%d", major))
+	if _, err := os.Stat(target); err != nil {
+		return errors.New("ese runtime portable no está instalado")
+	}
+	return os.RemoveAll(target)
+}
+
+func downloadAndVerifySHA256(ctx context.Context, client *http.Client, url, destPath, expectedSHA256 string, major int, onProgress ProgressCallback) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", adoptiumUserAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("error descargando Java %d: %w", major, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("error HTTP %d descargando Java %d", resp.StatusCode, major)
+	}
+
+	out, err := os.Create(destPath)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	hasher := sha256.New()
+	writer := io.MultiWriter(out, hasher)
+	total := resp.ContentLength
+	var downloaded int64
+	buf := make([]byte, 32*1024)
+	started := time.Now()
+	lastEmit := time.Time{}
+
+	for {
+		if ctx.Err() != nil {
+			return context.Canceled
+		}
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := writer.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			downloaded += int64(n)
+			now := time.Now()
+			if onProgress != nil && (now.Sub(lastEmit) >= 120*time.Millisecond || rerr == io.EOF) {
+				lastEmit = now
+				elapsed := now.Sub(started).Seconds()
+				speed := 0.0
+				if elapsed > 0.05 {
+					speed = float64(downloaded) / elapsed
+				}
+				prog := -1.0
+				if total > 0 {
+					prog = float64(downloaded) / float64(total)
+					if prog > 1 {
+						prog = 1
+					}
+				}
+				onProgress(model.DownloadProgress{
+					Phase:      "downloading",
+					Message:    fmt.Sprintf("Descargando Java %d (Eclipse Temurin)...", major),
+					Progress:   prog,
+					Downloaded: downloaded,
+					Total:      total,
+					SpeedBps:   speed,
+				})
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+
+	if expectedSHA256 != "" {
+		if onProgress != nil {
+			onProgress(model.DownloadProgress{
+				Phase:    "verifying",
+				Message:  "Verificando integridad SHA-256...",
+				Progress: 1.0,
+			})
+		}
+		got := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(got, expectedSHA256) {
+			return fmt.Errorf("checksum SHA-256 inválido para Java %d", major)
+		}
+	}
+	return nil
+}
+
+// extractZipSafe extracts a ZIP into destDir with strict Zip-Slip protection.
+func extractZipSafe(zipPath, destDir string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	prefix := absDest + string(os.PathSeparator)
+
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, "..") {
+			return fmt.Errorf("ruta insegura en ZIP (Zip Slip bloqueado): %s", f.Name)
+		}
+		target := filepath.Join(absDest, filepath.FromSlash(f.Name))
+		cleanTarget, err := filepath.Abs(target)
+		if err != nil || (!strings.HasPrefix(cleanTarget, prefix) && cleanTarget != absDest) {
+			return fmt.Errorf("ruta fuera de destino bloqueada: %s", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(cleanTarget, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(cleanTarget), 0o755); err != nil {
+			return err
+		}
+		src, err := f.Open()
+		if err != nil {
+			return err
+		}
+		dst, err := os.OpenFile(cleanTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
+		if err != nil {
+			_ = src.Close()
+			return err
+		}
+		_, copyErr := io.Copy(dst, src)
+		_ = src.Close()
+		_ = dst.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+	}
+	return nil
+}
+
+func findJavaBinaryInDir(root string) string {
+	exeName := "java"
+	if runtime.GOOS == "windows" {
+		exeName = "java.exe"
+	}
+	var found string
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return nil
+		}
+		if !d.IsDir() && strings.EqualFold(d.Name(), exeName) && strings.EqualFold(filepath.Base(filepath.Dir(path)), "bin") {
+			found = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}

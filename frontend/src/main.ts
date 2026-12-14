@@ -1,0 +1,668 @@
+import './styles/app.css';
+
+import {
+  BrowseDirectory,
+  CheckAppUpdate,
+  DeleteServer,
+  DetectJavaInstallations,
+  GetAllStatuses,
+  GetAppSettings,
+  GetConsoleHistory,
+  GetSystemInfo,
+  ImportServer,
+  InstallPortableJava,
+  ListServers,
+  OpenExternalURL,
+  OpenServerFolder,
+  RestartServer,
+  StartServer,
+  StopServer,
+  UpdateServerConfig,
+} from '../wailsjs/go/main/App';
+import { model } from '../wailsjs/go/models';
+import { EventsOn } from '../wailsjs/runtime/runtime';
+import { mountAddonsTab } from './components/addonsTab';
+import { mountConfigTab } from './components/configTab';
+import { ConsoleTabHandle, MetricHistory, mountConsoleTab } from './components/consoleTab';
+import { renderHomeView } from './components/homeView';
+import { mountNetworkAutoTab, NetworkTabHandle } from './components/networkAutoTab';
+import { mountPlayersTab } from './components/playersTab';
+import { openSettingsModal } from './components/settingsModal';
+import { renderSidebar } from './components/sidebar';
+import { showConfirmDialog, showPromptDialog, showToast, ToastType } from './components/toast';
+import { openCreateWizard } from './components/wizard';
+import { mountWorldsFilesTab } from './components/worldsFilesTab';
+import { setLanguage, t } from './i18n';
+import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta } from './utils/dom';
+import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS, UIIconName } from './utils/icons';
+
+type ActiveTab = 'console' | 'addons' | 'worlds' | 'players' | 'network' | 'config';
+
+interface ConsoleEventPayload {
+  serverId: string;
+  lines: model.ConsoleLine[];
+}
+
+const MAX_METRIC_SAMPLES = 28;
+
+const state = {
+  servers: [] as model.ServerInstance[],
+  statuses: {} as Record<string, model.ServerStatus>,
+  metrics: {} as Record<string, MetricHistory>,
+  javaList: [] as model.JavaInstallation[],
+  settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.0.0', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  appUpdate: null as model.AppUpdateInfo | null,
+  selectedId: null as string | null,
+  activeTab: 'console' as ActiveTab,
+  pendingAddonSearch: '',
+  consoleHandle: null as ConsoleTabHandle | null,
+  networkHandle: null as NetworkTabHandle | null,
+};
+
+let sidebarEl: HTMLElement;
+let workspaceEl: HTMLElement;
+let headerControlsEl: HTMLElement | null = null;
+let tabBodyEl: HTMLElement | null = null;
+
+function getSelectedServer(): model.ServerInstance | null {
+  if (!state.selectedId) return null;
+  return state.servers.find((s) => s.id === state.selectedId) || null;
+}
+
+function getStatusFor(id: string, allocMB = 2048): model.ServerStatus {
+  return (
+    state.statuses[id] ||
+    new model.ServerStatus({
+      serverId: id,
+      running: false,
+      stopping: false,
+      pid: 0,
+      uptimeSec: 0,
+      uptimeDisplay: '-',
+      cpuPercent: 0,
+      memoryUsedMB: 0,
+      memoryAllocMB: allocMB,
+      players: [],
+      playerCount: 0,
+      exitMessage: '',
+    })
+  );
+}
+
+function getMetricHistory(id: string): MetricHistory {
+  if (!state.metrics[id]) {
+    state.metrics[id] = { ram: [0, 0], cpu: [0, 0] };
+  }
+  return state.metrics[id];
+}
+
+function pushMetricSample(st: model.ServerStatus) {
+  const h = getMetricHistory(st.serverId);
+  if (!st.running) {
+    h.ram = [0, 0];
+    h.cpu = [0, 0];
+    return;
+  }
+  h.ram.push(st.memoryUsedMB || 0);
+  h.cpu.push(st.cpuPercent || 0);
+  if (h.ram.length > MAX_METRIC_SAMPLES) h.ram.shift();
+  if (h.cpu.length > MAX_METRIC_SAMPLES) h.cpu.shift();
+}
+
+function redrawSidebar() {
+  renderSidebar(sidebarEl, state.servers, state.statuses, state.selectedId, state.javaList, state.sysInfo, {
+    onGoHome: () => {
+      if (state.selectedId === null) return;
+      state.selectedId = null;
+      redrawSidebar();
+      renderWorkspace();
+    },
+    onSelect: (id) => {
+      if (state.selectedId === id) return;
+      state.selectedId = id;
+      state.activeTab = 'console';
+      redrawSidebar();
+      renderWorkspace();
+    },
+    onNewServer: handleNewServer,
+    onImportServer: handleImportServer,
+    onOpenSettings: () => {
+      openSettingsModal(
+        state.settings,
+        state.javaList,
+        state.sysInfo.appVersion || '4.0.0',
+        (next) => {
+          state.settings = next;
+          redrawSidebar();
+          renderWorkspace();
+        },
+        (nextJdks) => {
+          state.javaList = nextJdks;
+          redrawSidebar();
+        },
+      );
+    },
+  });
+}
+
+function handleNewServer() {
+  openCreateWizard(state.sysInfo, async (created) => {
+    state.servers.push(created);
+    state.javaList = (await DetectJavaInstallations().catch(() => state.javaList)) || state.javaList;
+    state.selectedId = created.id;
+    state.activeTab = 'console';
+    redrawSidebar();
+    renderWorkspace();
+  });
+}
+
+async function handleImportServer() {
+  try {
+    const dir = await BrowseDirectory(t('header.importDialogTitle'), state.sysInfo.defaultBaseDir);
+    if (!dir) return;
+    const baseName = dir.split(/[\\/]/).filter(Boolean).pop() || t('header.importDefaultName');
+    const promptRes = await showPromptDialog({
+      title: t('header.importModalTitle'),
+      label: t('header.importNameLabel'),
+      initialValue: baseName,
+      confirmText: t('nav.import'),
+    });
+    if (!promptRes) return;
+    const imported = await ImportServer(promptRes.value, dir);
+    state.servers.push(imported);
+    state.selectedId = imported.id;
+    state.activeTab = 'console';
+    showToast(t('header.importSuccess', { name: imported.name }), 'success');
+    redrawSidebar();
+    renderWorkspace();
+  } catch (err) {
+    showToast(errorMessage(err), 'error', 5000);
+  }
+}
+
+function openQuickIconModal(inst: model.ServerInstance) {
+  const backdrop = el('div', { className: 'modal-backdrop' });
+  let chosen = inst.icon || defaultIconForType(inst.type);
+
+  const grid = el('div', { className: 'icon-picker-grid' });
+  const btns = new Map<string, HTMLButtonElement>();
+  for (const ic of SERVER_ICONS) {
+    const b = el(
+      'button',
+      { className: `icon-choice${ic.key === chosen ? ' active' : ''}` },
+      createServerEmblem(ic.key, inst.type, 36),
+      el('span', {}, t(`icons.${ic.key}`)),
+    ) as HTMLButtonElement;
+    b.addEventListener('click', () => {
+      chosen = ic.key;
+      btns.forEach((btn, k) => btn.classList.toggle('active', k === ic.key));
+    });
+    btns.set(ic.key, b);
+    grid.appendChild(b);
+  }
+
+  const close = () => backdrop.remove();
+  const cancelBtn = el('button', { className: 'btn btn-ghost' }, t('common.cancel'));
+  cancelBtn.addEventListener('click', close);
+
+  const saveBtn = el('button', { className: 'btn btn-primary' }, t('header.applyIcon'));
+  saveBtn.addEventListener('click', async () => {
+    try {
+      const updated = await UpdateServerConfig(new model.ServerInstance({ ...inst, icon: chosen }));
+      const idx = state.servers.findIndex((s) => s.id === updated.id);
+      if (idx >= 0) state.servers[idx] = updated;
+      showToast(t('header.iconUpdated'), 'success');
+      close();
+      redrawSidebar();
+      renderWorkspace();
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  });
+
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+
+  const modal = el(
+    'div',
+    { className: 'modal modal-sm' },
+    el('div', { className: 'modal-header' }, el('h3', {}, t('header.changeIconTitle', { name: inst.name }))),
+    el('div', { className: 'modal-body' }, grid),
+    el('div', { className: 'modal-footer' }, cancelBtn, saveBtn),
+  );
+  backdrop.appendChild(modal);
+  document.body.appendChild(backdrop);
+}
+
+function renderHeaderControls(inst: model.ServerInstance) {
+  if (!headerControlsEl) return;
+  clearChildren(headerControlsEl);
+
+  const st = getStatusFor(inst.id, inst.memoryMB);
+
+  const openFolderBtn = el('button', { className: 'btn btn-ghost btn-sm' }, icon('folder', 14), t('header.folderBtn'));
+  openFolderBtn.addEventListener('click', async () => {
+    try {
+      await OpenServerFolder(inst.id);
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  });
+
+  if (!st.running) {
+    const startBtn = el('button', { className: 'btn btn-primary btn-lg' }, icon('play', 14), t('header.startBtn')) as HTMLButtonElement;
+    startBtn.addEventListener('click', async () => {
+      startBtn.disabled = true;
+      startBtn.textContent = t('status.starting');
+      try {
+        await StartServer(inst.id);
+        showToast(t('header.startingToast', { name: inst.name }), 'info');
+      } catch (err) {
+        showToast(errorMessage(err), 'error', 5000);
+        startBtn.disabled = false;
+        renderHeaderControls(inst);
+      }
+    });
+    headerControlsEl.append(openFolderBtn, startBtn);
+  } else {
+    const restartBtn = el('button', { className: 'btn', disabled: st.stopping }, icon('restart', 14), t('header.restartBtn')) as HTMLButtonElement;
+    restartBtn.addEventListener('click', async () => {
+      restartBtn.disabled = true;
+      showToast(t('header.restartingToast', { name: inst.name }), 'info');
+      try {
+        await RestartServer(inst.id);
+      } catch (err) {
+        showToast(errorMessage(err), 'error');
+      }
+    });
+
+    const stopBtn = el(
+      'button',
+      { className: 'btn btn-danger', disabled: st.stopping },
+      icon('stop', 13),
+      st.stopping ? t('status.stopping') : t('header.stopBtn'),
+    ) as HTMLButtonElement;
+    stopBtn.addEventListener('click', async () => {
+      stopBtn.disabled = true;
+      stopBtn.textContent = t('status.stopping');
+      try {
+        await StopServer(inst.id, false);
+        showToast(t('header.stoppedToast', { name: inst.name }), 'info');
+      } catch (err) {
+        showToast(errorMessage(err), 'error');
+      }
+    });
+
+    const killBtn = el(
+      'button',
+      { className: 'btn btn-danger-outline btn-sm', title: t('header.forceTooltip') },
+      icon('bolt', 13),
+      t('header.forceBtn'),
+    ) as HTMLButtonElement;
+    killBtn.addEventListener('click', async () => {
+      const ok = await showConfirmDialog({
+        title: t('header.forceTitle'),
+        message: t('header.forceMsg'),
+        confirmText: t('header.forceConfirm'),
+        danger: true,
+      });
+      if (!ok.confirmed) return;
+      try {
+        await StopServer(inst.id, true);
+        showToast(t('header.killedToast'), 'warn');
+      } catch (err) {
+        showToast(errorMessage(err), 'error');
+      }
+    });
+
+    headerControlsEl.append(openFolderBtn, restartBtn, stopBtn, killBtn);
+  }
+}
+
+async function handleDiagnosticAction(inst: model.ServerInstance, issue: model.DiagnosticIssue) {
+  switch (issue.actionType) {
+    case 'change_port':
+    case 'increase_ram':
+      state.activeTab = 'config';
+      renderWorkspace();
+      break;
+    case 'open_addons':
+      state.pendingAddonSearch = issue.actionValue || '';
+      state.activeTab = 'addons';
+      renderWorkspace();
+      break;
+    case 'install_java': {
+      const major = Number(issue.actionValue) || 21;
+      showToast(t('console.installingJavaDiag', { major }), 'info', 4000);
+      try {
+        await InstallPortableJava(major);
+        state.javaList = await DetectJavaInstallations();
+        redrawSidebar();
+        showToast(t('console.installedJavaDiag', { major }), 'success', 5000);
+      } catch (err) {
+        showToast(errorMessage(err), 'error', 5000);
+      }
+      break;
+    }
+    case 'accept_eula':
+      await StartServer(inst.id).catch((err) => showToast(errorMessage(err), 'error'));
+      break;
+  }
+}
+
+async function renderActiveTab(inst: model.ServerInstance) {
+  if (!tabBodyEl) return;
+  state.consoleHandle = null;
+  state.networkHandle = null;
+  const st = getStatusFor(inst.id, inst.memoryMB);
+
+  if (state.activeTab === 'console') {
+    const history = (await GetConsoleHistory(inst.id).catch(() => [])) || [];
+    if (state.selectedId !== inst.id || state.activeTab !== 'console') return;
+    state.consoleHandle = mountConsoleTab(tabBodyEl, inst, st, getMetricHistory(inst.id), history, {
+      onAction: (issue) => handleDiagnosticAction(inst, issue),
+    });
+  } else if (state.activeTab === 'addons') {
+    const q = state.pendingAddonSearch;
+    state.pendingAddonSearch = '';
+    await mountAddonsTab(tabBodyEl, inst, q);
+  } else if (state.activeTab === 'worlds') {
+    await mountWorldsFilesTab(
+      tabBodyEl,
+      inst,
+      state.sysInfo,
+      () => getStatusFor(inst.id, inst.memoryMB).running,
+      (cloned) => {
+        state.servers.push(cloned);
+        state.selectedId = cloned.id;
+        state.activeTab = 'console';
+        redrawSidebar();
+        renderWorkspace();
+      },
+    );
+  } else if (state.activeTab === 'players') {
+    await mountPlayersTab(tabBodyEl, inst, st);
+  } else if (state.activeTab === 'network') {
+    state.networkHandle = await mountNetworkAutoTab(tabBodyEl, inst, (updated) => {
+      const idx = state.servers.findIndex((s) => s.id === updated.id);
+      if (idx >= 0) state.servers[idx] = updated;
+    });
+  } else if (state.activeTab === 'config') {
+    await mountConfigTab(
+      tabBodyEl,
+      inst,
+      state.sysInfo,
+      state.javaList,
+      (updated) => {
+        const idx = state.servers.findIndex((s) => s.id === updated.id);
+        if (idx >= 0) state.servers[idx] = updated;
+        redrawSidebar();
+        renderWorkspace();
+      },
+      async (id, deleteFiles) => {
+        try {
+          await DeleteServer(id, deleteFiles);
+          state.servers = state.servers.filter((s) => s.id !== id);
+          delete state.statuses[id];
+          delete state.metrics[id];
+          state.selectedId = null;
+          showToast(t('header.deletedToast'), 'info');
+          redrawSidebar();
+          renderWorkspace();
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        }
+      },
+      (refreshedJdks) => {
+        state.javaList = refreshedJdks;
+        redrawSidebar();
+      },
+    );
+  }
+}
+
+function renderWorkspace() {
+  clearChildren(workspaceEl);
+  state.consoleHandle = null;
+  state.networkHandle = null;
+  headerControlsEl = null;
+  tabBodyEl = null;
+
+  const inst = getSelectedServer();
+  if (!inst) {
+    renderHomeView(
+      workspaceEl,
+      state.servers,
+      state.statuses,
+      state.javaList,
+      state.sysInfo,
+      state.appUpdate,
+      (url) => OpenExternalURL(url),
+      {
+        onOpenServer: (id) => {
+          state.selectedId = id;
+          state.activeTab = 'console';
+          redrawSidebar();
+          renderWorkspace();
+        },
+        onQuickStart: async (srv) => {
+          try {
+            await StartServer(srv.id);
+            showToast(t('header.startingToast', { name: srv.name }), 'info');
+          } catch (err) {
+            showToast(errorMessage(err), 'error', 5000);
+          }
+        },
+        onQuickStop: async (srv) => {
+          try {
+            await StopServer(srv.id, false);
+            showToast(t('header.stoppingToast', { name: srv.name }), 'info');
+          } catch (err) {
+            showToast(errorMessage(err), 'error');
+          }
+        },
+        onNewServer: handleNewServer,
+        onImportServer: handleImportServer,
+      },
+    );
+    return;
+  }
+
+  const meta = getServerTypeMeta(inst.type);
+  headerControlsEl = el('div', { className: 'inst-controls' });
+
+  const iconBtn = el(
+    'button',
+    { className: 'inst-icon-btn', title: t('header.changeIconTooltip') },
+    createServerEmblem(inst.icon, inst.type, 50),
+    el('span', { className: 'inst-icon-edit-badge' }, icon('palette', 11)),
+  );
+  iconBtn.addEventListener('click', () => openQuickIconModal(inst));
+
+  const addr = `localhost:${inst.port || 25565}`;
+  const addrChip = el('button', { className: 'addr-chip', title: t('header.copyAddrTooltip') }, icon('copy', 12), addr);
+  addrChip.addEventListener('click', async () => {
+    await copyToClipboard(addr);
+    showToast(t('common.addressCopied', { value: addr }), 'success', 2200);
+  });
+
+  const pathEl = el('div', { className: 'inst-path', title: t('header.openFolderTooltip') }, icon('folder', 12), inst.dir);
+  pathEl.addEventListener('click', () => OpenServerFolder(inst.id).catch(() => {}));
+
+  const isPlugins = inst.type === 'papermc' || inst.type === 'purpur';
+  const supportsAddons = inst.type !== 'vanilla' && inst.type !== 'unknown';
+
+  const tabs: Array<{ id: ActiveTab; label: string; ico: UIIconName }> = [
+    { id: 'console', label: t('tabs.console'), ico: 'terminal' },
+  ];
+  if (supportsAddons) {
+    tabs.push({ id: 'addons', label: isPlugins ? t('tabs.plugins') : t('tabs.mods'), ico: 'package' });
+  }
+  tabs.push(
+    { id: 'worlds', label: t('tabs.worlds'), ico: 'archive' },
+    { id: 'players', label: t('tabs.players'), ico: 'users' },
+    { id: 'network', label: t('tabs.network'), ico: 'globe' },
+    { id: 'config', label: t('tabs.config'), ico: 'sliders' },
+  );
+
+  if (!supportsAddons && state.activeTab === 'addons') {
+    state.activeTab = 'console';
+  }
+
+  const tabsBar = el(
+    'div',
+    { className: 'tabs' },
+    ...tabs.map((tItem) => {
+      const b = el(
+        'button',
+        { className: `tab-btn${state.activeTab === tItem.id ? ' active' : ''}` },
+        icon(tItem.ico, 15),
+        tItem.label,
+      );
+      b.addEventListener('click', () => {
+        if (state.activeTab === tItem.id) return;
+        state.activeTab = tItem.id;
+        tabsBar.querySelectorAll('.tab-btn').forEach((n) => n.classList.remove('active'));
+        b.classList.add('active');
+        renderActiveTab(inst);
+      });
+      return b;
+    }),
+  );
+
+  const header = el(
+    'header',
+    { className: 'inst-header' },
+    el(
+      'div',
+      { className: 'inst-header-row' },
+      el(
+        'div',
+        { className: 'inst-identity' },
+        iconBtn,
+        el(
+          'div',
+          { className: 'inst-title-block' },
+          el(
+            'div',
+            { className: 'inst-title-line' },
+            el('h1', { className: 'inst-title' }, inst.name),
+            el('span', { className: `badge ${meta.colorClass}` }, meta.label),
+            inst.mcVersion ? el('span', { className: 'badge badge-neutral' }, inst.mcVersion) : null,
+            inst.build && inst.build !== 'official'
+              ? el('span', { className: 'badge badge-neutral' }, `#${inst.build}`)
+              : null,
+          ),
+          el('div', { className: 'inst-sub-line' }, addrChip, pathEl),
+        ),
+      ),
+      headerControlsEl,
+    ),
+    tabsBar,
+  );
+
+  tabBodyEl = el('div', { className: 'tab-body' });
+  workspaceEl.append(header, tabBodyEl);
+
+  renderHeaderControls(inst);
+  renderActiveTab(inst);
+}
+
+async function bootstrap() {
+  const root = document.getElementById('app')!;
+  sidebarEl = el('aside', { className: 'sidebar' });
+  workspaceEl = el('main', { className: 'workspace' });
+  root.appendChild(el('div', { className: 'shell' }, sidebarEl, workspaceEl));
+
+  EventsOn('server:console', (ev: ConsoleEventPayload) => {
+    if (ev && ev.serverId === state.selectedId && state.activeTab === 'console' && state.consoleHandle) {
+      state.consoleHandle.appendLines(ev.lines || []);
+      const hasErr = (ev.lines || []).some((l) => l.level === 'error' || l.level === 'warn');
+      if (hasErr) state.consoleHandle.refreshDiagnostics();
+    }
+  });
+
+  EventsOn('server:status', (st: model.ServerStatus) => {
+    if (!st || !st.serverId) return;
+    const prev = state.statuses[st.serverId];
+    state.statuses[st.serverId] = st;
+    pushMetricSample(st);
+
+    const stateChanged =
+      !prev || prev.running !== st.running || prev.stopping !== st.stopping || prev.playerCount !== st.playerCount;
+    if (stateChanged) {
+      redrawSidebar();
+      if (state.selectedId === null) {
+        renderWorkspace();
+      }
+    }
+
+    if (st.serverId === state.selectedId) {
+      const inst = getSelectedServer();
+      if (inst && stateChanged) {
+        renderHeaderControls(inst);
+      }
+      if (state.activeTab === 'console' && state.consoleHandle) {
+        state.consoleHandle.updateStatus(st, getMetricHistory(st.serverId));
+        if (prev && prev.running && !st.running) {
+          state.consoleHandle.refreshDiagnostics();
+        }
+      } else if (state.activeTab === 'worlds' && prev && prev.running !== st.running && inst) {
+        renderActiveTab(inst);
+      } else if (state.activeTab === 'players' && prev && prev.playerCount !== st.playerCount && inst) {
+        renderActiveTab(inst);
+      }
+    }
+  });
+
+  EventsOn('tunnel:status', (ts: model.TunnelStatus) => {
+    if (state.activeTab === 'network' && state.networkHandle) {
+      state.networkHandle.updateTunnel(ts);
+    }
+  });
+
+  EventsOn('app:notify', (payload: { level?: string; message?: string }) => {
+    if (payload?.message) {
+      showToast(payload.message, (payload.level as ToastType) || 'info', 4500);
+    }
+  });
+
+  try {
+    const [servers, statuses, javaList, sysInfo, settings] = await Promise.all([
+      ListServers(),
+      GetAllStatuses(),
+      DetectJavaInstallations(),
+      GetSystemInfo(),
+      GetAppSettings(),
+    ]);
+    state.servers = servers || [];
+    state.statuses = statuses || {};
+    state.javaList = javaList || [];
+    state.sysInfo = sysInfo;
+    state.settings = settings;
+
+    document.documentElement.dataset.theme = settings.theme || 'emerald';
+    setLanguage(settings.language || 'es');
+    state.selectedId = null;
+
+    if (settings.checkUpdates) {
+      CheckAppUpdate()
+        .then((upd) => {
+          if (upd && upd.hasUpdate) {
+            state.appUpdate = upd;
+            if (state.selectedId === null) renderWorkspace();
+          }
+        })
+        .catch(() => {});
+    }
+  } catch (err) {
+    showToast(t('header.startupError', { error: errorMessage(err) }), 'error');
+  }
+
+  redrawSidebar();
+  renderWorkspace();
+}
+
+bootstrap();

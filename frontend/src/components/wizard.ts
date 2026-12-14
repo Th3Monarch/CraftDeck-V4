@@ -1,0 +1,671 @@
+import {
+  BrowseDirectory,
+  CancelInstall,
+  CheckJavaForVersion,
+  CreateServer,
+  DetectJavaInstallations,
+  GetBuilds,
+  GetVersions,
+  InstallPortableJava,
+  RefreshVersionCache,
+} from '../../wailsjs/go/main/App';
+import { model } from '../../wailsjs/go/models';
+import { EventsOff, EventsOn } from '../../wailsjs/runtime/runtime';
+import { t } from '../i18n';
+import {
+  clearChildren,
+  el,
+  errorMessage,
+  formatBytes,
+  formatMemoryMB,
+  formatSpeed,
+  getServerTypeMeta,
+} from '../utils/dom';
+import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
+import { showToast } from './toast';
+
+const LOADER_ORDER = ['papermc', 'purpur', 'fabric', 'neoforge', 'forge', 'vanilla'] as const;
+
+interface DownloadProgressEvent {
+  phase: string;
+  message: string;
+  progress: number;
+  downloaded: number;
+  total: number;
+  speedBps: number;
+}
+
+export function openCreateWizard(
+  sysInfo: model.SystemInfo,
+  onCreated: (inst: model.ServerInstance) => void,
+): void {
+  const backdrop = el('div', { className: 'modal-backdrop' });
+
+  const state = {
+    step: 1 as 1 | 2 | 3,
+    type: 'papermc' as string,
+    icon: defaultIconForType('papermc') as string,
+    versions: [] as model.VersionEntry[],
+    versionFilter: 'release' as 'release' | 'snapshot' | 'all',
+    versionSearch: '',
+    selectedVersion: '' as string,
+    builds: [] as model.BuildEntry[],
+    selectedBuild: '' as string,
+    javaCheck: null as model.JavaCheckResult | null,
+    name: '',
+    dir: '',
+    dirCustom: false,
+    memoryMB: Math.min(4096, sysInfo.recommendedMaxMB || 4096),
+    port: 25565,
+    onlineMode: true,
+    acceptEula: true,
+    downloadClient: false,
+    javaPath: '',
+    loadingVersions: false,
+    loadingBuilds: false,
+    installing: false,
+    progress: null as DownloadProgressEvent | null,
+  };
+
+  const modal = el('div', { className: 'modal' });
+  const headerTitle = el('h3', {}, t('wizard.title'));
+  const closeBtn = el('button', { className: 'btn btn-ghost btn-sm' }, t('common.close'));
+  const body = el('div', { className: 'modal-body' });
+  const footer = el('div', { className: 'modal-footer' });
+
+  const cleanup = () => {
+    EventsOff('download:progress');
+    backdrop.remove();
+  };
+
+  closeBtn.addEventListener('click', () => {
+    if (state.installing) return;
+    cleanup();
+  });
+
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop && !state.installing) cleanup();
+  });
+
+  EventsOn('download:progress', (ev: DownloadProgressEvent) => {
+    state.progress = ev;
+    updateProgressUI();
+  });
+
+  let progressFillEl: HTMLElement | null = null;
+  let progressMsgEl: HTMLElement | null = null;
+  let progressMetaEl: HTMLElement | null = null;
+
+  function updateProgressUI() {
+    if (!state.progress || !progressFillEl || !progressMsgEl || !progressMetaEl) return;
+    const p = state.progress;
+    progressMsgEl.textContent = p.message || t('wizard.working');
+    if (p.progress < 0) {
+      progressFillEl.classList.add('indeterminate');
+      progressMetaEl.textContent = p.phase === 'installing' ? t('wizard.runningInstaller') : t('wizard.working');
+    } else {
+      progressFillEl.classList.remove('indeterminate');
+      progressFillEl.style.width = `${Math.round(p.progress * 100)}%`;
+      const parts: string[] = [`${Math.round(p.progress * 100)}%`];
+      if (p.total > 0) parts.push(`${formatBytes(p.downloaded)} / ${formatBytes(p.total)}`);
+      const spd = formatSpeed(p.speedBps);
+      if (spd) parts.push(spd);
+      progressMetaEl.textContent = parts.join(' · ');
+    }
+  }
+
+  function suggestNameAndDir() {
+    const meta = getServerTypeMeta(state.type);
+    if (!state.name) {
+      state.name = `${meta.label} ${state.selectedVersion || ''}`.trim();
+    }
+    if (!state.dirCustom) {
+      const slug = state.name.replace(/[^a-zA-Z0-9._ -]/g, '').replace(/\s+/g, '-') || 'server';
+      const sep = sysInfo.defaultBaseDir.includes('\\') ? '\\' : '/';
+      state.dir = `${sysInfo.defaultBaseDir}${sep}${slug}`;
+    }
+  }
+
+  async function loadVersions(forceRefresh = false) {
+    state.loadingVersions = true;
+    state.versions = [];
+    state.selectedVersion = '';
+    state.builds = [];
+    state.selectedBuild = '';
+    state.javaCheck = null;
+    render();
+    try {
+      if (forceRefresh) await RefreshVersionCache();
+      state.versions = await GetVersions(state.type);
+      const firstRel = state.versions.find((v) => v.type === 'release') || state.versions[0];
+      if (firstRel) {
+        await selectVersion(firstRel.id);
+      }
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    } finally {
+      state.loadingVersions = false;
+      render();
+    }
+  }
+
+  async function selectVersion(verId: string) {
+    state.selectedVersion = verId;
+    state.selectedBuild = '';
+    state.builds = [];
+    state.loadingBuilds = state.type !== 'vanilla';
+    render();
+
+    const javaPromise = CheckJavaForVersion(verId, state.javaPath)
+      .then((res) => {
+        state.javaCheck = res;
+      })
+      .catch(() => {
+        state.javaCheck = null;
+      });
+
+    const buildsPromise =
+      state.type === 'vanilla'
+        ? Promise.resolve()
+        : GetBuilds(state.type, verId)
+            .then((list) => {
+              state.builds = list || [];
+              const rec = state.builds.find((b) => b.recommended) || state.builds[0];
+              if (rec) state.selectedBuild = rec.id;
+            })
+            .catch((err) => {
+              showToast(t('wizard.errBuilds', { error: errorMessage(err) }), 'error');
+            });
+
+    await Promise.all([javaPromise, buildsPromise]);
+    state.loadingBuilds = false;
+    render();
+  }
+
+  async function startInstallation() {
+    if (!state.name.trim()) {
+      showToast(t('wizard.errNoName'), 'warn');
+      return;
+    }
+    if (!state.dir.trim()) {
+      showToast(t('wizard.errNoDir'), 'warn');
+      return;
+    }
+    if (!state.acceptEula) {
+      showToast(t('wizard.errNoEula'), 'warn');
+      return;
+    }
+
+    state.installing = true;
+    state.progress = {
+      phase: 'downloading',
+      message: t('wizard.startingInstall'),
+      progress: 0,
+      downloaded: 0,
+      total: 0,
+      speedBps: 0,
+    };
+    render();
+
+    try {
+      const req = new model.CreateServerRequest({
+        name: state.name.trim(),
+        icon: state.icon,
+        dir: state.dir.trim(),
+        type: state.type,
+        mcVersion: state.selectedVersion,
+        build: state.selectedBuild,
+        memoryMB: state.memoryMB,
+        jvmPreset: state.type === 'papermc' || state.type === 'purpur' ? 'aikar' : 'default',
+        javaPath: state.javaPath,
+        port: state.port,
+        onlineMode: state.onlineMode,
+        acceptEula: state.acceptEula,
+        downloadClient: state.downloadClient,
+      });
+
+      const created = await CreateServer(req);
+      showToast(t('wizard.readyToast', { name: created.name }), 'success');
+      cleanup();
+      onCreated(created);
+    } catch (err) {
+      showToast(errorMessage(err), 'error', 5000);
+      state.installing = false;
+      render();
+    }
+  }
+
+  function renderStepper(): HTMLElement {
+    const steps = [
+      { n: 1, label: t('wizard.step1') },
+      { n: 2, label: t('wizard.step2') },
+      { n: 3, label: t('wizard.step3') },
+    ];
+    return el(
+      'div',
+      { className: 'stepper' },
+      ...steps.map((s) =>
+        el(
+          'div',
+          {
+            className: `step-pill${state.step === s.n ? ' active' : state.step > s.n ? ' done' : ''}`,
+          },
+          s.label,
+        ),
+      ),
+    );
+  }
+
+  function renderStep1(): Node[] {
+    const grid = el('div', { className: 'loader-grid' });
+    for (const key of LOADER_ORDER) {
+      const meta = getServerTypeMeta(key);
+      const card = el(
+        'button',
+        { className: `loader-card${state.type === key ? ' selected' : ''}` },
+        createServerEmblem(defaultIconForType(key), key, 42),
+        el(
+          'div',
+          { className: 'loader-card-info' },
+          el(
+            'div',
+            { className: 'loader-card-head' },
+            el('span', { className: 'loader-card-name' }, meta.label),
+            el('span', { className: `badge ${meta.colorClass}` }, meta.tag),
+          ),
+          el('div', { className: 'loader-card-desc' }, meta.desc),
+        ),
+      );
+      card.addEventListener('click', () => {
+        state.type = key;
+        state.icon = defaultIconForType(key);
+        state.versions = [];
+        state.selectedVersion = '';
+        state.name = '';
+        state.dirCustom = false;
+        render();
+      });
+      grid.appendChild(card);
+    }
+    return [el('p', { className: 'modal-text' }, t('wizard.step1Intro')), grid];
+  }
+
+  function renderStep2(): Node[] {
+    const nodes: Node[] = [];
+    const hasSnapshots = state.versions.some((v) => v.type !== 'release');
+
+    const topBar = el('div', { className: 'input-row' });
+    if (hasSnapshots) {
+      const fGroup = el('div', { className: 'filter-group' });
+      const opts: Array<{ id: 'release' | 'snapshot' | 'all'; label: string }> = [
+        { id: 'release', label: t('wizard.filterStable') },
+        { id: 'snapshot', label: t('wizard.filterSnapshots') },
+        { id: 'all', label: t('wizard.filterAll') },
+      ];
+      for (const opt of opts) {
+        const b = el(
+          'button',
+          { className: `filter-pill${state.versionFilter === opt.id ? ' active' : ''}` },
+          opt.label,
+        );
+        b.addEventListener('click', () => {
+          state.versionFilter = opt.id;
+          render();
+        });
+        fGroup.appendChild(b);
+      }
+      topBar.appendChild(fGroup);
+    }
+
+    const search = el('input', {
+      type: 'text',
+      className: 'input',
+      placeholder: t('wizard.searchVersion'),
+      value: state.versionSearch,
+    }) as HTMLInputElement;
+    search.addEventListener('input', () => {
+      state.versionSearch = search.value;
+      renderVersionItems(verList);
+    });
+
+    const refreshBtn = el('button', { className: 'btn btn-ghost btn-sm', disabled: state.loadingVersions }, icon('refresh', 13), t('common.refresh'));
+    refreshBtn.addEventListener('click', () => loadVersions(true));
+
+    topBar.append(search, refreshBtn);
+    nodes.push(topBar);
+
+    const verList = el('div', { className: 'picker-list' });
+    const renderVersionItems = (container: HTMLElement) => {
+      clearChildren(container);
+      if (state.loadingVersions) {
+        container.appendChild(el('div', { className: 'empty-box' }, t('wizard.loadingVersions')));
+        return;
+      }
+      const q = state.versionSearch.trim().toLowerCase();
+      const filtered = state.versions.filter((v) => {
+        if (hasSnapshots && state.versionFilter === 'release' && v.type !== 'release') return false;
+        if (hasSnapshots && state.versionFilter === 'snapshot' && v.type === 'release') return false;
+        if (q && !v.id.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      if (filtered.length === 0) {
+        container.appendChild(el('div', { className: 'empty-box' }, t('wizard.noVersions')));
+        return;
+      }
+      filtered.slice(0, 120).forEach((v, idx) => {
+        const item = el(
+          'div',
+          { className: `picker-item${state.selectedVersion === v.id ? ' selected' : ''}` },
+          el('span', {}, idx === 0 && !q ? t('wizard.latestSuffix', { id: v.id }) : v.id),
+          el(
+            'div',
+            { className: 'input-row' },
+            el('span', { className: 'badge badge-neutral' }, `Java ${v.minJava}+`),
+            el(
+              'span',
+              { className: `badge ${v.type === 'release' ? 'badge-ok' : 'badge-warn'}` },
+              v.type === 'release' ? t('wizard.stableBadge') : v.type,
+            ),
+          ),
+        );
+        item.addEventListener('click', () => selectVersion(v.id));
+        container.appendChild(item);
+      });
+    };
+    renderVersionItems(verList);
+    nodes.push(el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.versionLabel')), verList));
+
+    if (state.type !== 'vanilla') {
+      const buildSelect = el('select', { className: 'select', disabled: state.loadingBuilds }) as HTMLSelectElement;
+      if (state.loadingBuilds) {
+        buildSelect.appendChild(el('option', { value: '' }, t('wizard.loadingBuilds')));
+      } else if (state.builds.length === 0) {
+        buildSelect.appendChild(el('option', { value: '' }, t('wizard.noBuilds')));
+      } else {
+        for (const b of state.builds) {
+          buildSelect.appendChild(
+            el(
+              'option',
+              { value: b.id, selected: b.id === state.selectedBuild },
+              b.recommended ? t('wizard.recommendedSuffix', { label: b.label }) : b.label,
+            ),
+          );
+        }
+      }
+      buildSelect.addEventListener('change', () => {
+        state.selectedBuild = buildSelect.value;
+      });
+      const labelTitle = state.type === 'fabric' ? t('wizard.fabricLoaderLabel') : t('wizard.buildLabel');
+      nodes.push(el('div', { className: 'field' }, el('label', { className: 'field-label' }, labelTitle), buildSelect));
+    }
+
+    if (state.javaCheck) {
+      const jc = state.javaCheck;
+      const cls = jc.compatible ? 'alert-ok' : jc.selectedPath ? 'alert-warn' : 'alert-err';
+      let installJavaBtn: HTMLElement | null = null;
+      if (!jc.compatible) {
+        const targetMajor = jc.recJava >= 25 ? 25 : jc.recJava >= 21 ? 21 : jc.recJava >= 17 ? 17 : 8;
+        const b = el('button', { className: 'btn btn-primary btn-sm' }, icon('download', 13), t('wizard.installJavaNow', { major: targetMajor })) as HTMLButtonElement;
+        b.addEventListener('click', async () => {
+          b.disabled = true;
+          b.textContent = t('wizard.installingJava', { major: targetMajor });
+          try {
+            const installed = await InstallPortableJava(targetMajor);
+            await DetectJavaInstallations();
+            state.javaPath = installed.path;
+            state.javaCheck = await CheckJavaForVersion(state.selectedVersion, state.javaPath);
+            showToast(t('wizard.javaInstalledToast', { major: installed.majorVersion }), 'success');
+            render();
+          } catch (err) {
+            showToast(errorMessage(err), 'error', 5000);
+            b.disabled = false;
+            b.textContent = t('wizard.installJavaNow', { major: targetMajor });
+          }
+        });
+        installJavaBtn = b;
+      }
+      nodes.push(el('div', { className: `alert ${cls}` }, el('span', {}, jc.message), installJavaBtn));
+    }
+
+    return nodes;
+  }
+
+  function renderStep3(): Node[] {
+    suggestNameAndDir();
+    const nodes: Node[] = [];
+
+    const nameInput = el('input', {
+      type: 'text',
+      className: 'input',
+      value: state.name,
+      disabled: state.installing,
+      placeholder: t('wizard.namePlaceholder'),
+    }) as HTMLInputElement;
+    nameInput.addEventListener('input', () => {
+      state.name = nameInput.value;
+      if (!state.dirCustom) {
+        const slug = state.name.replace(/[^a-zA-Z0-9._ -]/g, '').replace(/\s+/g, '-') || 'server';
+        const sep = sysInfo.defaultBaseDir.includes('\\') ? '\\' : '/';
+        state.dir = `${sysInfo.defaultBaseDir}${sep}${slug}`;
+        dirInput.value = state.dir;
+      }
+    });
+
+    const dirInput = el('input', {
+      type: 'text',
+      className: 'input',
+      value: state.dir,
+      disabled: state.installing,
+    }) as HTMLInputElement;
+    dirInput.addEventListener('input', () => {
+      state.dir = dirInput.value;
+      state.dirCustom = true;
+    });
+
+    const browseBtn = el('button', { className: 'btn', disabled: state.installing }, icon('folder', 14), t('common.browse'));
+    browseBtn.addEventListener('click', async () => {
+      try {
+        const picked = await BrowseDirectory(t('wizard.dirDialogTitle'), state.dir || sysInfo.defaultBaseDir);
+        if (picked) {
+          state.dir = picked;
+          state.dirCustom = true;
+          dirInput.value = picked;
+        }
+      } catch (err) {
+        showToast(errorMessage(err), 'error');
+      }
+    });
+
+    const iconPicker = el('div', { className: 'icon-picker-grid' });
+    for (const ic of SERVER_ICONS) {
+      const b = el(
+        'button',
+        { className: `icon-choice${state.icon === ic.key ? ' active' : ''}`, disabled: state.installing },
+        createServerEmblem(ic.key, state.type, 30),
+        el('span', {}, t(`icons.${ic.key}`)),
+      );
+      b.addEventListener('click', () => {
+        state.icon = ic.key;
+        render();
+      });
+      iconPicker.appendChild(b);
+    }
+
+    nodes.push(
+      el(
+        'div',
+        { className: 'grid-2' },
+        el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.nameLabel')), nameInput),
+        el(
+          'div',
+          { className: 'field' },
+          el('label', { className: 'field-label' }, t('wizard.dirLabel')),
+          el('div', { className: 'input-row' }, dirInput, browseBtn),
+        ),
+      ),
+      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.iconLabel')), iconPicker),
+    );
+
+    const maxRam = Math.max(2048, sysInfo.recommendedMaxMB || 8192);
+    const ramLabel = el('span', { className: 'badge badge-ok' }, formatMemoryMB(state.memoryMB));
+    const ramSlider = el('input', {
+      type: 'range',
+      className: 'range-input',
+      min: '1024',
+      max: String(maxRam),
+      step: '512',
+      value: String(state.memoryMB),
+      disabled: state.installing,
+    }) as HTMLInputElement;
+    ramSlider.addEventListener('input', () => {
+      state.memoryMB = Number(ramSlider.value);
+      ramLabel.textContent = formatMemoryMB(state.memoryMB);
+    });
+
+    const portInput = el('input', {
+      type: 'number',
+      className: 'input',
+      value: String(state.port),
+      min: '1024',
+      max: '65535',
+      disabled: state.installing,
+    }) as HTMLInputElement;
+    portInput.addEventListener('input', () => {
+      state.port = Number(portInput.value) || 25565;
+    });
+
+    const onlineChk = el('input', {
+      type: 'checkbox',
+      checked: state.onlineMode,
+      disabled: state.installing,
+    }) as HTMLInputElement;
+    onlineChk.addEventListener('change', () => {
+      state.onlineMode = onlineChk.checked;
+    });
+
+    nodes.push(
+      el(
+        'div',
+        { className: 'field' },
+        el('div', { className: 'card-header' }, el('label', { className: 'field-label' }, t('wizard.ramLabel')), ramLabel),
+        ramSlider,
+      ),
+      el(
+        'div',
+        { className: 'grid-2' },
+        el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.portLabel')), portInput),
+        el(
+          'label',
+          { className: 'toggle-row' },
+          el('div', { className: 'toggle-info' }, el('span', { className: 'toggle-title' }, t('wizard.onlineTitle')), el('span', { className: 'toggle-desc' }, t('wizard.onlineDesc'))),
+          el('span', { className: 'switch' }, onlineChk, el('span', { className: 'switch-track' })),
+        ),
+      ),
+    );
+
+    if (state.type === 'vanilla') {
+      const cliCheck = el('input', {
+        type: 'checkbox',
+        checked: state.downloadClient,
+        disabled: state.installing,
+      }) as HTMLInputElement;
+      cliCheck.addEventListener('change', () => {
+        state.downloadClient = cliCheck.checked;
+      });
+      nodes.push(
+        el('label', { className: 'checkbox-line' }, cliCheck, el('span', {}, t('wizard.downloadClient'))),
+      );
+    }
+
+    const eulaCheck = el('input', {
+      type: 'checkbox',
+      checked: state.acceptEula,
+      disabled: state.installing,
+    }) as HTMLInputElement;
+    eulaCheck.addEventListener('change', () => {
+      state.acceptEula = eulaCheck.checked;
+    });
+    nodes.push(
+      el('label', { className: 'checkbox-line' }, eulaCheck, el('span', {}, t('wizard.acceptEula'))),
+    );
+
+    if (state.installing || state.progress) {
+      progressFillEl = el('div', { className: 'progress-fill' });
+      progressMsgEl = el('span', {}, state.progress?.message || t('wizard.preparing'));
+      progressMetaEl = el('span', {}, '');
+      nodes.push(
+        el(
+          'div',
+          { className: 'progress-wrap' },
+          el('div', { className: 'progress-track' }, progressFillEl),
+          el('div', { className: 'progress-meta' }, progressMsgEl, progressMetaEl),
+        ),
+      );
+      updateProgressUI();
+    }
+
+    return nodes;
+  }
+
+  function render() {
+    clearChildren(body);
+    clearChildren(footer);
+    closeBtn.disabled = state.installing;
+
+    body.appendChild(renderStepper());
+    if (state.step === 1) {
+      body.append(...renderStep1());
+      const cancelBtn = el('button', { className: 'btn btn-ghost' }, t('common.cancel'));
+      cancelBtn.addEventListener('click', cleanup);
+      const nextBtn = el('button', { className: 'btn btn-primary' }, t('common.next'));
+      nextBtn.addEventListener('click', () => {
+        state.step = 2;
+        if (state.versions.length === 0) {
+          loadVersions(false);
+        } else {
+          render();
+        }
+      });
+      footer.append(cancelBtn, nextBtn);
+    } else if (state.step === 2) {
+      body.append(...renderStep2());
+      const backBtn = el('button', { className: 'btn btn-ghost' }, t('common.back'));
+      backBtn.addEventListener('click', () => {
+        state.step = 1;
+        render();
+      });
+      const canNext = Boolean(state.selectedVersion) && (state.type === 'vanilla' || Boolean(state.selectedBuild));
+      const nextBtn = el('button', { className: 'btn btn-primary', disabled: !canNext }, t('common.next'));
+      nextBtn.addEventListener('click', () => {
+        state.step = 3;
+        render();
+      });
+      footer.append(backBtn, nextBtn);
+    } else {
+      body.append(...renderStep3());
+      if (state.installing) {
+        const cancelDlBtn = el('button', { className: 'btn btn-danger' }, t('wizard.cancelInstallBtn'));
+        cancelDlBtn.addEventListener('click', async () => {
+          cancelDlBtn.disabled = true;
+          cancelDlBtn.textContent = t('wizard.canceling');
+          await CancelInstall();
+        });
+        footer.append(cancelDlBtn);
+      } else {
+        const backBtn = el('button', { className: 'btn btn-ghost' }, t('common.back'));
+        backBtn.addEventListener('click', () => {
+          state.step = 2;
+          render();
+        });
+        const installBtn = el('button', { className: 'btn btn-primary' }, icon('sparkles', 14), t('wizard.installBtn'));
+        installBtn.addEventListener('click', startInstallation);
+        footer.append(backBtn, installBtn);
+      }
+    }
+  }
+
+  modal.append(el('div', { className: 'modal-header' }, headerTitle, closeBtn), body, footer);
+  backdrop.appendChild(modal);
+  document.body.appendChild(backdrop);
+  render();
+}
