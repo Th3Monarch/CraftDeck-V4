@@ -19,7 +19,7 @@ import (
 
 const (
 	AppVersion       = "4.0.0"
-	githubReleaseAPI = "https://api.github.com/repos/Th3Monarch/Local-Minecraft-Installer/releases/latest"
+	githubReleaseAPI = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
 )
 
 // CheckServerUpdate compares an instance's current version/build against the latest official release.
@@ -166,7 +166,7 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 	res := model.AppUpdateInfo{
 		CurrentVersion: AppVersion,
 		LatestVersion:  AppVersion,
-		ReleaseURL:     "https://github.com/Th3Monarch/Local-Minecraft-Installer/releases",
+		ReleaseURL:     "https://github.com/Th3Monarch/CraftDeck-V4/releases",
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)

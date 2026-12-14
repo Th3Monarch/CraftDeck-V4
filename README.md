@@ -9,10 +9,10 @@
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![Wails v2](https://img.shields.io/badge/Wails-v2.17-DF0000?style=flat-square)](https://wails.io/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Vite%206-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Windows x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases)
-[![Release](https://img.shields.io/github/v/release/Th3Monarch/Local-Minecraft-Installer?style=flat-square&color=22c55e)](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases)
+[![Windows x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Th3Monarch/CraftDeck-V4/releases)
+[![Release](https://img.shields.io/github/v/release/Th3Monarch/CraftDeck-V4?style=flat-square&color=22c55e)](https://github.com/Th3Monarch/CraftDeck-V4/releases)
 
-[⬇ Descargar desde la Web Oficial](https://th3monarch.github.io/CraftDeckWebPage/) · [📦 GitHub Releases](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/Local-Minecraft-Installer/issues)
+[⬇ Descargar desde la Web Oficial](https://craftdeck-minecraft.vercel.app/) · [📦 GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/CraftDeck-V4/issues)
 
 </div>
 
@@ -42,7 +42,7 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 
 ## 📥 Descarga rápida (Windows 10/11)
 
-1. Descarga `MinecraftServerManager.exe` desde la **[Página Oficial de Descargas](https://th3monarch.github.io/CraftDeckWebPage/)** o desde **[GitHub Releases](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases/latest)**.
+1. Descarga `MinecraftServerManager.exe` desde la **[Página Oficial de Descargas](https://craftdeck-minecraft.vercel.app/)** o desde **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
 2. Ejecútalo directamente (es **100% portable**, no requiere instalador ni Python).
 3. *(Opcional)* Verifica su integridad en PowerShell comparándolo con `SHA256SUMS.txt`:
    ```powershell
@@ -65,8 +65,8 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 
 ```powershell
 # 1. Clonar el repositorio
-git clone https://github.com/Th3Monarch/Local-Minecraft-Installer.git
-cd Local-Minecraft-Installer
+git clone https://github.com/Th3Monarch/CraftDeck-V4.git
+cd CraftDeck-V4
 
 # 2. Instalar dependencias del frontend
 cd frontend
@@ -104,7 +104,7 @@ En pocos minutos el ejecutable aparecerá publicado en **GitHub Releases** y se 
 ## 🗂️ Estructura del proyecto
 
 ```text
-Local-Minecraft-Installer/
+CraftDeck-V4/
 ├── main.go                     # Punto de entrada Wails v2 + System Tray
 ├── app.go                      # API Go expuesta al frontend
 ├── wails.json                  # Metadatos del binario Windows (.exe)

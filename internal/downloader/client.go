@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	UserAgent = "CraftDeck/4.0 (https://github.com/Th3Monarch/Local-Minecraft-Installer)"
+	UserAgent = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
 	cacheTTL  = 10 * time.Minute
 )
 

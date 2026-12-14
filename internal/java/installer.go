@@ -19,7 +19,7 @@ import (
 	"minecraft-server-manager/internal/model"
 )
 
-const adoptiumUserAgent = "CraftDeck/4.0 (https://github.com/Th3Monarch/Local-Minecraft-Installer)"
+const adoptiumUserAgent = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
 
 type adoptiumAsset struct {
 	Binary struct {

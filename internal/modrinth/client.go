@@ -23,7 +23,7 @@ import (
 const (
 	baseURL          = "https://api.modrinth.com/v2"
 	geyserAPIBaseURL = "https://download.geysermc.org/v2"
-	userAgent        = "CraftDeck/4.0 (https://github.com/Th3Monarch/Local-Minecraft-Installer)"
+	userAgent        = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
 )
 
 // Service interacts with Modrinth API v2 and manages local mods/plugins folders.

@@ -32,6 +32,12 @@ jobs:
       - name: Install Wails CLI v2
         run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
 
+      - name: Ensure frontend/dist placeholder for Go embed
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path frontend/dist | Out-Null
+          if (-not (Test-Path frontend/dist/index.html)) { "" | Out-File -Encoding ascii frontend/dist/index.html }
+
       - name: Generate Wails frontend bindings
         run: wails generate module
 
