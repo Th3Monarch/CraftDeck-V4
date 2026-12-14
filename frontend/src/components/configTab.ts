@@ -2,24 +2,35 @@ import {
   ApplyServerUpdate,
   CheckJavaForVersion,
   CheckServerUpdate,
+  ClearServerBanner,
+  ClearServerCustomIcon,
   DetectJavaInstallations,
   GetProperties,
+  GetWorldSummary,
   InstallPortableJava,
-  SaveProperties,
+  SavePropertiesAndRestart,
   UpdateServerConfig,
+  UploadServerBanner,
+  UploadServerCustomIcon,
 } from '../../wailsjs/go/main/App';
 import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import { clearChildren, el, errorMessage, formatMemoryMB } from '../utils/dom';
-import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
+import { createServerEmblem, createServerVisual, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
+import { resolveWallpaperUrl, WALLPAPER_PRESETS } from '../utils/theme';
+import { createColorPicker } from './colorPicker';
+import { createMotdEditor } from './motdEditor';
 import { showConfirmDialog, showToast } from './toast';
 
 export async function mountConfigTab(
   container: HTMLElement,
   inst: model.ServerInstance,
+  mediaMap: Record<string, string>,
   sysInfo: model.SystemInfo,
   javaList: model.JavaInstallation[],
+  isRunning: () => boolean,
   onUpdated: (updated: model.ServerInstance) => void,
+  onMediaChanged: (nextMedia: Record<string, string>) => void,
   onDelete: (id: string, deleteFiles: boolean) => Promise<void>,
   onJavaInstalled?: (list: model.JavaInstallation[]) => void,
 ): Promise<void> {
@@ -28,11 +39,16 @@ export async function mountConfigTab(
 
   let props: Record<string, string> = {};
   let javaCheck: model.JavaCheckResult | null = null;
+  let worldIconDataUrl = '';
   try {
-    [props, javaCheck] = await Promise.all([
+    const [p, jc, ws] = await Promise.all([
       GetProperties(inst.id),
       CheckJavaForVersion(inst.mcVersion || '1.21', inst.javaPath || ''),
+      GetWorldSummary(inst.id).catch(() => null),
     ]);
+    props = p || {};
+    javaCheck = jc;
+    worldIconDataUrl = ws?.iconDataUrl || '';
   } catch (err) {
     showToast(errorMessage(err), 'error');
   }
@@ -41,23 +57,214 @@ export async function mountConfigTab(
 
   const nameInput = el('input', { type: 'text', className: 'input', value: inst.name }) as HTMLInputElement;
   let selectedIcon = inst.icon || defaultIconForType(inst.type);
+  let customIconFile = inst.customIcon || '';
+  let customBannerFile = inst.customBanner || '';
+  let accentColor = inst.accentColor || '';
+  let tags: string[] = [...(inst.tags || [])];
+
+  // Custom Icon Upload + Built-in Emblems
+  const customIconPreview = el('div', { style: 'flex-shrink:0;' });
+  const renderIconPreview = () => {
+    clearChildren(customIconPreview);
+    customIconPreview.appendChild(createServerVisual(customIconFile, selectedIcon, inst.type, mediaMap, 44));
+  };
+  renderIconPreview();
+
+  const uploadIconBtn = el('button', { type: 'button', className: 'btn btn-sm' }, icon('upload', 13), t('config.uploadCustomIcon'));
+  const clearIconBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-sm', disabled: !customIconFile }, icon('trash', 13), t('common.remove')) as HTMLButtonElement;
+
+  uploadIconBtn.addEventListener('click', async () => {
+    try {
+      const res = await UploadServerCustomIcon(inst.id);
+      if (!res?.fileName) return;
+      customIconFile = res.fileName;
+      mediaMap[res.fileName] = res.dataUrl;
+      onMediaChanged({ ...mediaMap });
+      clearIconBtn.disabled = false;
+      renderIconPreview();
+      onUpdated(new model.ServerInstance({ ...inst, customIcon: customIconFile }));
+      showToast(t('config.customIconSaved'), 'success');
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  });
+
+  clearIconBtn.addEventListener('click', async () => {
+    try {
+      const old = customIconFile;
+      const updated = await ClearServerCustomIcon(inst.id);
+      if (old) delete mediaMap[old];
+      customIconFile = '';
+      clearIconBtn.disabled = true;
+      onMediaChanged({ ...mediaMap });
+      renderIconPreview();
+      onUpdated(updated);
+      showToast(t('config.customIconCleared'), 'info');
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  });
 
   const iconGrid = el('div', { className: 'icon-picker-grid' });
   const iconBtns = new Map<string, HTMLButtonElement>();
   for (const ic of SERVER_ICONS) {
     const b = el(
       'button',
-      { className: `icon-choice${ic.key === selectedIcon ? ' active' : ''}` },
+      { type: 'button', className: `icon-choice${!customIconFile && ic.key === selectedIcon ? ' active' : ''}` },
       createServerEmblem(ic.key, inst.type, 34),
       el('span', {}, t(`icons.${ic.key}`)),
     ) as HTMLButtonElement;
     b.addEventListener('click', () => {
       selectedIcon = ic.key;
+      customIconFile = '';
+      clearIconBtn.disabled = true;
       iconBtns.forEach((btn, k) => btn.classList.toggle('active', k === ic.key));
+      renderIconPreview();
     });
     iconBtns.set(ic.key, b);
     iconGrid.appendChild(b);
   }
+
+  // Custom Banner Gallery (10 Nano Banana presets + custom upload) + Per-server Accent Color
+  const bannerThumb = el('div', { className: 'wallpaper-thumb', style: 'width:150px;height:56px;' });
+  const bannerTileBtns = new Map<string, HTMLButtonElement>();
+  const syncBannerUI = () => {
+    clearChildren(bannerThumb);
+    const url = resolveWallpaperUrl(customBannerFile, mediaMap);
+    if (url) {
+      bannerThumb.style.backgroundImage = `url("${url}")`;
+    } else {
+      bannerThumb.style.backgroundImage = '';
+      bannerThumb.appendChild(icon('image', 20));
+    }
+    bannerTileBtns.forEach((btn, k) => btn.classList.toggle('active', k === (customBannerFile || '')));
+    clearBannerBtn.disabled = !customBannerFile;
+  };
+
+  const uploadBannerBtn = el('button', { type: 'button', className: 'btn btn-sm' }, icon('upload', 13), t('config.uploadBannerBtn'));
+  const clearBannerBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-sm', disabled: !customBannerFile }, icon('trash', 13), t('common.remove')) as HTMLButtonElement;
+
+  const bannerGallery = el('div', { className: 'wp-gallery wp-gallery-compact' });
+  const noneBannerTile = el(
+    'button',
+    { type: 'button', className: `wp-tile${!customBannerFile ? ' active' : ''}` },
+    el('div', { className: 'wp-tile-img' }, icon('image', 16)),
+    el('span', { className: 'wp-tile-label' }, t('common.none')),
+  ) as HTMLButtonElement;
+  noneBannerTile.addEventListener('click', () => {
+    customBannerFile = '';
+    syncBannerUI();
+  });
+  bannerTileBtns.set('', noneBannerTile);
+  bannerGallery.appendChild(noneBannerTile);
+
+  for (const wp of WALLPAPER_PRESETS) {
+    const tile = el(
+      'button',
+      { type: 'button', className: `wp-tile${customBannerFile === wp.key ? ' active' : ''}` },
+      el('div', { className: 'wp-tile-img', style: `background-image:url("${wp.url}");` }),
+      el('span', { className: 'wp-tile-label' }, t(wp.labelKey)),
+    ) as HTMLButtonElement;
+    tile.addEventListener('click', () => {
+      customBannerFile = wp.key;
+      syncBannerUI();
+    });
+    bannerTileBtns.set(wp.key, tile);
+    bannerGallery.appendChild(tile);
+  }
+
+  syncBannerUI();
+
+  uploadBannerBtn.addEventListener('click', async () => {
+    try {
+      const res = await UploadServerBanner(inst.id);
+      if (!res?.fileName) return;
+      customBannerFile = res.fileName;
+      mediaMap[res.fileName] = res.dataUrl;
+      onMediaChanged({ ...mediaMap });
+      syncBannerUI();
+      onUpdated(new model.ServerInstance({ ...inst, customBanner: customBannerFile }));
+      showToast(t('config.bannerSaved'), 'success');
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  });
+
+  clearBannerBtn.addEventListener('click', async () => {
+    try {
+      const old = customBannerFile;
+      const updated = await ClearServerBanner(inst.id);
+      if (old && !old.startsWith('preset:')) delete mediaMap[old];
+      customBannerFile = '';
+      onMediaChanged({ ...mediaMap });
+      syncBannerUI();
+      onUpdated(updated);
+      showToast(t('config.bannerCleared'), 'info');
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  });
+
+  const clearAccentBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, t('settings.accentReset'));
+  clearAccentBtn.style.display = accentColor ? 'inline-flex' : 'none';
+
+  const accentPicker = createColorPicker({
+    value: accentColor,
+    fallbackHex: '#22c55e',
+    autoLabel: t('settings.accentAuto'),
+    onChange: (hex) => {
+      accentColor = hex;
+      clearAccentBtn.style.display = 'inline-flex';
+    },
+  });
+  clearAccentBtn.addEventListener('click', () => {
+    accentColor = '';
+    accentPicker.setValue('');
+    clearAccentBtn.style.display = 'none';
+  });
+
+  // Custom Tags Manager
+  const tagChipsWrap = el('div', { className: 'tag-chip-list' });
+  const renderTags = () => {
+    clearChildren(tagChipsWrap);
+    if (tags.length === 0) {
+      tagChipsWrap.appendChild(el('span', { className: 'field-hint' }, t('config.tagsEmptyHint')));
+      return;
+    }
+    for (const tg of tags) {
+      const rm = el('button', { type: 'button', className: 'tag-chip-remove', title: t('common.remove') }, '×');
+      rm.addEventListener('click', () => {
+        tags = tags.filter((x) => x !== tg);
+        renderTags();
+      });
+      tagChipsWrap.appendChild(el('span', { className: 'tag-chip' }, icon('tag', 11), tg, rm));
+    }
+  };
+  renderTags();
+
+  const tagInput = el('input', {
+    type: 'text',
+    className: 'input',
+    maxlength: '24',
+    placeholder: t('config.tagsPlaceholder'),
+  }) as HTMLInputElement;
+  const addTag = () => {
+    const val = tagInput.value.trim();
+    if (!val || tags.length >= 8) return;
+    if (!tags.some((x) => x.toLowerCase() === val.toLowerCase())) {
+      tags.push(val);
+      renderTags();
+    }
+    tagInput.value = '';
+  };
+  const addTagBtn = el('button', { type: 'button', className: 'btn btn-sm' }, icon('plus', 13), t('common.add'));
+  addTagBtn.addEventListener('click', addTag);
+  tagInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addTag();
+    }
+  });
 
   const maxRam = Math.max(2048, sysInfo.recommendedMaxMB || 8192);
   let selectedMem = inst.memoryMB || 2048;
@@ -86,7 +293,7 @@ export async function mountConfigTab(
   for (const p of presetsMeta) {
     const mb = p.gb * 1024;
     if (mb > maxRam) continue;
-    const btn = el('button', { className: 'btn btn-sm btn-ghost' }, `${p.gb} GB · ${p.note}`);
+    const btn = el('button', { type: 'button', className: 'btn btn-sm btn-ghost' }, `${p.gb} GB · ${p.note}`);
     btn.addEventListener('click', () => {
       selectedMem = mb;
       ramSlider.value = String(mb);
@@ -120,7 +327,7 @@ export async function mountConfigTab(
   for (const jc of jvmChoices) {
     const b = el(
       'button',
-      { className: `choice-card${jc.id === selectedPreset ? ' active' : ''}` },
+      { type: 'button', className: `choice-card${jc.id === selectedPreset ? ' active' : ''}` },
       el('span', {}, jc.label),
       el('span', { className: 'choice-sub' }, jc.sub),
     ) as HTMLButtonElement;
@@ -149,7 +356,7 @@ export async function mountConfigTab(
     let fixBtn: HTMLElement | null = null;
     if (!jc.compatible) {
       const target = jc.recJava >= 25 ? 25 : jc.recJava >= 21 ? 21 : jc.recJava >= 17 ? 17 : 8;
-      const btn = el('button', { className: 'btn btn-primary btn-sm' }, icon('download', 13), t('config.installJavaBtn', { major: target })) as HTMLButtonElement;
+      const btn = el('button', { type: 'button', className: 'btn btn-primary btn-sm' }, icon('download', 13), t('config.installJavaBtn', { major: target })) as HTMLButtonElement;
       btn.addEventListener('click', async () => {
         btn.disabled = true;
         btn.textContent = t('config.downloadingJava', { major: target });
@@ -177,15 +384,18 @@ export async function mountConfigTab(
     renderJavaBanner(res);
   });
 
-  const saveLaunchBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveProfileBtn'));
-  saveLaunchBtn.addEventListener('click', async () => {
-    saveLaunchBtn.disabled = true;
+  const persistServerProfile = async (btn: HTMLButtonElement) => {
+    btn.disabled = true;
     try {
       const updated = await UpdateServerConfig(
         new model.ServerInstance({
           ...inst,
           name: nameInput.value.trim() || inst.name,
           icon: selectedIcon,
+          customIcon: customIconFile,
+          customBanner: customBannerFile,
+          accentColor,
+          tags,
           memoryMB: selectedMem,
           jvmPreset: selectedPreset,
           customArgs: customArgsInput.value.trim(),
@@ -197,14 +407,20 @@ export async function mountConfigTab(
     } catch (err) {
       showToast(errorMessage(err), 'error');
     } finally {
-      saveLaunchBtn.disabled = false;
+      btn.disabled = false;
     }
-  });
+  };
 
-  const launchCard = el(
+  const saveEngineBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveProfileBtn')) as HTMLButtonElement;
+  saveEngineBtn.addEventListener('click', () => persistServerProfile(saveEngineBtn));
+
+  const saveAppearanceBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveAppearanceBtn')) as HTMLButtonElement;
+  saveAppearanceBtn.addEventListener('click', () => persistServerProfile(saveAppearanceBtn));
+
+  const engineCard = el(
     'div',
     { className: 'card' },
-    el('div', { className: 'card-header' }, el('div', { className: 'card-title' }, icon('palette', 14), t('config.identityCardTitle')), saveLaunchBtn),
+    el('div', { className: 'card-header' }, el('div', { className: 'card-title' }, icon('cpu', 14), t('config.engineCardTitle')), saveEngineBtn),
     el(
       'div',
       { className: 'grid-2' },
@@ -212,7 +428,6 @@ export async function mountConfigTab(
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.javaLabel')), javaSelect),
     ),
     javaBannerWrap,
-    el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.iconLabel')), iconGrid),
     el(
       'div',
       { className: 'field' },
@@ -222,6 +437,40 @@ export async function mountConfigTab(
     ),
     el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.jvmLabel')), presetGrid),
     customArgsField,
+  );
+
+  const appearanceCard = el(
+    'div',
+    { className: 'card' },
+    el('div', { className: 'card-header' }, el('div', { className: 'card-title' }, icon('palette', 14), t('config.appearanceCardTitle')), saveAppearanceBtn),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', { className: 'field-label' }, t('config.iconLabel')),
+      el('div', { className: 'input-row', style: 'margin-bottom:6px;' }, customIconPreview, uploadIconBtn, clearIconBtn),
+      iconGrid,
+    ),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', { className: 'field-label' }, t('config.bannerLabel')),
+      bannerGallery,
+      el('div', { className: 'input-row', style: 'margin-top:6px;' }, bannerThumb, uploadBannerBtn, clearBannerBtn),
+    ),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', { className: 'field-label' }, t('config.accentLabel')),
+      el('div', { className: 'accent-picker-row' }, accentPicker.element, clearAccentBtn),
+      el('span', { className: 'field-hint' }, t('config.accentHint')),
+    ),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', { className: 'field-label' }, t('config.tagsLabel')),
+      el('div', { className: 'input-row' }, tagInput, addTagBtn),
+      tagChipsWrap,
+    ),
   );
 
   // ── 2. Server 1-Click Updater Card ─────────────────────
@@ -274,7 +523,7 @@ export async function mountConfigTab(
     updateResultWrap,
   );
 
-  // ── 3. Friendly Visual World Properties Card ───────────
+  // ── 3. Friendly Visual World Properties Card + Visual MOTD Builder ───
   const gamemodes = [
     { id: 'survival', label: t('config.gmSurvival'), sub: t('config.gmSurvivalSub') },
     { id: 'creative', label: t('config.gmCreative'), sub: t('config.gmCreativeSub') },
@@ -307,7 +556,7 @@ export async function mountConfigTab(
   for (const gm of gamemodes) {
     const b = el(
       'button',
-      { className: `choice-card${gm.id === selectedGamemode ? ' active' : ''}` },
+      { type: 'button', className: `choice-card${gm.id === selectedGamemode ? ' active' : ''}` },
       el('span', {}, gm.label),
       el('span', { className: 'choice-sub' }, gm.sub),
     ) as HTMLButtonElement;
@@ -324,7 +573,7 @@ export async function mountConfigTab(
   for (const df of difficulties) {
     const b = el(
       'button',
-      { className: `choice-card${df.id === selectedDifficulty ? ' active' : ''}` },
+      { type: 'button', className: `choice-card${df.id === selectedDifficulty ? ' active' : ''}` },
       el('span', {}, df.label),
       el('span', { className: 'choice-sub' }, df.sub),
     ) as HTMLButtonElement;
@@ -336,7 +585,17 @@ export async function mountConfigTab(
     diffGrid.appendChild(b);
   }
 
-  const motdInput = el('input', { type: 'text', className: 'input', value: props['motd'] || '' }) as HTMLInputElement;
+  const motdIconEl = worldIconDataUrl
+    ? el('img', { src: worldIconDataUrl, alt: '' })
+    : createServerVisual(customIconFile, selectedIcon, inst.type, mediaMap, 56);
+  const motdEditor = createMotdEditor(props['motd'] || '', inst.name, props['max-players'] || '20', motdIconEl);
+
+  const serverIpInput = el('input', {
+    type: 'text',
+    className: 'input',
+    value: props['server-ip'] || '',
+    placeholder: t('config.serverIpPlaceholder'),
+  }) as HTMLInputElement;
   const portInput = el('input', { type: 'number', className: 'input', value: props['server-port'] || '25565' }) as HTMLInputElement;
   const maxPlayersInput = el('input', { type: 'number', className: 'input', value: props['max-players'] || '20' }) as HTMLInputElement;
   const viewDistInput = el('input', { type: 'number', className: 'input', value: props['view-distance'] || '10' }) as HTMLInputElement;
@@ -363,49 +622,87 @@ export async function mountConfigTab(
     );
   }
 
-  const savePropsBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveWorldBtn'));
-  savePropsBtn.addEventListener('click', async () => {
-    savePropsBtn.disabled = true;
+  const collectPropUpdates = (): Record<string, string> => {
+    const updates: Record<string, string> = {
+      gamemode: selectedGamemode,
+      difficulty: selectedDifficulty,
+      motd: motdEditor.getPropertyValue(),
+      'server-ip': serverIpInput.value.trim(),
+      'server-port': portInput.value || '25565',
+      'max-players': maxPlayersInput.value || '20',
+      'view-distance': viewDistInput.value || '10',
+      'simulation-distance': simDistInput.value || '10',
+      'level-seed': seedInput.value,
+      'spawn-protection': spawnProtInput.value || '16',
+      'resource-pack': rpInput.value,
+    };
+    for (const [k, chk] of toggleInputs.entries()) {
+      updates[k] = chk.checked ? 'true' : 'false';
+    }
+    return updates;
+  };
+
+  const runSaveProps = async (restartIfRunning: boolean, triggerBtn: HTMLButtonElement) => {
+    const prevText = triggerBtn.textContent || '';
+    triggerBtn.disabled = true;
+    if (restartIfRunning) {
+      triggerBtn.textContent = t('config.savingAndRestarting');
+    }
     try {
-      const updates: Record<string, string> = {
-        gamemode: selectedGamemode,
-        difficulty: selectedDifficulty,
-        motd: motdInput.value,
-        'server-port': portInput.value || '25565',
-        'max-players': maxPlayersInput.value || '20',
-        'view-distance': viewDistInput.value || '10',
-        'simulation-distance': simDistInput.value || '10',
-        'level-seed': seedInput.value,
-        'spawn-protection': spawnProtInput.value || '16',
-        'resource-pack': rpInput.value,
-      };
-      for (const [k, chk] of toggleInputs.entries()) {
-        updates[k] = chk.checked ? 'true' : 'false';
-      }
-      await SaveProperties(inst.id, updates);
+      const updates = collectPropUpdates();
+      await SavePropertiesAndRestart(inst.id, updates, restartIfRunning);
       const newPort = Number(updates['server-port']);
       if (newPort > 0 && newPort <= 65535 && newPort !== inst.port) {
         onUpdated(new model.ServerInstance({ ...inst, port: newPort }));
       }
-      showToast(t('config.worldSavedToast'), 'success');
+      showToast(restartIfRunning ? t('config.worldSavedRestartedToast') : t('config.worldSavedToast'), 'success', 4000);
     } catch (err) {
-      showToast(errorMessage(err), 'error');
+      showToast(errorMessage(err), 'error', 5500);
     } finally {
-      savePropsBtn.disabled = false;
+      triggerBtn.disabled = false;
+      if (restartIfRunning) {
+        triggerBtn.textContent = prevText;
+      }
     }
-  });
+  };
+
+  const serverOnlineNow = isRunning();
+  const savePropsBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveWorldBtn')) as HTMLButtonElement;
+  savePropsBtn.addEventListener('click', () => runSaveProps(false, savePropsBtn));
+
+  const savePropsBottomBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveWorldBtn')) as HTMLButtonElement;
+  savePropsBottomBtn.addEventListener('click', () => runSaveProps(false, savePropsBottomBtn));
+
+  let runningPropsBanner: HTMLElement | null = null;
+  if (serverOnlineNow) {
+    const saveRestartBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-primary btn-sm' },
+      icon('restart', 13),
+      t('config.saveAndRestartBtn'),
+    ) as HTMLButtonElement;
+    saveRestartBtn.addEventListener('click', () => runSaveProps(true, saveRestartBtn));
+    runningPropsBanner = el(
+      'div',
+      { className: 'alert alert-warn' },
+      el('span', {}, t('config.propsRunningWarn')),
+      saveRestartBtn,
+    );
+  }
 
   const propsCard = el(
     'div',
     { className: 'card' },
     el('div', { className: 'card-header' }, el('div', { className: 'card-title' }, icon('sliders', 14), t('config.worldCardTitle')), savePropsBtn),
+    runningPropsBanner,
+    el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.motdLabel')), motdEditor.element),
     el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.gamemodeLabel')), gmGrid),
     el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.difficultyLabel')), diffGrid),
     el(
       'div',
       { className: 'grid-2' },
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.motdLabel')), motdInput),
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.portLabel')), portInput),
+      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.serverIpLabel')), serverIpInput),
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.maxPlayersLabel')), maxPlayersInput),
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.seedLabel')), seedInput),
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.viewDistLabel')), viewDistInput),
@@ -414,6 +711,7 @@ export async function mountConfigTab(
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.resourcePackLabel')), rpInput),
     ),
     el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('config.quickOptionsLabel')), toggleGrid),
+    el('div', { style: 'display:flex;justify-content:flex-end;padding-top:4px;' }, savePropsBottomBtn),
   );
 
   // ── 4. Danger Zone ─────────────────────────────────────
@@ -438,5 +736,46 @@ export async function mountConfigTab(
     el('p', { className: 'field-hint' }, t('config.techInfo', { dir: inst.dir, launch: inst.launchMode === 'args_file' ? inst.argsFile : inst.jarFile })),
   );
 
-  container.append(launchCard, updaterCard, propsCard, dangerCard);
+  type ConfigSubTab = 'world' | 'engine' | 'appearance';
+  let activeSubTab: ConfigSubTab = 'world';
+  const subTabBar = el('div', { className: 'settings-tabs' });
+  const subTabPane = el('div', { style: 'display:flex;flex-direction:column;gap:14px;' });
+
+  const subDefs: Array<{ id: ConfigSubTab; ico: 'sliders' | 'cpu' | 'palette'; labelKey: string }> = [
+    { id: 'world', ico: 'sliders', labelKey: 'config.subTabWorld' },
+    { id: 'engine', ico: 'cpu', labelKey: 'config.subTabEngine' },
+    { id: 'appearance', ico: 'palette', labelKey: 'config.subTabAppearance' },
+  ];
+  const subBtns = new Map<ConfigSubTab, HTMLButtonElement>();
+
+  const renderSubTab = () => {
+    subBtns.forEach((btn, id) => btn.classList.toggle('active', id === activeSubTab));
+    clearChildren(subTabPane);
+    if (activeSubTab === 'world') {
+      subTabPane.append(propsCard);
+    } else if (activeSubTab === 'engine') {
+      subTabPane.append(engineCard, updaterCard, dangerCard);
+    } else {
+      subTabPane.append(appearanceCard);
+    }
+  };
+
+  for (const sd of subDefs) {
+    const b = el(
+      'button',
+      { type: 'button', className: `settings-tab-btn${activeSubTab === sd.id ? ' active' : ''}` },
+      icon(sd.ico, 14),
+      t(sd.labelKey),
+    ) as HTMLButtonElement;
+    b.addEventListener('click', () => {
+      if (activeSubTab === sd.id) return;
+      activeSubTab = sd.id;
+      renderSubTab();
+    });
+    subBtns.set(sd.id, b);
+    subTabBar.appendChild(b);
+  }
+
+  renderSubTab();
+  container.append(subTabBar, subTabPane);
 }

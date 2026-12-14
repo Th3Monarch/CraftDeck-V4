@@ -7,7 +7,8 @@ import {
   formatMemoryMB,
   getServerTypeMeta,
 } from '../utils/dom';
-import { createServerEmblem, icon } from '../utils/icons';
+import { createPlayerAvatar, createServerVisual, icon } from '../utils/icons';
+import { resolveWallpaperUrl } from '../utils/theme';
 import { showToast } from './toast';
 
 export interface HomeViewCallbacks {
@@ -18,7 +19,7 @@ export interface HomeViewCallbacks {
   onImportServer: () => void;
 }
 
-type LibraryFilter = 'all' | 'running' | 'plugins' | 'mods' | 'vanilla';
+type LibraryFilter = 'all' | 'running' | 'plugins' | 'mods' | 'vanilla' | `tag:${string}`;
 
 export function renderHomeView(
   container: HTMLElement,
@@ -26,6 +27,8 @@ export function renderHomeView(
   statuses: Record<string, model.ServerStatus>,
   javaList: model.JavaInstallation[],
   sysInfo: model.SystemInfo,
+  settings: model.AppSettings,
+  mediaMap: Record<string, string>,
   appUpdate: model.AppUpdateInfo | null,
   onOpenRelease: (url: string) => void,
   cb: HomeViewCallbacks,
@@ -47,14 +50,26 @@ export function renderHomeView(
   const serverCountLabel =
     servers.length === 1 ? t('home.serverCountOne') : t('home.serverCountMany', { count: servers.length });
 
+  const nick = (settings.userNickname || '').trim();
+  const eyebrowNode = nick
+    ? el(
+        'div',
+        { className: 'hero-profile-row' },
+        createPlayerAvatar(nick, 24),
+        el('div', { className: 'hero-eyebrow' }, t('home.welcomeUser', { name: nick })),
+      )
+    : el('div', { className: 'hero-eyebrow' }, icon('sparkles', 14), t('home.eyebrow'));
+
+  const heroTitleText = (settings.dashboardTitle || '').trim() || t('home.title');
+
   const hero = el(
     'section',
     { className: 'hero-banner' },
     el(
       'div',
       { className: 'hero-copy' },
-      el('div', { className: 'hero-eyebrow' }, icon('sparkles', 14), t('home.eyebrow')),
-      el('h1', { className: 'hero-title' }, t('home.title')),
+      eyebrowNode,
+      el('h1', { className: 'hero-title' }, heroTitleText),
       el('p', { className: 'hero-desc' }, t('home.desc')),
       el(
         'div',
@@ -129,12 +144,26 @@ export function renderHomeView(
     return;
   }
 
+  // Collect unique user-defined server tags for quick filter pills
+  const uniqueTags: string[] = [];
+  const tagSeen = new Set<string>();
+  for (const s of servers) {
+    for (const tg of s.tags || []) {
+      const low = tg.toLowerCase();
+      if (!tagSeen.has(low)) {
+        tagSeen.add(low);
+        uniqueTags.push(tg);
+      }
+    }
+  }
+
   const filters: Array<{ id: LibraryFilter; label: string }> = [
     { id: 'all', label: t('home.filterAll') },
     { id: 'running', label: t('home.filterRunning') },
     { id: 'plugins', label: t('home.filterPlugins') },
     { id: 'mods', label: t('home.filterMods') },
     { id: 'vanilla', label: t('home.filterVanilla') },
+    ...uniqueTags.slice(0, 6).map((tg) => ({ id: `tag:${tg.toLowerCase()}` as LibraryFilter, label: `#${tg}` })),
   ];
 
   const filterGroup = el('div', { className: 'filter-group' });
@@ -151,8 +180,20 @@ export function renderHomeView(
       if (activeFilter === 'plugins' && meta.category !== 'plugins') return false;
       if (activeFilter === 'mods' && meta.category !== 'mods') return false;
       if (activeFilter === 'vanilla' && meta.category !== 'vanilla') return false;
-      if (q && !srv.name.toLowerCase().includes(q) && !srv.mcVersion.toLowerCase().includes(q) && !srv.type.toLowerCase().includes(q)) {
-        return false;
+      if (activeFilter.startsWith('tag:')) {
+        const want = activeFilter.slice(4);
+        if (!(srv.tags || []).some((tg) => tg.toLowerCase() === want)) return false;
+      }
+      if (q) {
+        const inTags = (srv.tags || []).some((tg) => tg.toLowerCase().includes(q));
+        if (
+          !srv.name.toLowerCase().includes(q) &&
+          !(srv.mcVersion || '').toLowerCase().includes(q) &&
+          !srv.type.toLowerCase().includes(q) &&
+          !inTags
+        ) {
+          return false;
+        }
       }
       return true;
     });
@@ -181,8 +222,14 @@ export function renderHomeView(
             : t('status.offline'),
       );
 
-      const banner = el('div', { className: 'tile-banner' }, statusBadge);
-      banner.style.background = `linear-gradient(135deg, ${meta.accentHex}33 0%, rgba(15,20,28,0.6) 100%)`;
+      const bannerUrl = resolveWallpaperUrl(srv.customBanner, mediaMap);
+      const accentHex = srv.accentColor || meta.accentHex;
+      const banner = el('div', { className: `tile-banner${bannerUrl ? ' has-custom-banner' : ''}` }, statusBadge);
+      if (bannerUrl) {
+        banner.style.backgroundImage = `url("${bannerUrl}")`;
+      } else {
+        banner.style.background = `linear-gradient(135deg, ${accentHex}44 0%, rgba(15,20,28,0.68) 100%)`;
+      }
 
       const addrChip = el('button', { className: 'addr-chip', title: t('home.copyAddrTooltip') }, icon('copy', 12), addr);
       addrChip.addEventListener('click', async (e) => {
@@ -204,6 +251,10 @@ export function renderHomeView(
         }
       });
 
+      const tagBadges = (srv.tags || []).slice(0, 3).map((tg) =>
+        el('span', { className: 'tag-chip' }, `#${tg}`),
+      );
+
       const tile = el(
         'article',
         { className: `instance-tile${isRunning ? ' is-running' : ''}` },
@@ -214,7 +265,7 @@ export function renderHomeView(
           el(
             'div',
             { className: 'tile-head' },
-            el('div', { className: 'tile-icon-frame' }, createServerEmblem(srv.icon, srv.type, 46)),
+            el('div', { className: 'tile-icon-frame' }, createServerVisual(srv.customIcon, srv.icon, srv.type, mediaMap, 46)),
             el('div', { className: 'tile-name' }, srv.name),
           ),
           el(
@@ -223,10 +274,14 @@ export function renderHomeView(
             el('span', { className: `badge ${meta.colorClass}` }, meta.label),
             el('span', { className: 'badge badge-neutral' }, srv.mcVersion || '—'),
             el('span', { className: 'badge badge-neutral' }, formatMemoryMB(srv.memoryMB || 2048)),
+            ...tagBadges,
           ),
           el('div', { className: 'tile-footer' }, addrChip, actionBtn),
         ),
       );
+      if (srv.accentColor) {
+        tile.style.borderColor = `${srv.accentColor}55`;
+      }
 
       tile.addEventListener('click', () => cb.onOpenServer(srv.id));
       grid.appendChild(tile);

@@ -24,9 +24,14 @@ func validateAddonFileName(name string) (string, error) {
 	return base, nil
 }
 
-// ListInstalled returns all .jar and .jar.disabled addons in the server's mods/ or plugins/ directory.
+// ListInstalled returns all .jar and .jar.disabled addons in the server's default mods/ or plugins/ directory.
 func ListInstalled(inst model.ServerInstance) ([]model.InstalledAddon, error) {
-	folder := FolderForType(inst.Type)
+	return ListInstalledByKind(inst, "")
+}
+
+// ListInstalledByKind returns all .jar and .jar.disabled addons in mods/ or plugins/ according to kind.
+func ListInstalledByKind(inst model.ServerInstance, kind string) ([]model.InstalledAddon, error) {
+	folder := ResolveFolder(inst, kind)
 	if folder == "" {
 		return []model.InstalledAddon{}, nil
 	}
@@ -79,9 +84,14 @@ func ListInstalled(inst model.ServerInstance) ([]model.InstalledAddon, error) {
 	return out, nil
 }
 
-// ToggleAddon switches an addon between .jar and .jar.disabled.
+// ToggleAddon switches an addon between .jar and .jar.disabled in the default folder.
 func ToggleAddon(inst model.ServerInstance, fileName string) (string, error) {
-	folder := FolderForType(inst.Type)
+	return ToggleAddonByKind(inst, "", fileName)
+}
+
+// ToggleAddonByKind switches an addon between .jar and .jar.disabled in mods/ or plugins/.
+func ToggleAddonByKind(inst model.ServerInstance, kind, fileName string) (string, error) {
+	folder := ResolveFolder(inst, kind)
 	if folder == "" {
 		return "", errors.New("este servidor no soporta mods ni plugins")
 	}
@@ -105,9 +115,14 @@ func ToggleAddon(inst model.ServerInstance, fileName string) (string, error) {
 	return newName, nil
 }
 
-// DeleteAddon removes a validated addon file from mods/ or plugins/.
+// DeleteAddon removes a validated addon file from the default folder.
 func DeleteAddon(inst model.ServerInstance, fileName string) error {
-	folder := FolderForType(inst.Type)
+	return DeleteAddonByKind(inst, "", fileName)
+}
+
+// DeleteAddonByKind removes a validated addon file from mods/ or plugins/.
+func DeleteAddonByKind(inst model.ServerInstance, kind, fileName string) error {
+	folder := ResolveFolder(inst, kind)
 	if folder == "" {
 		return errors.New("este servidor no soporta mods ni plugins")
 	}
@@ -122,9 +137,14 @@ func DeleteAddon(inst model.ServerInstance, fileName string) error {
 	return nil
 }
 
-// ImportLocalAddon copies a user-selected .jar file into mods/ or plugins/.
+// ImportLocalAddon copies a user-selected .jar file into the server's default folder.
 func ImportLocalAddon(inst model.ServerInstance, sourcePath string) (string, error) {
-	folder := FolderForType(inst.Type)
+	return ImportLocalAddonByKind(inst, "", sourcePath)
+}
+
+// ImportLocalAddonByKind copies a user-selected .jar file into mods/ or plugins/.
+func ImportLocalAddonByKind(inst model.ServerInstance, kind, sourcePath string) (string, error) {
+	folder := ResolveFolder(inst, kind)
 	if folder == "" {
 		return "", errors.New("este servidor no soporta mods ni plugins")
 	}

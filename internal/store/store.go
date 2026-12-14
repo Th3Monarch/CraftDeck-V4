@@ -16,7 +16,7 @@ import (
 	"minecraft-server-manager/internal/model"
 )
 
-const CurrentSchemaVersion = 4
+const CurrentSchemaVersion = 5
 
 var versionExtractRe = regexp.MustCompile(`(\d+\.\d+(?:\.\d+)?)`)
 
@@ -109,8 +109,44 @@ func migrateStoreData(d *storeData) {
 		if inst.CreatedAt == "" {
 			inst.CreatedAt = time.Now().Format(time.RFC3339)
 		}
+		sanitizeInstance(inst)
 	}
 	d.Version = CurrentSchemaVersion
+}
+
+func sanitizeInstance(inst *model.ServerInstance) {
+	inst.AccentColor = SanitizeHexColor(inst.AccentColor)
+	inst.QuickCommands = SanitizeQuickCommands(inst.QuickCommands)
+	inst.Automation.DiscordColorHex = SanitizeHexColor(inst.Automation.DiscordColorHex)
+	inst.Automation.DiscordUsername = strings.TrimSpace(inst.Automation.DiscordUsername)
+	if len(inst.Automation.DiscordUsername) > 80 {
+		inst.Automation.DiscordUsername = inst.Automation.DiscordUsername[:80]
+	}
+	if len(inst.Tags) > 0 {
+		seen := make(map[string]struct{}, len(inst.Tags))
+		clean := make([]string, 0, len(inst.Tags))
+		for _, rawTag := range inst.Tags {
+			if len(clean) >= 8 {
+				break
+			}
+			tag := strings.TrimSpace(rawTag)
+			if tag == "" {
+				continue
+			}
+			if len(tag) > 24 {
+				tag = tag[:24]
+			}
+			low := strings.ToLower(tag)
+			if _, dup := seen[low]; dup {
+				continue
+			}
+			seen[low] = struct{}{}
+			clean = append(clean, tag)
+		}
+		inst.Tags = clean
+	} else {
+		inst.Tags = nil
+	}
 }
 
 func (s *Store) saveLocked() error {
@@ -169,6 +205,7 @@ func (s *Store) Add(inst model.ServerInstance) (model.ServerInstance, error) {
 	if inst.JvmPreset == "" {
 		inst.JvmPreset = "default"
 	}
+	sanitizeInstance(&inst)
 	s.data.Instances = append(s.data.Instances, inst)
 	if err := s.saveLocked(); err != nil {
 		return model.ServerInstance{}, err
@@ -182,6 +219,7 @@ func (s *Store) Update(inst model.ServerInstance) error {
 	defer s.mu.Unlock()
 	for i := range s.data.Instances {
 		if s.data.Instances[i].ID == inst.ID {
+			sanitizeInstance(&inst)
 			s.data.Instances[i] = inst
 			return s.saveLocked()
 		}
@@ -310,8 +348,13 @@ func FindServerJar(dir string) string {
 	// Priority order: specific loaders first, then generic server.jar, then fallback
 	priorities := []string{
 		"neoforge-",
+		"folia-",
 		"paper-",
 		"purpur-",
+		"spigot-",
+		"arclight-",
+		"mohist-",
+		"quilt-server",
 		"fabric-server",
 		"forge-",
 		"minecraft_server",
@@ -335,12 +378,22 @@ func DetectServerType(jarName string) model.ServerType {
 	switch {
 	case strings.Contains(lower, "neoforge"):
 		return model.TypeNeoForge
+	case strings.Contains(lower, "quilt"):
+		return model.TypeQuilt
 	case strings.Contains(lower, "fabric"):
 		return model.TypeFabric
+	case strings.Contains(lower, "folia"):
+		return model.TypeFolia
 	case strings.Contains(lower, "purpur"):
 		return model.TypePurpur
 	case strings.Contains(lower, "paper"):
 		return model.TypePaperMC
+	case strings.Contains(lower, "spigot"):
+		return model.TypeSpigot
+	case strings.Contains(lower, "arclight"):
+		return model.TypeArclight
+	case strings.Contains(lower, "mohist"):
+		return model.TypeMohist
 	case strings.Contains(lower, "forge"):
 		return model.TypeForge
 	case strings.Contains(lower, "minecraft_server") || lower == "server.jar":

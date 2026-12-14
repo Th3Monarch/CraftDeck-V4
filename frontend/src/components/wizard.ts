@@ -20,11 +20,27 @@ import {
   formatMemoryMB,
   formatSpeed,
   getServerTypeMeta,
+  isPluginServerType,
 } from '../utils/dom';
 import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
 import { showToast } from './toast';
 
-const LOADER_ORDER = ['papermc', 'purpur', 'fabric', 'neoforge', 'forge', 'vanilla'] as const;
+const LOADER_ORDER = [
+  'papermc',
+  'purpur',
+  'folia',
+  'spigot',
+  'fabric',
+  'quilt',
+  'neoforge',
+  'forge',
+  'arclight-fabric',
+  'arclight',
+  'mohist',
+  'vanilla',
+] as const;
+
+type WizardLoaderCardKey = (typeof LOADER_ORDER)[number];
 
 interface DownloadProgressEvent {
   phase: string;
@@ -35,6 +51,32 @@ interface DownloadProgressEvent {
   speedBps: number;
 }
 
+type ArclightSubLoader = 'fabric' | 'neoforge' | 'forge';
+
+function arclightBuildSubLoader(id: string): ArclightSubLoader {
+  const low = (id || '').toLowerCase();
+  if (low.includes('neoforge')) return 'neoforge';
+  if (low.includes('fabric')) return 'fabric';
+  return 'forge';
+}
+
+function versionSupportsArclightSubLoader(verId: string, sub: ArclightSubLoader): boolean {
+  if (sub === 'forge') return true;
+  const parts = verId.split('.').map((p) => parseInt(p, 10));
+  const major = parts[0] || 0;
+  const minor = parts[1] || 0;
+  const patch = parts[2] || 0;
+  if (major >= 26) return true;
+  if (major === 1 && (minor > 20 || (minor === 20 && patch >= 4))) return true;
+  return false;
+}
+
+function arclightSubLoaderLabel(sub: ArclightSubLoader): string {
+  if (sub === 'fabric') return 'Fabric';
+  if (sub === 'neoforge') return 'NeoForge';
+  return 'Forge';
+}
+
 export function openCreateWizard(
   sysInfo: model.SystemInfo,
   onCreated: (inst: model.ServerInstance) => void,
@@ -43,7 +85,10 @@ export function openCreateWizard(
 
   const state = {
     step: 1 as 1 | 2 | 3,
+    lastRenderedStep: 1 as 1 | 2 | 3,
+    selectedCard: 'papermc' as WizardLoaderCardKey,
     type: 'papermc' as string,
+    arclightSubLoader: 'fabric' as ArclightSubLoader,
     icon: defaultIconForType('papermc') as string,
     versions: [] as model.VersionEntry[],
     versionFilter: 'release' as 'release' | 'snapshot' | 'all',
@@ -114,10 +159,22 @@ export function openCreateWizard(
     }
   }
 
+  function getVisibleBuilds(): model.BuildEntry[] {
+    if (state.type !== 'arclight') return state.builds;
+    return state.builds.filter((b) => arclightBuildSubLoader(b.id) === state.arclightSubLoader);
+  }
+
+  function pickBestBuild() {
+    const visible = getVisibleBuilds();
+    const rec = visible.find((b) => b.recommended) || visible[0];
+    state.selectedBuild = rec ? rec.id : '';
+  }
+
   function suggestNameAndDir() {
     const meta = getServerTypeMeta(state.type);
     if (!state.name) {
-      state.name = `${meta.label} ${state.selectedVersion || ''}`.trim();
+      const baseLabel = state.type === 'arclight' ? `${meta.label} ${arclightSubLoaderLabel(state.arclightSubLoader)}` : meta.label;
+      state.name = `${baseLabel} ${state.selectedVersion || ''}`.trim();
     }
     if (!state.dirCustom) {
       const slug = state.name.replace(/[^a-zA-Z0-9._ -]/g, '').replace(/\s+/g, '-') || 'server';
@@ -137,7 +194,11 @@ export function openCreateWizard(
     try {
       if (forceRefresh) await RefreshVersionCache();
       state.versions = await GetVersions(state.type);
-      const firstRel = state.versions.find((v) => v.type === 'release') || state.versions[0];
+      const pool =
+        state.type === 'arclight'
+          ? state.versions.filter((v) => versionSupportsArclightSubLoader(v.id, state.arclightSubLoader))
+          : state.versions;
+      const firstRel = pool.find((v) => v.type === 'release') || pool[0] || state.versions[0];
       if (firstRel) {
         await selectVersion(firstRel.id);
       }
@@ -170,8 +231,7 @@ export function openCreateWizard(
         : GetBuilds(state.type, verId)
             .then((list) => {
               state.builds = list || [];
-              const rec = state.builds.find((b) => b.recommended) || state.builds[0];
-              if (rec) state.selectedBuild = rec.id;
+              pickBestBuild();
             })
             .catch((err) => {
               showToast(t('wizard.errBuilds', { error: errorMessage(err) }), 'error');
@@ -216,7 +276,7 @@ export function openCreateWizard(
         mcVersion: state.selectedVersion,
         build: state.selectedBuild,
         memoryMB: state.memoryMB,
-        jvmPreset: state.type === 'papermc' || state.type === 'purpur' ? 'aikar' : 'default',
+        jvmPreset: isPluginServerType(state.type) ? 'aikar' : 'default',
         javaPath: state.javaPath,
         port: state.port,
         onlineMode: state.onlineMode,
@@ -256,29 +316,75 @@ export function openCreateWizard(
     );
   }
 
+  function renderArclightVariantBar(onSwitch: () => void): HTMLElement {
+    const opts: Array<{ id: ArclightSubLoader; label: string }> = [
+      { id: 'fabric', label: t('wizard.arclightFabric') },
+      { id: 'neoforge', label: t('wizard.arclightNeoforge') },
+      { id: 'forge', label: t('wizard.arclightForge') },
+    ];
+    const grp = el('div', { className: 'filter-group' });
+    for (const opt of opts) {
+      const btn = el(
+        'button',
+        { type: 'button', className: `filter-pill${state.arclightSubLoader === opt.id ? ' active' : ''}` },
+        opt.label,
+      );
+      btn.addEventListener('click', () => {
+        if (state.arclightSubLoader === opt.id) return;
+        state.arclightSubLoader = opt.id;
+        state.name = '';
+        state.dirCustom = false;
+        onSwitch();
+      });
+      grp.appendChild(btn);
+    }
+    return el(
+      'div',
+      { className: 'field' },
+      el('label', { className: 'field-label' }, t('wizard.arclightVariantLabel')),
+      grp,
+    );
+  }
+
   function renderStep1(): Node[] {
     const grid = el('div', { className: 'loader-grid' });
     for (const key of LOADER_ORDER) {
-      const meta = getServerTypeMeta(key);
+      const isArclightFabric = key === 'arclight-fabric';
+      const baseType = isArclightFabric ? 'arclight' : key;
+      const meta = getServerTypeMeta(baseType);
+      const cardName = isArclightFabric ? t('wizard.arclightFabricCardName') : meta.label;
+      const cardTag = isArclightFabric ? t('wizard.arclightFabricCardTag') : meta.tag;
+      const cardDesc = isArclightFabric ? t('wizard.arclightFabricCardDesc') : meta.desc;
+      const badgeCls = isArclightFabric ? 'badge-fabric' : meta.colorClass;
+
       const card = el(
         'button',
-        { className: `loader-card${state.type === key ? ' selected' : ''}` },
-        createServerEmblem(defaultIconForType(key), key, 42),
+        { className: `loader-card${state.selectedCard === key ? ' selected' : ''}` },
+        createServerEmblem(isArclightFabric ? 'fabric' : defaultIconForType(baseType), baseType, 42),
         el(
           'div',
           { className: 'loader-card-info' },
           el(
             'div',
             { className: 'loader-card-head' },
-            el('span', { className: 'loader-card-name' }, meta.label),
-            el('span', { className: `badge ${meta.colorClass}` }, meta.tag),
+            el('span', { className: 'loader-card-name' }, cardName),
+            el('span', { className: `badge ${badgeCls}` }, cardTag),
           ),
-          el('div', { className: 'loader-card-desc' }, meta.desc),
+          el('div', { className: 'loader-card-desc' }, cardDesc),
         ),
       );
       card.addEventListener('click', () => {
-        state.type = key;
-        state.icon = defaultIconForType(key);
+        state.selectedCard = key;
+        state.type = baseType;
+        if (isArclightFabric) {
+          state.arclightSubLoader = 'fabric';
+          state.icon = 'fabric';
+        } else {
+          if (key === 'arclight') {
+            state.arclightSubLoader = 'neoforge';
+          }
+          state.icon = defaultIconForType(baseType);
+        }
         state.versions = [];
         state.selectedVersion = '';
         state.name = '';
@@ -287,11 +393,34 @@ export function openCreateWizard(
       });
       grid.appendChild(card);
     }
-    return [el('p', { className: 'modal-text' }, t('wizard.step1Intro')), grid];
+    const out: Node[] = [el('p', { className: 'modal-text' }, t('wizard.step1Intro'))];
+    if (state.type === 'arclight') {
+      out.push(
+        renderArclightVariantBar(() => {
+          state.selectedCard = state.arclightSubLoader === 'fabric' ? 'arclight-fabric' : 'arclight';
+          render();
+        }),
+      );
+    }
+    out.push(grid);
+    return out;
   }
 
   function renderStep2(): Node[] {
     const nodes: Node[] = [];
+    if (state.type === 'arclight') {
+      nodes.push(
+        renderArclightVariantBar(() => {
+          const compat = state.versions.filter((v) => versionSupportsArclightSubLoader(v.id, state.arclightSubLoader));
+          if (!compat.some((v) => v.id === state.selectedVersion) && compat.length > 0) {
+            selectVersion(compat[0].id);
+            return;
+          }
+          pickBestBuild();
+          render();
+        }),
+      );
+    }
     const hasSnapshots = state.versions.some((v) => v.type !== 'release');
 
     const topBar = el('div', { className: 'input-row' });
@@ -343,6 +472,7 @@ export function openCreateWizard(
       }
       const q = state.versionSearch.trim().toLowerCase();
       const filtered = state.versions.filter((v) => {
+        if (state.type === 'arclight' && !versionSupportsArclightSubLoader(v.id, state.arclightSubLoader)) return false;
         if (hasSnapshots && state.versionFilter === 'release' && v.type !== 'release') return false;
         if (hasSnapshots && state.versionFilter === 'snapshot' && v.type === 'release') return false;
         if (q && !v.id.toLowerCase().includes(q)) return false;
@@ -376,13 +506,18 @@ export function openCreateWizard(
     nodes.push(el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.versionLabel')), verList));
 
     if (state.type !== 'vanilla') {
-      const buildSelect = el('select', { className: 'select', disabled: state.loadingBuilds }) as HTMLSelectElement;
+      const visibleBuilds = getVisibleBuilds();
+      const buildSelect = el('select', { className: 'select', disabled: state.loadingBuilds || visibleBuilds.length === 0 }) as HTMLSelectElement;
       if (state.loadingBuilds) {
         buildSelect.appendChild(el('option', { value: '' }, t('wizard.loadingBuilds')));
-      } else if (state.builds.length === 0) {
-        buildSelect.appendChild(el('option', { value: '' }, t('wizard.noBuilds')));
+      } else if (visibleBuilds.length === 0) {
+        const emptyText =
+          state.type === 'arclight'
+            ? t('wizard.arclightNoSubBuilds', { loader: arclightSubLoaderLabel(state.arclightSubLoader), version: state.selectedVersion })
+            : t('wizard.noBuilds');
+        buildSelect.appendChild(el('option', { value: '' }, emptyText));
       } else {
-        for (const b of state.builds) {
+        for (const b of visibleBuilds) {
           buildSelect.appendChild(
             el(
               'option',
@@ -608,6 +743,10 @@ export function openCreateWizard(
   }
 
   function render() {
+    const sameStep = state.lastRenderedStep === state.step;
+    const prevScroll = sameStep ? body.scrollTop : 0;
+    state.lastRenderedStep = state.step;
+
     clearChildren(body);
     clearChildren(footer);
     closeBtn.disabled = state.installing;
@@ -661,6 +800,12 @@ export function openCreateWizard(
         installBtn.addEventListener('click', startInstallation);
         footer.append(backBtn, installBtn);
       }
+    }
+
+    if (sameStep && prevScroll > 0) {
+      body.scrollTop = prevScroll;
+    } else if (!sameStep) {
+      body.scrollTop = 0;
     }
   }
 

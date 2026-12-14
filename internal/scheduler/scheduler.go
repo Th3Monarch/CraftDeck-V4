@@ -118,6 +118,14 @@ func (s *Service) tickScheduledBackups() {
 	}
 }
 
+func discordOpts(cfg model.AutomationConfig) DiscordEmbedOptions {
+	return DiscordEmbedOptions{
+		Username:  cfg.DiscordUsername,
+		AvatarURL: cfg.DiscordAvatarURL,
+		ColorHex:  cfg.DiscordColorHex,
+	}
+}
+
 func (s *Service) runBackupAndPrune(inst model.ServerInstance) {
 	info, err := s.hooks.CreateBackup(inst.ID)
 	if err != nil {
@@ -130,12 +138,22 @@ func (s *Service) runBackupAndPrune(inst model.ServerInstance) {
 		s.hooks.NotifyUI("info", fmt.Sprintf("Backup programado creado para %s (%s)", inst.Name, info.SizeDisplay))
 	}
 	if inst.Automation.NotifyBackup && inst.Automation.DiscordWebhookURL != "" {
-		_ = SendDiscordEmbed(
+		desc := FormatTemplate(
+			inst.Automation.MsgBackup,
+			"Archivo: `{file}` ({size})",
+			map[string]string{
+				"server": inst.Name,
+				"file":   info.Name,
+				"size":   info.SizeDisplay,
+			},
+		)
+		_ = SendDiscordEmbedCustom(
 			context.Background(),
 			inst.Automation.DiscordWebhookURL,
 			fmt.Sprintf("💾 Backup completado · %s", inst.Name),
-			fmt.Sprintf("Archivo: `%s` (%s)", info.Name, info.SizeDisplay),
+			desc,
 			ColorBlue,
+			discordOpts(inst.Automation),
 		)
 	}
 }
@@ -165,13 +183,24 @@ func (s *Service) OnServerStarted(inst model.ServerInstance) {
 	s.mu.Unlock()
 
 	if inst.Automation.NotifyStartStop && inst.Automation.DiscordWebhookURL != "" {
+		desc := FormatTemplate(
+			inst.Automation.MsgStart,
+			"Tipo: **{type} {version}** · Puerto: `{port}`",
+			map[string]string{
+				"server":  inst.Name,
+				"type":    string(inst.Type),
+				"version": inst.MCVersion,
+				"port":    fmt.Sprintf("%d", inst.Port),
+			},
+		)
 		go func() {
-			_ = SendDiscordEmbed(
+			_ = SendDiscordEmbedCustom(
 				context.Background(),
 				inst.Automation.DiscordWebhookURL,
 				fmt.Sprintf("🟢 Servidor iniciado · %s", inst.Name),
-				fmt.Sprintf("Tipo: **%s %s** · Puerto: `%d`", inst.Type, inst.MCVersion, inst.Port),
+				desc,
 				ColorGreen,
+				discordOpts(inst.Automation),
 			)
 		}()
 	}
@@ -189,13 +218,19 @@ func (s *Service) OnServerExited(serverID string, intentional bool, exitErr erro
 
 	if intentional || exitErr == nil {
 		if inst.Automation.NotifyStartStop && inst.Automation.DiscordWebhookURL != "" {
+			desc := FormatTemplate(
+				inst.Automation.MsgStop,
+				"El servidor se detuvo correctamente.",
+				map[string]string{"server": inst.Name},
+			)
 			go func() {
-				_ = SendDiscordEmbed(
+				_ = SendDiscordEmbedCustom(
 					context.Background(),
 					inst.Automation.DiscordWebhookURL,
 					fmt.Sprintf("🔴 Servidor detenido · %s", inst.Name),
-					"El servidor se detuvo correctamente.",
+					desc,
 					ColorAmber,
+					discordOpts(inst.Automation),
 				)
 			}()
 		}
@@ -204,13 +239,22 @@ func (s *Service) OnServerExited(serverID string, intentional bool, exitErr erro
 
 	// Unexpected crash!
 	if inst.Automation.NotifyCrash && inst.Automation.DiscordWebhookURL != "" {
+		desc := FormatTemplate(
+			inst.Automation.MsgCrash,
+			"El proceso terminó inesperadamente: `{error}`",
+			map[string]string{
+				"server": inst.Name,
+				"error":  fmt.Sprintf("%v", exitErr),
+			},
+		)
 		go func() {
-			_ = SendDiscordEmbed(
+			_ = SendDiscordEmbedCustom(
 				context.Background(),
 				inst.Automation.DiscordWebhookURL,
 				fmt.Sprintf("⚠️ Crash detectado · %s", inst.Name),
-				fmt.Sprintf("El proceso terminó inesperadamente: `%v`", exitErr),
+				desc,
 				ColorRed,
+				discordOpts(inst.Automation),
 			)
 		}()
 	}

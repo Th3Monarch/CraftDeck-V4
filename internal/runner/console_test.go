@@ -57,4 +57,33 @@ func TestDetectLogLevel(t *testing.T) {
 	if got := DetectLogLevel("[12:00:00] [Server thread/INFO]: Done (2.1s)!"); got != "info" {
 		t.Errorf("expected info, got %s", got)
 	}
+	if got := DetectLogLevel("[10:40:15 WARN] [Arclight]: Something needs attention"); got != "warn" {
+		t.Errorf("expected warn for Arclight/Paper format, got %s", got)
+	}
+	if got := DetectLogLevel("[10:40:15 ERROR] [Arclight]: Failed to load mixin"); got != "error" {
+		t.Errorf("expected error for Arclight/Paper format, got %s", got)
+	}
+}
+
+func TestCleanConsoleLineANSI(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"\x1b[m\x1b[0m[10:40:14 INFO] [Minecraft]: Debug logging is enabled", "[10:40:14 INFO] [Minecraft]: Debug logging is enabled"},
+		{"\x1b[38;2;255;170;0m[10:40:15 WARN] [Arclight]: Mixed color\x1b[m\r", "[10:40:15 WARN] [Arclight]: Mixed color"},
+		{"\x1b]0;Minecraft Server\x07\x1b[?1h\x1b[K[10:40:16 INFO]: Done!", "[10:40:16 INFO]: Done!"},
+		{"\x1b[m\x1b[0m", ""},
+	}
+	for _, tc := range cases {
+		if got := CleanConsoleLine(tc.in); got != tc.want {
+			t.Errorf("CleanConsoleLine(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	buf := NewConsoleBuffer(10)
+	entry := buf.Append("\x1b[m\x1b[0m[10:40:15 WARN] [Arclight]: Test warning", "")
+	if entry.Text != "[10:40:15 WARN] [Arclight]: Test warning" || entry.Level != "warn" {
+		t.Fatalf("unexpected cleaned ConsoleBuffer entry: %+v", entry)
+	}
 }

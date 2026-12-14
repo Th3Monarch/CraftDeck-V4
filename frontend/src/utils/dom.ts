@@ -88,6 +88,14 @@ export interface ServerTypeMeta {
   accentHex: string;
 }
 
+export function isPluginServerType(typeKey: string): boolean {
+  return typeKey === 'papermc' || typeKey === 'purpur' || typeKey === 'folia' || typeKey === 'spigot';
+}
+
+export function supportsGeyserCrossplay(typeKey: string): boolean {
+  return isPluginServerType(typeKey) || typeKey === 'arclight' || typeKey === 'mohist';
+}
+
 export function getServerTypeMeta(typeKey: string): ServerTypeMeta {
   switch (typeKey) {
     case 'papermc':
@@ -108,6 +116,24 @@ export function getServerTypeMeta(typeKey: string): ServerTypeMeta {
         colorClass: 'badge-purpur',
         accentHex: '#a855f7',
       };
+    case 'folia':
+      return {
+        label: 'Folia',
+        tag: t('loaders.folia.tag'),
+        category: 'plugins',
+        desc: t('loaders.folia.desc'),
+        colorClass: 'badge-folia',
+        accentHex: '#10b981',
+      };
+    case 'spigot':
+      return {
+        label: 'Spigot',
+        tag: t('loaders.spigot.tag'),
+        category: 'plugins',
+        desc: t('loaders.spigot.desc'),
+        colorClass: 'badge-spigot',
+        accentHex: '#eab308',
+      };
     case 'fabric':
       return {
         label: 'Fabric',
@@ -116,6 +142,15 @@ export function getServerTypeMeta(typeKey: string): ServerTypeMeta {
         desc: t('loaders.fabric.desc'),
         colorClass: 'badge-fabric',
         accentHex: '#f59e0b',
+      };
+    case 'quilt':
+      return {
+        label: 'Quilt',
+        tag: t('loaders.quilt.tag'),
+        category: 'mods',
+        desc: t('loaders.quilt.desc'),
+        colorClass: 'badge-quilt',
+        accentHex: '#c084fc',
       };
     case 'neoforge':
       return {
@@ -134,6 +169,24 @@ export function getServerTypeMeta(typeKey: string): ServerTypeMeta {
         desc: t('loaders.forge.desc'),
         colorClass: 'badge-forge',
         accentHex: '#818cf8',
+      };
+    case 'arclight':
+      return {
+        label: 'Arclight',
+        tag: t('loaders.arclight.tag'),
+        category: 'mods',
+        desc: t('loaders.arclight.desc'),
+        colorClass: 'badge-arclight',
+        accentHex: '#06b6d4',
+      };
+    case 'mohist':
+      return {
+        label: 'Mohist',
+        tag: t('loaders.mohist.tag'),
+        category: 'mods',
+        desc: t('loaders.mohist.desc'),
+        colorClass: 'badge-mohist',
+        accentHex: '#f43f5e',
       };
     case 'vanilla':
       return {

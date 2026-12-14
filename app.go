@@ -22,6 +22,7 @@ import (
 	"minecraft-server-manager/internal/downloader"
 	"minecraft-server-manager/internal/files"
 	"minecraft-server-manager/internal/java"
+	"minecraft-server-manager/internal/media"
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/modrinth"
 	"minecraft-server-manager/internal/network"
@@ -39,6 +40,7 @@ type App struct {
 	ctx        context.Context
 	store      *store.Store
 	settings   *store.SettingsStore
+	media      *media.Store
 	downloader *downloader.Service
 	modrinth   *modrinth.Service
 	network    *network.Manager
@@ -90,9 +92,16 @@ func NewApp() *App {
 	}
 	settingsStore := store.NewSettingsStore(settingsPath)
 
+	mediaDir, err := media.DefaultMediaDir()
+	if err != nil {
+		mediaDir = "media"
+	}
+	mediaStore := media.NewStore(mediaDir)
+
 	a := &App{
 		store:      st,
 		settings:   settingsStore,
+		media:      mediaStore,
 		downloader: downloader.NewService(),
 		modrinth:   modrinth.NewService(),
 	}
@@ -131,6 +140,7 @@ func NewApp() *App {
 			if a.ctx != nil {
 				wailsRuntime.EventsEmit(a.ctx, "server:status", st)
 			}
+			a.network.RefreshServerListening()
 		},
 		OnExit: func(serverID string, intentional bool, exitErr error) {
 			a.scheduler.OnServerExited(serverID, intentional, exitErr)
@@ -193,6 +203,168 @@ func (a *App) GetAppSettings() model.AppSettings {
 // SaveAppSettings updates and persists global preferences.
 func (a *App) SaveAppSettings(next model.AppSettings) (model.AppSettings, error) {
 	return a.settings.Save(next)
+}
+
+// GetAllCustomMedia returns all locally stored customization images as filename -> dataURL.
+func (a *App) GetAllCustomMedia() map[string]string {
+	return a.media.ListAllDataURLs()
+}
+
+// UploadAppWallpaper opens an image picker, optimizes the chosen wallpaper, and saves it to settings.
+func (a *App) UploadAppWallpaper() (model.MediaUploadResult, error) {
+	src, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title: "Seleccionar fondo de pantalla",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Imágenes (PNG, JPG, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.gif"},
+		},
+	})
+	if err != nil || src == "" {
+		return model.MediaUploadResult{}, err
+	}
+	fileName, dataURL, err := a.media.SaveWallpaper(src)
+	if err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	cur := a.settings.Get()
+	cur.WallpaperFile = fileName
+	if _, err := a.settings.Save(cur); err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	return model.MediaUploadResult{FileName: fileName, DataURL: dataURL}, nil
+}
+
+// ClearAppWallpaper removes the active wallpaper (and deletes uploaded local media if applicable).
+func (a *App) ClearAppWallpaper() (model.AppSettings, error) {
+	cur := a.settings.Get()
+	if cur.WallpaperFile != "" && !strings.HasPrefix(cur.WallpaperFile, "preset:") {
+		a.media.Delete(cur.WallpaperFile)
+	}
+	cur.WallpaperFile = ""
+	return a.settings.Save(cur)
+}
+
+// UploadServerCustomIcon uploads and resizes a custom 128x128 PNG icon for a server profile.
+func (a *App) UploadServerCustomIcon(serverID string) (model.MediaUploadResult, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.MediaUploadResult{}, errors.New("servidor no encontrado")
+	}
+	src, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title: "Seleccionar ícono personalizado",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Imágenes (PNG, JPG, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.gif"},
+		},
+	})
+	if err != nil || src == "" {
+		return model.MediaUploadResult{}, err
+	}
+	fileName, dataURL, err := a.media.SaveServerIcon(serverID, src)
+	if err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	inst.CustomIcon = fileName
+	if err := a.store.Update(inst); err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	return model.MediaUploadResult{FileName: fileName, DataURL: dataURL}, nil
+}
+
+// ClearServerCustomIcon removes a server's uploaded custom icon and reverts to its SVG emblem.
+func (a *App) ClearServerCustomIcon(serverID string) (model.ServerInstance, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.ServerInstance{}, errors.New("servidor no encontrado")
+	}
+	if inst.CustomIcon != "" {
+		a.media.Delete(inst.CustomIcon)
+		inst.CustomIcon = ""
+	}
+	if err := a.store.Update(inst); err != nil {
+		return model.ServerInstance{}, err
+	}
+	return inst, nil
+}
+
+// UploadServerBanner uploads and crops a 720x225 custom banner image for a server card.
+func (a *App) UploadServerBanner(serverID string) (model.MediaUploadResult, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.MediaUploadResult{}, errors.New("servidor no encontrado")
+	}
+	src, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title: "Seleccionar banner del servidor",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Imágenes (PNG, JPG, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.gif"},
+		},
+	})
+	if err != nil || src == "" {
+		return model.MediaUploadResult{}, err
+	}
+	fileName, dataURL, err := a.media.SaveServerBanner(serverID, src)
+	if err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	inst.CustomBanner = fileName
+	if err := a.store.Update(inst); err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	return model.MediaUploadResult{FileName: fileName, DataURL: dataURL}, nil
+}
+
+// ClearServerBanner removes a server's active banner (deleting local uploaded media if not a built-in preset).
+func (a *App) ClearServerBanner(serverID string) (model.ServerInstance, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.ServerInstance{}, errors.New("servidor no encontrado")
+	}
+	if inst.CustomBanner != "" && !strings.HasPrefix(inst.CustomBanner, "preset:") {
+		a.media.Delete(inst.CustomBanner)
+	}
+	inst.CustomBanner = ""
+	if err := a.store.Update(inst); err != nil {
+		return model.ServerInstance{}, err
+	}
+	return inst, nil
+}
+
+// ExportThemeProfile saves the user's current appearance settings to a shareable JSON file.
+func (a *App) ExportThemeProfile() (string, error) {
+	dest, err := wailsRuntime.SaveFileDialog(a.ctx, wailsRuntime.SaveDialogOptions{
+		Title:           "Exportar apariencia de CraftDeck",
+		DefaultFilename: "craftdeck-theme.json",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Perfil de CraftDeck (*.json)", Pattern: "*.json"},
+		},
+	})
+	if err != nil || dest == "" {
+		return "", err
+	}
+	raw, err := a.settings.ExportThemeProfileJSON()
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(dest, raw, 0o600); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+// ImportThemeProfile loads a shareable CraftDeck appearance JSON file and applies it.
+func (a *App) ImportThemeProfile() (model.AppSettings, error) {
+	src, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title: "Importar apariencia de CraftDeck",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Perfil de CraftDeck (*.json)", Pattern: "*.json"},
+		},
+	})
+	if err != nil || src == "" {
+		return a.settings.Get(), err
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return a.settings.Get(), err
+	}
+	return a.settings.ImportThemeProfileJSON(raw)
 }
 
 // CheckAppUpdate checks GitHub Releases for a newer version of CraftDeck.
@@ -360,12 +532,20 @@ func (a *App) UpdateServerConfig(inst model.ServerInstance) (model.ServerInstanc
 	if inst.JvmPreset != "" {
 		existing.JvmPreset = inst.JvmPreset
 	}
+	existing.CustomIcon = inst.CustomIcon
+	existing.CustomBanner = inst.CustomBanner
+	existing.AccentColor = inst.AccentColor
+	existing.Tags = inst.Tags
+	existing.QuickCommands = inst.QuickCommands
 	existing.CustomArgs = inst.CustomArgs
 	existing.JavaPath = inst.JavaPath
 	existing.Automation = inst.Automation
 
 	if err := a.store.Update(existing); err != nil {
 		return model.ServerInstance{}, err
+	}
+	if updated, ok := a.store.Get(existing.ID); ok {
+		return updated, nil
 	}
 	return existing, nil
 }
@@ -381,6 +561,12 @@ func (a *App) DeleteServer(serverID string, deleteFiles bool) error {
 	}
 	if err := a.store.Delete(serverID); err != nil {
 		return err
+	}
+	if inst.CustomIcon != "" {
+		a.media.Delete(inst.CustomIcon)
+	}
+	if inst.CustomBanner != "" {
+		a.media.Delete(inst.CustomBanner)
 	}
 	a.runner.Forget(serverID)
 	if deleteFiles && inst.Dir != "" {
@@ -588,24 +774,32 @@ func (a *App) AnalyzeServerDiagnostics(serverID string) []model.DiagnosticIssue 
 
 // ── Modrinth Mods & Plugins ───────────────────────────────
 
-func (a *App) SearchAddons(serverID, query string) ([]model.AddonProject, error) {
+func (a *App) GetAddonCapabilities(serverID string) (model.AddonCapabilities, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.AddonCapabilities{}, errors.New("servidor no encontrado")
+	}
+	return modrinth.CapabilitiesFor(inst), nil
+}
+
+func (a *App) SearchAddons(serverID, kind, query string) ([]model.AddonProject, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return nil, errors.New("servidor no encontrado")
 	}
-	return a.modrinth.Search(a.ctx, inst.Type, inst.MCVersion, query, 24)
+	return a.modrinth.SearchByKind(a.ctx, inst, kind, query, 24)
 }
 
-func (a *App) ListInstalledAddons(serverID string) ([]model.InstalledAddon, error) {
+func (a *App) ListInstalledAddons(serverID, kind string) ([]model.InstalledAddon, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return nil, errors.New("servidor no encontrado")
 	}
-	return modrinth.ListInstalled(inst)
+	return modrinth.ListInstalledByKind(inst, kind)
 }
 
-func (a *App) InstallAddon(serverID, projectID string) (model.AddonInstallResult, error) {
-	done, err := a.beginOp("addon:"+serverID+":"+projectID, "este mod/plugin ya se está instalando")
+func (a *App) InstallAddon(serverID, kind, projectID string) (model.AddonInstallResult, error) {
+	done, err := a.beginOp("addon:"+serverID+":"+kind+":"+projectID, "este mod/plugin ya se está instalando")
 	if err != nil {
 		return model.AddonInstallResult{}, err
 	}
@@ -615,7 +809,7 @@ func (a *App) InstallAddon(serverID, projectID string) (model.AddonInstallResult
 	if !ok {
 		return model.AddonInstallResult{}, errors.New("servidor no encontrado")
 	}
-	return a.modrinth.Install(a.ctx, inst, projectID)
+	return a.modrinth.InstallByKind(a.ctx, inst, kind, projectID)
 }
 
 func (a *App) InstallGeyserCrossplay(serverID string) ([]string, error) {
@@ -632,23 +826,23 @@ func (a *App) InstallGeyserCrossplay(serverID string) ([]string, error) {
 	return a.modrinth.InstallGeyserCrossplay(a.ctx, inst)
 }
 
-func (a *App) ToggleAddon(serverID, fileName string) (string, error) {
+func (a *App) ToggleAddon(serverID, kind, fileName string) (string, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return "", errors.New("servidor no encontrado")
 	}
-	return modrinth.ToggleAddon(inst, fileName)
+	return modrinth.ToggleAddonByKind(inst, kind, fileName)
 }
 
-func (a *App) DeleteAddon(serverID, fileName string) error {
+func (a *App) DeleteAddon(serverID, kind, fileName string) error {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
-	return modrinth.DeleteAddon(inst, fileName)
+	return modrinth.DeleteAddonByKind(inst, kind, fileName)
 }
 
-func (a *App) ImportLocalAddon(serverID string) (string, error) {
+func (a *App) ImportLocalAddon(serverID, kind string) (string, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return "", errors.New("servidor no encontrado")
@@ -657,7 +851,7 @@ func (a *App) ImportLocalAddon(serverID string) (string, error) {
 	if err != nil || picked == "" {
 		return "", err
 	}
-	return modrinth.ImportLocalAddon(inst, picked)
+	return modrinth.ImportLocalAddonByKind(inst, kind, picked)
 }
 
 // ── Worlds & File Explorer ────────────────────────────────
@@ -728,12 +922,74 @@ func (a *App) WriteServerFile(serverID, relPath, content string) error {
 
 // ── Network, UPnP, playit.gg & Discord ────────────────────
 
+// resolveServerPorts reads the live server-port from server.properties (syncing inst.Port if drifted)
+// and detects GeyserMC Bedrock UDP port (default 19132) if installed in plugins/.
+func (a *App) resolveServerPorts(inst model.ServerInstance) (javaPort int, bedrockPort int, geyserDetected bool) {
+	javaPort = inst.Port
+	if javaPort <= 0 || javaPort > 65535 {
+		javaPort = 25565
+	}
+	if props, err := serverfiles.LoadProperties(inst.Dir); err == nil {
+		if rawPort := strings.TrimSpace(props["server-port"]); rawPort != "" {
+			if p, perr := strconv.Atoi(rawPort); perr == nil && p > 0 && p <= 65535 {
+				javaPort = p
+				if inst.Port != p {
+					inst.Port = p
+					_ = a.store.Update(inst)
+				}
+			}
+		}
+	}
+
+	bedrockPort = 19132
+	pluginsDir := filepath.Join(inst.Dir, "plugins")
+	if entries, err := os.ReadDir(pluginsDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			low := strings.ToLower(e.Name())
+			if strings.Contains(low, "geyser") && strings.HasSuffix(low, ".jar") {
+				geyserDetected = true
+				break
+			}
+		}
+	}
+	if geyserDetected {
+		if rawCfg, err := os.ReadFile(filepath.Join(pluginsDir, "Geyser-Spigot", "config.yml")); err == nil {
+			inBedrock := false
+			for _, line := range strings.Split(string(rawCfg), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+					inBedrock = strings.HasPrefix(trimmed, "bedrock:")
+					continue
+				}
+				if inBedrock && strings.HasPrefix(trimmed, "port:") {
+					val := strings.TrimSpace(strings.TrimPrefix(trimmed, "port:"))
+					if idx := strings.Index(val, "#"); idx >= 0 {
+						val = strings.TrimSpace(val[:idx])
+					}
+					if bp, berr := strconv.Atoi(val); berr == nil && bp > 0 && bp <= 65535 {
+						bedrockPort = bp
+					}
+					break
+				}
+			}
+		}
+	}
+	return javaPort, bedrockPort, geyserDetected
+}
+
 func (a *App) GetNetworkInfo(serverID string) (model.NetworkInfo, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return model.NetworkInfo{}, errors.New("servidor no encontrado")
 	}
-	return a.network.GetNetworkInfo(inst.Port), nil
+	javaPort, bedrockPort, geyser := a.resolveServerPorts(inst)
+	return a.network.GetNetworkInfo(javaPort, bedrockPort, geyser), nil
 }
 
 func (a *App) OpenUPnPPort(serverID string) (string, error) {
@@ -741,7 +997,8 @@ func (a *App) OpenUPnPPort(serverID string) (string, error) {
 	if !ok {
 		return "", errors.New("servidor no encontrado")
 	}
-	return a.network.OpenUPnP(a.ctx, inst.Port)
+	javaPort, _, _ := a.resolveServerPorts(inst)
+	return a.network.OpenUPnP(a.ctx, javaPort)
 }
 
 func (a *App) CloseUPnPPort(serverID string) error {
@@ -749,32 +1006,127 @@ func (a *App) CloseUPnPPort(serverID string) error {
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
-	return a.network.CloseUPnP(a.ctx, inst.Port)
+	javaPort, _, _ := a.resolveServerPorts(inst)
+	return a.network.CloseUPnP(a.ctx, javaPort)
 }
 
 func (a *App) GetTunnelStatus() model.TunnelStatus {
-	return a.network.Tunnel().Status()
+	return a.network.ActiveTunnelStatus()
+}
+
+func (a *App) ListTunnelProviders() []model.TunnelProviderInfo {
+	return a.network.ListTunnelProviders()
+}
+
+func (a *App) InstallTunnelProvider(provider string) error {
+	done, err := a.beginOp("tunnel-install:"+provider, "el proveedor de túnel ya se está instalando")
+	if err != nil {
+		return err
+	}
+	defer done()
+	return a.network.InstallTunnelProvider(a.ctx, provider)
+}
+
+func (a *App) StartTunnel(provider string, serverID string) error {
+	port := 25565
+	serverName := ""
+	if inst, ok := a.store.Get(serverID); ok {
+		port, _, _ = a.resolveServerPorts(inst)
+		serverName = inst.Name
+	}
+	return a.network.StartTunnel(provider, serverID, serverName, port)
+}
+
+func (a *App) StopTunnel() {
+	a.network.StopAllTunnels()
+}
+
+func (a *App) ResetPlayitLink() error {
+	return a.network.ResetPlayitLink()
 }
 
 func (a *App) DownloadPlayitAgent() error {
-	return a.network.Tunnel().Download(a.ctx)
+	return a.InstallTunnelProvider("playit")
 }
 
 func (a *App) StartPlayitTunnel() error {
-	return a.network.Tunnel().Start()
+	return a.network.StartTunnel("playit", "", "", 25565)
 }
 
 func (a *App) StopPlayitTunnel() {
-	a.network.Tunnel().Stop()
+	a.network.StopAllTunnels()
 }
 
-func (a *App) TestDiscordWebhook(webhookURL, serverName string) error {
-	return scheduler.SendDiscordEmbed(
+// ── Private Mesh VPN (Tailscale / Radmin VPN) & Windows Firewall ──
+
+func (a *App) GetVPNOverview(serverID string) (model.VPNOverview, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.VPNOverview{}, errors.New("servidor no encontrado")
+	}
+	javaPort, bedrockPort, geyser := a.resolveServerPorts(inst)
+	return a.network.GetVPNOverview(javaPort, bedrockPort, geyser), nil
+}
+
+func (a *App) ConnectTailscale() (string, error) {
+	done, err := a.beginOp("vpn:tailscale-connect", "Tailscale ya se está conectando")
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	return network.ConnectTailscale()
+}
+
+func (a *App) DisconnectTailscale() error {
+	return network.DisconnectTailscale()
+}
+
+func (a *App) LaunchRadminVPN() error {
+	return network.LaunchRadminVPN()
+}
+
+func (a *App) InstallVPNProvider(provider string) error {
+	done, err := a.beginOp("vpn:install:"+provider, "esta VPN ya se está instalando")
+	if err != nil {
+		return err
+	}
+	defer done()
+	return network.InstallVPNProvider(a.ctx, provider)
+}
+
+func (a *App) AllowServerFirewall(serverID string) (model.FirewallStatus, error) {
+	done, err := a.beginOp("firewall:"+serverID, "ya se están configurando las reglas del Firewall")
+	if err != nil {
+		return model.FirewallStatus{}, err
+	}
+	defer done()
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.FirewallStatus{}, errors.New("servidor no encontrado")
+	}
+	javaPort, bedrockPort, geyser := a.resolveServerPorts(inst)
+	if err := network.AllowFirewallPorts(javaPort, bedrockPort, geyser); err != nil {
+		return model.FirewallStatus{}, err
+	}
+	return network.CheckFirewallRules(javaPort, bedrockPort, geyser), nil
+}
+
+func (a *App) TestVPNPort(ip string, port int) bool {
+	return network.IsAddrListening(ip, port)
+}
+
+func (a *App) TestDiscordWebhook(webhookURL, serverName, botName, avatarURL, colorHex string) error {
+	return scheduler.SendDiscordEmbedCustom(
 		a.ctx,
 		webhookURL,
 		fmt.Sprintf("✅ Conexión exitosa · %s", serverName),
 		"CraftDeck enviará alertas automáticas de este servidor aquí.",
 		scheduler.ColorGreen,
+		scheduler.DiscordEmbedOptions{
+			Username:  botName,
+			AvatarURL: avatarURL,
+			ColorHex:  colorHex,
+		},
 	)
 }
 
@@ -789,10 +1141,31 @@ func (a *App) GetProperties(serverID string) (map[string]string, error) {
 }
 
 func (a *App) SaveProperties(serverID string, props map[string]string) error {
+	return a.SavePropertiesAndRestart(serverID, props, false)
+}
+
+// SavePropertiesAndRestart persists server.properties safely. When restartIfRunning is true and the server is online,
+// it stops the server FIRST so Minecraft cannot overwrite server.properties on shutdown, writes the new values, then starts it again.
+func (a *App) SavePropertiesAndRestart(serverID string, props map[string]string, restartIfRunning bool) error {
+	done, err := a.beginOp("props:"+serverID, "ya se está guardando server.properties")
+	if err != nil {
+		return err
+	}
+	defer done()
+
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
+
+	wasRunning := a.runner.IsRunning(serverID)
+	if restartIfRunning && wasRunning {
+		if err := a.runner.Stop(serverID, false); err != nil {
+			return fmt.Errorf("no se pudo detener el servidor antes de guardar: %w", err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
 	if err := serverfiles.SaveProperties(inst.Dir, props); err != nil {
 		return err
 	}
@@ -801,6 +1174,10 @@ func (a *App) SaveProperties(serverID string, props map[string]string) error {
 			inst.Port = p
 			_ = a.store.Update(inst)
 		}
+	}
+
+	if restartIfRunning && wasRunning {
+		return a.StartServer(serverID)
 	}
 	return nil
 }

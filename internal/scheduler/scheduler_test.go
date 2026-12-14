@@ -55,3 +55,26 @@ func TestPruneBackupsAndWebhookValidation(t *testing.T) {
 		t.Fatal("expected non-discord webhook to be rejected")
 	}
 }
+
+
+func TestDiscordColorAndTemplateFormatting(t *testing.T) {
+	if got := ParseHexColor("#06b6d4", ColorGreen); got != 0x06B6D4 {
+		t.Fatalf("expected 0x06B6D4, got 0x%X", got)
+	}
+	if got := ParseHexColor("invalid", ColorAmber); got != ColorAmber {
+		t.Fatalf("expected fallback color, got 0x%X", got)
+	}
+
+	msg := FormatTemplate("Servidor {server} listo en puerto {port}!", "default", map[string]string{
+		"server": "Survival",
+		"port":   "25565",
+	})
+	if msg != "Servidor Survival listo en puerto 25565!" {
+		t.Fatalf("unexpected formatted message: %q", msg)
+	}
+
+	fallback := FormatTemplate("   ", "Default {server}", map[string]string{"server": "SMP"})
+	if fallback != "Default SMP" {
+		t.Fatalf("unexpected fallback message: %q", fallback)
+	}
+}

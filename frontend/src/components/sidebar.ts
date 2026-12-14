@@ -1,14 +1,14 @@
 import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import { clearChildren, el, formatMemoryMB, getServerTypeMeta } from '../utils/dom';
-import { createServerEmblem, icon } from '../utils/icons';
+import { createBrandLogo, createPlayerAvatar, createServerVisual, icon } from '../utils/icons';
 
 export interface SidebarCallbacks {
   onGoHome: () => void;
   onSelect: (id: string) => void;
   onNewServer: () => void;
   onImportServer: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: 'general' | 'appearance' | 'java') => void;
 }
 
 export function renderSidebar(
@@ -18,6 +18,8 @@ export function renderSidebar(
   selectedId: string | null,
   javaList: model.JavaInstallation[],
   sysInfo: model.SystemInfo,
+  settings: model.AppSettings,
+  mediaMap: Record<string, string>,
   cb: SidebarCallbacks,
 ): void {
   clearChildren(container);
@@ -25,7 +27,7 @@ export function renderSidebar(
   const brand = el(
     'div',
     { className: 'brand', title: t('nav.homeTooltip') },
-    el('div', { className: 'brand-cube' }, createServerEmblem('grass', 'vanilla', 36)),
+    el('div', { className: 'brand-cube' }, createBrandLogo(32)),
     el(
       'div',
       {},
@@ -34,6 +36,24 @@ export function renderSidebar(
     ),
   );
   brand.addEventListener('click', cb.onGoHome);
+
+  const nick = (settings.userNickname || '').trim();
+  const profileChip = nick
+    ? el(
+        'div',
+        { className: 'profile-chip', style: 'cursor:pointer;', title: t('nav.settings') },
+        createPlayerAvatar(nick, 28),
+        el(
+          'div',
+          { style: 'min-width:0;flex:1;' },
+          el('div', { className: 'profile-chip-name' }, nick),
+          el('div', { className: 'profile-chip-sub' }, t('nav.profileTag')),
+        ),
+      )
+    : null;
+  if (profileChip) {
+    profileChip.addEventListener('click', () => cb.onOpenSettings('general'));
+  }
 
   const homeBtn = el(
     'button',
@@ -73,13 +93,18 @@ export function renderSidebar(
       const dotCls = st?.stopping ? 'stopping' : st?.running ? 'running' : '';
       const meta = getServerTypeMeta(srv.type);
 
+      const accentBar = srv.accentColor
+        ? el('span', { className: 'server-card-accent-bar', style: `background:${srv.accentColor};` })
+        : null;
+
       const card = el(
         'button',
         { className: `server-card${srv.id === selectedId ? ' active' : ''}` },
+        accentBar,
         el(
           'div',
           { className: 'server-card-icon-wrap' },
-          createServerEmblem(srv.icon, srv.type, 34),
+          createServerVisual(srv.customIcon, srv.icon, srv.type, mediaMap, 34),
           el('span', { className: `server-card-dot ${dotCls}` }),
         ),
         el(
@@ -108,8 +133,11 @@ export function renderSidebar(
     ? `${topJava.vendor} · ${formatMemoryMB(sysInfo.totalRamMB)}`
     : t('nav.installJavaHint');
 
+  const appearanceBtn = el('button', { className: 'nav-item', style: 'width:100%;margin-bottom:3px;' }, icon('palette', 15), t('nav.appearance'));
+  appearanceBtn.addEventListener('click', () => cb.onOpenSettings('appearance'));
+
   const settingsBtn = el('button', { className: 'nav-item', style: 'width:100%;margin-bottom:6px;' }, icon('settings', 15), t('nav.settings'));
-  settingsBtn.addEventListener('click', cb.onOpenSettings);
+  settingsBtn.addEventListener('click', () => cb.onOpenSettings('general'));
 
   const healthCard = el(
     'div',
@@ -122,8 +150,12 @@ export function renderSidebar(
       el('div', { className: 'sys-health-sub' }, javaSub),
     ),
   );
-  healthCard.addEventListener('click', cb.onOpenSettings);
+  healthCard.addEventListener('click', () => cb.onOpenSettings('java'));
 
-  const footer = el('div', { className: 'sidebar-footer' }, settingsBtn, healthCard);
-  container.append(brand, navPrimary, sectionLabel, list, footer);
+  const footer = el('div', { className: 'sidebar-footer' }, appearanceBtn, settingsBtn, healthCard);
+  if (profileChip) {
+    container.append(brand, profileChip, navPrimary, sectionLabel, list, footer);
+  } else {
+    container.append(brand, navPrimary, sectionLabel, list, footer);
+  }
 }

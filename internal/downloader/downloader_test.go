@@ -1,8 +1,10 @@
 package downloader
 
 import (
+	"archive/zip"
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"minecraft-server-manager/internal/java"
@@ -39,7 +41,9 @@ func TestLiveLoadersSmoke(t *testing.T) {
 	ctx := context.Background()
 	loaders := []model.ServerType{
 		model.TypeVanilla, model.TypePaperMC, model.TypePurpur,
-		model.TypeFabric, model.TypeForge, model.TypeNeoForge,
+		model.TypeFolia, model.TypeSpigot, model.TypeFabric,
+		model.TypeQuilt, model.TypeForge, model.TypeNeoForge,
+		model.TypeArclight, model.TypeMohist,
 	}
 	for _, lt := range loaders {
 		vers, err := svc.GetVersions(ctx, lt)
@@ -69,5 +73,109 @@ func TestLiveLoadersSmoke(t *testing.T) {
 	t.Logf("OK java      | detected=%d", len(jdks))
 	for _, j := range jdks {
 		t.Logf("   JDK %d (%s) — %s @ %s", j.MajorVersion, j.Version, j.Vendor, j.Path)
+	}
+}
+
+
+func TestMCJarsSafetyAndZipExtraction(t *testing.T) {
+	// All 11 engines must map to MCJars API v2 types
+	expected := []model.ServerType{
+		model.TypeVanilla, model.TypePaperMC, model.TypePurpur, model.TypeFolia,
+		model.TypeSpigot, model.TypeFabric, model.TypeQuilt, model.TypeForge,
+		model.TypeNeoForge, model.TypeArclight, model.TypeMohist,
+	}
+	for _, st := range expected {
+		if apiType, ok := mcjarsTypeFor(st); !ok || apiType == "" {
+			t.Fatalf("expected MCJars mapping for %s", st)
+		}
+	}
+
+	// Remove allowlist must block user data and allow only loader cleanup
+	if !isAllowedMCJarsRemoveTarget("libraries") || !isAllowedMCJarsRemoveTarget("mcvapi.server.jar.zip") {
+		t.Fatal("expected libraries and mcvapi.server.jar.zip to be allowed")
+	}
+	for _, bad := range []string{"", ".", "world", "server.properties", "mods", "plugins", "../outside", "backups"} {
+		if isAllowedMCJarsRemoveTarget(bad) {
+			t.Fatalf("expected %q to be blocked from remove allowlist", bad)
+		}
+	}
+
+	// Path traversal check
+	dir := t.TempDir()
+	if _, err := safeResolveInDir(dir, "../evil.jar"); err == nil {
+		t.Fatal("expected traversal rejection")
+	}
+	if _, err := safeResolveInDir(dir, "server.jar"); err != nil {
+		t.Fatalf("expected valid relative path, got %v", err)
+	}
+
+	// Safe ZIP extraction + Zip-Slip rejection
+	okZip := filepath.Join(dir, "ok.zip")
+	f, err := os.Create(okZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, _ := zw.Create("server.jar")
+	_, _ = w.Write([]byte("fake-jar-bytes"))
+	_ = zw.Close()
+	_ = f.Close()
+
+	extractDir := filepath.Join(dir, "out")
+	if err := extractZipSafely(context.Background(), okZip, extractDir); err != nil {
+		t.Fatalf("extractZipSafely failed: %v", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(extractDir, "server.jar")); err != nil || string(raw) != "fake-jar-bytes" {
+		t.Fatalf("extracted server.jar mismatch: %v", err)
+	}
+
+	// Malicious zip with ../escape.txt must fail
+	evilZip := filepath.Join(dir, "evil.zip")
+	ef, err := os.Create(evilZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ezw := zip.NewWriter(ef)
+	ew, _ := ezw.Create("../escape.txt")
+	_, _ = ew.Write([]byte("nope"))
+	_ = ezw.Close()
+	_ = ef.Close()
+
+	if err := extractZipSafely(context.Background(), evilZip, extractDir); err == nil {
+		t.Fatal("expected Zip-Slip entry to be blocked")
+	}
+}
+
+func TestArclightSubLoaderDetectionAndLiveBuilds(t *testing.T) {
+	if got := arclightSubLoaderOf("1.0.2-SNAPSHOT-a3e2991-fabric"); got != "fabric" {
+		t.Fatalf("expected fabric, got %q", got)
+	}
+	if got := arclightSubLoaderOf("1.0.2-SNAPSHOT-a3e2991-neoforge"); got != "neoforge" {
+		t.Fatalf("expected neoforge, got %q", got)
+	}
+	if got := arclightSubLoaderOf("1.0.2-SNAPSHOT-a3e2991-forge"); got != "forge" {
+		t.Fatalf("expected forge, got %q", got)
+	}
+
+	if os.Getenv("LIVE_API_TEST") != "1" {
+		t.Skip("set LIVE_API_TEST=1 to verify live Arclight Fabric builds")
+	}
+	svc := NewService()
+	ctx := context.Background()
+	for _, ver := range []string{"26.3", "1.21.1", "1.20.4"} {
+		bs, err := svc.GetBuilds(ctx, model.TypeArclight, ver)
+		if err != nil {
+			t.Fatalf("GetBuilds(arclight, %s) failed: %v", ver, err)
+		}
+		fabCount := 0
+		for _, b := range bs {
+			if arclightSubLoaderOf(b.ID) == "fabric" {
+				fabCount++
+			}
+		}
+		t.Logf("Arclight %s: total=%d fabric=%d first=%s", ver, len(bs), fabCount, bs[0].Label)
+		if fabCount == 0 {
+			t.Fatalf("expected fabric builds for Arclight %s, got 0 (total=%d)", ver, len(bs))
+		}
 	}
 }

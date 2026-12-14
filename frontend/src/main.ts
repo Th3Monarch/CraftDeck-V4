@@ -5,10 +5,12 @@ import {
   CheckAppUpdate,
   DeleteServer,
   DetectJavaInstallations,
+  GetAllCustomMedia,
   GetAllStatuses,
   GetAppSettings,
   GetConsoleHistory,
   GetSystemInfo,
+  GetTunnelStatus,
   ImportServer,
   InstallPortableJava,
   ListServers,
@@ -33,8 +35,10 @@ import { showConfirmDialog, showPromptDialog, showToast, ToastType } from './com
 import { openCreateWizard } from './components/wizard';
 import { mountWorldsFilesTab } from './components/worldsFilesTab';
 import { setLanguage, t } from './i18n';
-import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta } from './utils/dom';
-import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS, UIIconName } from './utils/icons';
+import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta, isPluginServerType } from './utils/dom';
+import { createServerEmblem, createServerVisual, defaultIconForType, icon, SERVER_ICONS, UIIconName } from './utils/icons';
+import { playEventSound } from './utils/sounds';
+import { applyAppearance, resolveWallpaperUrl } from './utils/theme';
 
 type ActiveTab = 'console' | 'addons' | 'worlds' | 'players' | 'network' | 'config';
 
@@ -50,19 +54,22 @@ const state = {
   statuses: {} as Record<string, model.ServerStatus>,
   metrics: {} as Record<string, MetricHistory>,
   javaList: [] as model.JavaInstallation[],
+  media: {} as Record<string, string>,
   settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
-  sysInfo: new model.SystemInfo({ appVersion: '4.0.0', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.0.2', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
   appUpdate: null as model.AppUpdateInfo | null,
   selectedId: null as string | null,
   activeTab: 'console' as ActiveTab,
   pendingAddonSearch: '',
   consoleHandle: null as ConsoleTabHandle | null,
   networkHandle: null as NetworkTabHandle | null,
+  tunnel: null as model.TunnelStatus | null,
 };
 
 let sidebarEl: HTMLElement;
 let workspaceEl: HTMLElement;
 let headerControlsEl: HTMLElement | null = null;
+let headerTunnelChipHost: HTMLElement | null = null;
 let tabBodyEl: HTMLElement | null = null;
 
 function getSelectedServer(): model.ServerInstance | null {
@@ -111,39 +118,58 @@ function pushMetricSample(st: model.ServerStatus) {
 }
 
 function redrawSidebar() {
-  renderSidebar(sidebarEl, state.servers, state.statuses, state.selectedId, state.javaList, state.sysInfo, {
-    onGoHome: () => {
-      if (state.selectedId === null) return;
-      state.selectedId = null;
-      redrawSidebar();
-      renderWorkspace();
+  renderSidebar(
+    sidebarEl,
+    state.servers,
+    state.statuses,
+    state.selectedId,
+    state.javaList,
+    state.sysInfo,
+    state.settings,
+    state.media,
+    {
+      onGoHome: () => {
+        if (state.selectedId === null) return;
+        state.selectedId = null;
+        redrawSidebar();
+        renderWorkspace();
+      },
+      onSelect: (id) => {
+        if (state.selectedId === id) return;
+        state.selectedId = id;
+        state.activeTab = 'console';
+        redrawSidebar();
+        renderWorkspace();
+      },
+      onNewServer: handleNewServer,
+      onImportServer: handleImportServer,
+      onOpenSettings: (initialTab = 'general') => {
+        openSettingsModal(
+          state.settings,
+          state.media,
+          state.javaList,
+          state.sysInfo.appVersion || '4.0.2',
+          (next) => {
+            state.settings = next;
+            applyAppearance(state.settings, state.media);
+            redrawSidebar();
+            renderWorkspace();
+          },
+          (nextMedia) => {
+            state.media = nextMedia;
+            applyAppearance(state.settings, state.media);
+            redrawSidebar();
+            renderWorkspace();
+          },
+          (nextJdks) => {
+            state.javaList = nextJdks;
+            redrawSidebar();
+          },
+          initialTab,
+        );
+      },
     },
-    onSelect: (id) => {
-      if (state.selectedId === id) return;
-      state.selectedId = id;
-      state.activeTab = 'console';
-      redrawSidebar();
-      renderWorkspace();
-    },
-    onNewServer: handleNewServer,
-    onImportServer: handleImportServer,
-    onOpenSettings: () => {
-      openSettingsModal(
-        state.settings,
-        state.javaList,
-        state.sysInfo.appVersion || '4.0.0',
-        (next) => {
-          state.settings = next;
-          redrawSidebar();
-          renderWorkspace();
-        },
-        (nextJdks) => {
-          state.javaList = nextJdks;
-          redrawSidebar();
-        },
-      );
-    },
-  });
+  );
 }
 
 function handleNewServer() {
@@ -209,7 +235,7 @@ function openQuickIconModal(inst: model.ServerInstance) {
   const saveBtn = el('button', { className: 'btn btn-primary' }, t('header.applyIcon'));
   saveBtn.addEventListener('click', async () => {
     try {
-      const updated = await UpdateServerConfig(new model.ServerInstance({ ...inst, icon: chosen }));
+      const updated = await UpdateServerConfig(new model.ServerInstance({ ...inst, icon: chosen, customIcon: '' }));
       const idx = state.servers.findIndex((s) => s.id === updated.id);
       if (idx >= 0) state.servers[idx] = updated;
       showToast(t('header.iconUpdated'), 'success');
@@ -368,8 +394,15 @@ async function renderActiveTab(inst: model.ServerInstance) {
   if (state.activeTab === 'console') {
     const history = (await GetConsoleHistory(inst.id).catch(() => [])) || [];
     if (seq !== tabMountSeq || state.selectedId !== inst.id || state.activeTab !== 'console') return;
-    state.consoleHandle = mountConsoleTab(mountHost, inst, st, getMetricHistory(inst.id), history, {
+    state.consoleHandle = mountConsoleTab(mountHost, inst, state.settings, st, getMetricHistory(inst.id), history, {
       onAction: (issue) => handleDiagnosticAction(inst, issue),
+      onServerUpdated: (updated) => {
+        const idx = state.servers.findIndex((s) => s.id === updated.id);
+        if (idx >= 0) state.servers[idx] = updated;
+      },
+      onSettingsUpdated: (next) => {
+        state.settings = next;
+      },
     });
   } else if (state.activeTab === 'addons') {
     const q = state.pendingAddonSearch;
@@ -403,13 +436,19 @@ async function renderActiveTab(inst: model.ServerInstance) {
     await mountConfigTab(
       mountHost,
       inst,
+      state.media,
       state.sysInfo,
       state.javaList,
+      () => getStatusFor(inst.id, inst.memoryMB).running,
       (updated) => {
         const idx = state.servers.findIndex((s) => s.id === updated.id);
         if (idx >= 0) state.servers[idx] = updated;
         redrawSidebar();
         renderWorkspace();
+      },
+      (nextMedia) => {
+        state.media = nextMedia;
+        redrawSidebar();
       },
       async (id, deleteFiles) => {
         try {
@@ -422,7 +461,18 @@ async function renderActiveTab(inst: model.ServerInstance) {
           redrawSidebar();
           renderWorkspace();
         } catch (err) {
-          showToast(errorMessage(err), 'error');
+          const msg = errorMessage(err);
+          if (msg.toLowerCase().includes('no encontrado')) {
+            state.servers = (await ListServers().catch(() => state.servers.filter((s) => s.id !== id))) || [];
+            delete state.statuses[id];
+            delete state.metrics[id];
+            state.selectedId = null;
+            showToast(t('header.deletedToast'), 'info');
+            redrawSidebar();
+            renderWorkspace();
+            return;
+          }
+          showToast(msg, 'error');
         }
       },
       (refreshedJdks) => {
@@ -433,11 +483,32 @@ async function renderActiveTab(inst: model.ServerInstance) {
   }
 }
 
+function renderHeaderTunnelChip(inst: model.ServerInstance) {
+  if (!headerTunnelChipHost) return;
+  clearChildren(headerTunnelChipHost);
+  const ts = state.tunnel;
+  if (!ts || !ts.running || !ts.publicAddress) return;
+  if (ts.serverId && ts.serverId !== inst.id) return;
+
+  const chip = el(
+    'button',
+    { className: 'addr-chip addr-chip-public', title: t('header.copyPublicTunnelTooltip') },
+    icon('globe', 12),
+    ts.publicAddress,
+  );
+  chip.addEventListener('click', async () => {
+    await copyToClipboard(ts.publicAddress);
+    showToast(t('network.tunnelPublicCopied', { addr: ts.publicAddress }), 'success', 2400);
+  });
+  headerTunnelChipHost.appendChild(chip);
+}
+
 function renderWorkspace() {
   clearChildren(workspaceEl);
   state.consoleHandle = null;
   state.networkHandle = null;
   headerControlsEl = null;
+  headerTunnelChipHost = null;
   tabBodyEl = null;
 
   const inst = getSelectedServer();
@@ -448,6 +519,8 @@ function renderWorkspace() {
       state.statuses,
       state.javaList,
       state.sysInfo,
+      state.settings,
+      state.media,
       state.appUpdate,
       (url) => OpenExternalURL(url),
       {
@@ -486,7 +559,7 @@ function renderWorkspace() {
   const iconBtn = el(
     'button',
     { className: 'inst-icon-btn', title: t('header.changeIconTooltip') },
-    createServerEmblem(inst.icon, inst.type, 50),
+    createServerVisual(inst.customIcon, inst.icon, inst.type, state.media, 50),
     el('span', { className: 'inst-icon-edit-badge' }, icon('palette', 11)),
   );
   iconBtn.addEventListener('click', () => openQuickIconModal(inst));
@@ -500,15 +573,19 @@ function renderWorkspace() {
 
   const pathEl = el('div', { className: 'inst-path', title: t('header.openFolderTooltip') }, icon('folder', 12), inst.dir);
   pathEl.addEventListener('click', () => OpenServerFolder(inst.id).catch(() => {}));
+  headerTunnelChipHost = el('span', { style: 'display:contents;' });
+  renderHeaderTunnelChip(inst);
 
-  const isPlugins = inst.type === 'papermc' || inst.type === 'purpur';
+  const isPlugins = isPluginServerType(inst.type);
+  const isHybrid = inst.type === 'arclight' || inst.type === 'mohist';
   const supportsAddons = inst.type !== 'vanilla' && inst.type !== 'unknown';
 
   const tabs: Array<{ id: ActiveTab; label: string; ico: UIIconName }> = [
     { id: 'console', label: t('tabs.console'), ico: 'terminal' },
   ];
   if (supportsAddons) {
-    tabs.push({ id: 'addons', label: isPlugins ? t('tabs.plugins') : t('tabs.mods'), ico: 'package' });
+    const addonsLabel = isHybrid ? t('tabs.modsPlugins') : isPlugins ? t('tabs.plugins') : t('tabs.mods');
+    tabs.push({ id: 'addons', label: addonsLabel, ico: 'package' });
   }
   tabs.push(
     { id: 'worlds', label: t('tabs.worlds'), ico: 'archive' },
@@ -542,9 +619,16 @@ function renderWorkspace() {
     }),
   );
 
+  const headerBannerUrl = resolveWallpaperUrl(inst.customBanner, state.media);
+  const headerBannerBg = headerBannerUrl
+    ? el('div', { className: 'inst-header-banner-bg', style: `background-image:url("${headerBannerUrl}");` })
+    : null;
+  const headerTagBadges = (inst.tags || []).slice(0, 4).map((tg) => el('span', { className: 'tag-chip' }, `#${tg}`));
+
   const header = el(
     'header',
-    { className: 'inst-header' },
+    { className: `inst-header${headerBannerUrl ? ' has-custom-banner' : ''}` },
+    headerBannerBg,
     el(
       'div',
       { className: 'inst-header-row' },
@@ -564,14 +648,18 @@ function renderWorkspace() {
             inst.build && inst.build !== 'official'
               ? el('span', { className: 'badge badge-neutral' }, `#${inst.build}`)
               : null,
+            ...headerTagBadges,
           ),
-          el('div', { className: 'inst-sub-line' }, addrChip, pathEl),
+          el('div', { className: 'inst-sub-line' }, addrChip, headerTunnelChipHost, pathEl),
         ),
       ),
       headerControlsEl,
     ),
     tabsBar,
   );
+  if (inst.accentColor) {
+    header.style.borderBottomColor = `${inst.accentColor}66`;
+  }
 
   tabBodyEl = el('div', { className: 'tab-body' });
   workspaceEl.append(header, tabBodyEl);
@@ -602,6 +690,22 @@ async function bootstrap() {
 
     const stateChanged =
       !prev || prev.running !== st.running || prev.stopping !== st.stopping || prev.playerCount !== st.playerCount;
+
+    // Optional sound & toast alerts for live server events
+    if (prev) {
+      const srvName = state.servers.find((s) => s.id === st.serverId)?.name || st.serverId;
+      if (!prev.running && st.running && state.settings.notifyOnStart) {
+        playEventSound('start', Boolean(state.settings.soundEnabled));
+      } else if (st.running && prev.running && st.playerCount > prev.playerCount && state.settings.notifyOnPlayerJoin) {
+        playEventSound('join', Boolean(state.settings.soundEnabled));
+        const newest = (st.players || []).find((p) => !(prev.players || []).includes(p));
+        if (newest) {
+          showToast(t('alerts.playerJoined', { player: newest, server: srvName }), 'info', 3200);
+        }
+      } else if (prev.running && !st.running && !prev.stopping && st.exitMessage && state.settings.notifyOnCrash) {
+        playEventSound('crash', Boolean(state.settings.soundEnabled));
+      }
+    }
     if (stateChanged) {
       redrawSidebar();
       if (state.selectedId === null) {
@@ -628,6 +732,11 @@ async function bootstrap() {
   });
 
   EventsOn('tunnel:status', (ts: model.TunnelStatus) => {
+    state.tunnel = ts;
+    const curInst = getSelectedServer();
+    if (curInst) {
+      renderHeaderTunnelChip(curInst);
+    }
     if (state.activeTab === 'network' && state.networkHandle) {
       state.networkHandle.updateTunnel(ts);
     }
@@ -640,20 +749,24 @@ async function bootstrap() {
   });
 
   try {
-    const [servers, statuses, javaList, sysInfo, settings] = await Promise.all([
+    const [servers, statuses, javaList, sysInfo, settings, media, tunnel] = await Promise.all([
       ListServers(),
       GetAllStatuses(),
       DetectJavaInstallations(),
       GetSystemInfo(),
       GetAppSettings(),
+      GetAllCustomMedia().catch(() => ({} as Record<string, string>)),
+      GetTunnelStatus().catch(() => null),
     ]);
     state.servers = servers || [];
     state.statuses = statuses || {};
     state.javaList = javaList || [];
     state.sysInfo = sysInfo;
     state.settings = settings;
+    state.media = media || {};
+    state.tunnel = tunnel;
 
-    document.documentElement.dataset.theme = settings.theme || 'emerald';
+    applyAppearance(settings, state.media);
     setLanguage(settings.language || 'es');
     state.selectedId = null;
 

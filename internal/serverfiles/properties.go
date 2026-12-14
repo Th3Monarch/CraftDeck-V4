@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // DefaultProperties returns standard defaults for visual editing before first server launch.
@@ -20,6 +21,7 @@ func DefaultProperties() map[string]string {
 		"white-list":           "false",
 		"enforce-whitelist":    "false",
 		"motd":                 "A Minecraft Server",
+		"server-ip":            "",
 		"server-port":          "25565",
 		"view-distance":        "10",
 		"simulation-distance":  "10",
@@ -125,8 +127,17 @@ func SaveProperties(serverDir string, updates map[string]string) error {
 	content := strings.Join(outLines, "\n") + "\n"
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
-		return err
+		// Direct fallback if temp creation fails
+		return os.WriteFile(path, []byte(content), 0o644)
 	}
-	_ = os.Remove(path)
-	return os.Rename(tmp, path)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		time.Sleep(80 * time.Millisecond)
+		_ = os.Remove(path)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		// On Windows, Rename can fail if AV or Java briefly holds a read handle; write in-place as safe fallback.
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, []byte(content), 0o644)
+	}
+	return nil
 }

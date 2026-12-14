@@ -164,6 +164,7 @@ func (m *Manager) Start(inst model.ServerInstance) error {
 	args := BuildJVMArgs(inst)
 	cmd := exec.Command(javaCheck.SelectedPath, args...)
 	cmd.Dir = inst.Dir
+	cmd.Env = append(os.Environ(), "NO_COLOR=1", "TERM=dumb")
 	configureServerCmd(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -214,7 +215,10 @@ func (m *Manager) readLoop(rs *runningServer, r io.Reader) {
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	for scanner.Scan() {
-		text := scanner.Text()
+		text := CleanConsoleLine(scanner.Text())
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
 		line := rs.console.Append(text, "")
 
 		playerChanged := false

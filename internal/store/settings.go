@@ -6,19 +6,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 
 	"minecraft-server-manager/internal/model"
 )
 
-const SettingsSchemaVersion = 2
+const SettingsSchemaVersion = 3
+
+var hexColorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
 type persistedSettings struct {
 	SchemaVersion int `json:"schemaVersion"`
 	model.AppSettings
 }
 
-// SettingsStore persists global app settings (theme, language, tray, updates).
+// ThemeExportProfile is a safe, portable subset of AppSettings (excludes local file paths & secrets).
+type ThemeExportProfile struct {
+	Format           string               `json:"format"`
+	Version          int                  `json:"version"`
+	Theme            string               `json:"theme"`
+	CustomAccent     string               `json:"customAccent,omitempty"`
+	WallpaperPreset  string               `json:"wallpaperPreset,omitempty"`
+	WallpaperBlur    int                  `json:"wallpaperBlur"`
+	WallpaperOpacity int                  `json:"wallpaperOpacity"`
+	CornerStyle      string               `json:"cornerStyle"`
+	Density          string               `json:"density"`
+	ConsoleFontSize  int                  `json:"consoleFontSize"`
+	ReduceMotion     bool                 `json:"reduceMotion"`
+	DashboardTitle   string               `json:"dashboardTitle,omitempty"`
+	GlobalMacros     []model.QuickCommand `json:"globalMacros,omitempty"`
+}
+
+// SettingsStore persists global app settings (theme, language, appearance, alerts, tray, updates).
 type SettingsStore struct {
 	mu       sync.RWMutex
 	filePath string
@@ -41,10 +62,25 @@ func DefaultSettingsPath() (string, error) {
 // DefaultSettings returns sane defaults for first-time users.
 func DefaultSettings() model.AppSettings {
 	return model.AppSettings{
-		Language:       "es",
-		Theme:          "emerald",
-		MinimizeToTray: true,
-		CheckUpdates:   true,
+		Language:           "es",
+		Theme:              "emerald",
+		MinimizeToTray:     true,
+		CheckUpdates:       true,
+		CustomAccent:       "",
+		WallpaperFile:      "",
+		WallpaperBlur:      8,
+		WallpaperOpacity:   30,
+		CornerStyle:        "rounded",
+		Density:            "comfortable",
+		ConsoleFontSize:    13,
+		ReduceMotion:       false,
+		UserNickname:       "",
+		DashboardTitle:     "",
+		SoundEnabled:       true,
+		NotifyOnStart:      true,
+		NotifyOnPlayerJoin: true,
+		NotifyOnCrash:      true,
+		GlobalMacros:       nil,
 	}
 }
 
@@ -56,6 +92,107 @@ func NewSettingsStore(filePath string) *SettingsStore {
 	}
 	_ = ss.load()
 	return ss
+}
+
+// SanitizeHexColor validates and normalizes a #RRGGBB color string, returning "" if invalid.
+func SanitizeHexColor(raw string) string {
+	s := strings.TrimSpace(raw)
+	if hexColorRe.MatchString(s) {
+		return strings.ToLower(s)
+	}
+	return ""
+}
+
+// SanitizeQuickCommands cleans and bounds user-defined console macros.
+func SanitizeQuickCommands(list []model.QuickCommand) []model.QuickCommand {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]model.QuickCommand, 0, len(list))
+	for i, item := range list {
+		if len(out) >= 24 {
+			break
+		}
+		label := strings.TrimSpace(item.Label)
+		cmd := strings.TrimSpace(strings.TrimPrefix(item.Command, "/"))
+		if label == "" || cmd == "" {
+			continue
+		}
+		if len(label) > 36 {
+			label = label[:36]
+		}
+		if len(cmd) > 256 {
+			cmd = cmd[:256]
+		}
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			id = fmt.Sprintf("macro-%d", i+1)
+		}
+		ico := strings.TrimSpace(item.Icon)
+		if ico == "" {
+			ico = "terminal"
+		}
+		out = append(out, model.QuickCommand{
+			ID:      id,
+			Label:   label,
+			Command: cmd,
+			Icon:    ico,
+		})
+	}
+	return out
+}
+
+func sanitizeSettings(s *model.AppSettings) {
+	if s.Language != "es" && s.Language != "en" {
+		s.Language = "es"
+	}
+	switch s.Theme {
+	case "emerald", "amethyst", "redstone", "diamond", "netherite", "oled", "light":
+	default:
+		s.Theme = "emerald"
+	}
+	if strings.EqualFold(strings.TrimSpace(s.CustomAccent), "wallpaper") {
+		s.CustomAccent = "wallpaper"
+	} else {
+		s.CustomAccent = SanitizeHexColor(s.CustomAccent)
+	}
+	if s.WallpaperBlur < 0 {
+		s.WallpaperBlur = 0
+	}
+	if s.WallpaperBlur > 24 {
+		s.WallpaperBlur = 24
+	}
+	if s.WallpaperOpacity < 10 {
+		s.WallpaperOpacity = 10
+	}
+	if s.WallpaperOpacity > 85 {
+		s.WallpaperOpacity = 85
+	}
+	switch s.CornerStyle {
+	case "rounded", "sharp", "pill":
+	default:
+		s.CornerStyle = "rounded"
+	}
+	switch s.Density {
+	case "comfortable", "compact":
+	default:
+		s.Density = "comfortable"
+	}
+	if s.ConsoleFontSize < 11 {
+		s.ConsoleFontSize = 11
+	}
+	if s.ConsoleFontSize > 18 {
+		s.ConsoleFontSize = 18
+	}
+	s.UserNickname = strings.TrimSpace(s.UserNickname)
+	if len(s.UserNickname) > 24 {
+		s.UserNickname = s.UserNickname[:24]
+	}
+	s.DashboardTitle = strings.TrimSpace(s.DashboardTitle)
+	if len(s.DashboardTitle) > 64 {
+		s.DashboardTitle = s.DashboardTitle[:64]
+	}
+	s.GlobalMacros = SanitizeQuickCommands(s.GlobalMacros)
 }
 
 func (ss *SettingsStore) load() error {
@@ -70,14 +207,7 @@ func (ss *SettingsStore) load() error {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return err
 	}
-	if parsed.Language != "es" && parsed.Language != "en" {
-		parsed.Language = "es"
-	}
-	switch parsed.Theme {
-	case "emerald", "amethyst", "redstone", "light":
-	default:
-		parsed.Theme = "emerald"
-	}
+	sanitizeSettings(&parsed.AppSettings)
 	ss.settings = parsed.AppSettings
 	if parsed.SchemaVersion < SettingsSchemaVersion {
 		bakPath := fmt.Sprintf("%s.v%d.bak", ss.filePath, parsed.SchemaVersion)
@@ -99,14 +229,7 @@ func (ss *SettingsStore) Save(next model.AppSettings) (model.AppSettings, error)
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 
-	if next.Language != "es" && next.Language != "en" {
-		next.Language = "es"
-	}
-	switch next.Theme {
-	case "emerald", "amethyst", "redstone", "light":
-	default:
-		next.Theme = "emerald"
-	}
+	sanitizeSettings(&next)
 
 	if err := os.MkdirAll(filepath.Dir(ss.filePath), 0o700); err != nil {
 		return ss.settings, err
@@ -129,4 +252,66 @@ func (ss *SettingsStore) Save(next model.AppSettings) (model.AppSettings, error)
 	}
 	ss.settings = next
 	return ss.settings, nil
+}
+
+// ExportThemeProfileJSON builds a portable JSON profile containing appearance settings.
+func (ss *SettingsStore) ExportThemeProfileJSON() ([]byte, error) {
+	cur := ss.Get()
+	wpPreset := ""
+	if strings.HasPrefix(cur.WallpaperFile, "preset:") {
+		wpPreset = cur.WallpaperFile
+	}
+	prof := ThemeExportProfile{
+		Format:           "craftdeck-theme",
+		Version:          1,
+		Theme:            cur.Theme,
+		CustomAccent:     cur.CustomAccent,
+		WallpaperPreset:  wpPreset,
+		WallpaperBlur:    cur.WallpaperBlur,
+		WallpaperOpacity: cur.WallpaperOpacity,
+		CornerStyle:      cur.CornerStyle,
+		Density:          cur.Density,
+		ConsoleFontSize:  cur.ConsoleFontSize,
+		ReduceMotion:     cur.ReduceMotion,
+		DashboardTitle:   cur.DashboardTitle,
+		GlobalMacros:     cur.GlobalMacros,
+	}
+	return json.MarshalIndent(prof, "", "  ")
+}
+
+// ImportThemeProfileJSON validates a portable theme profile JSON and merges it into AppSettings.
+func (ss *SettingsStore) ImportThemeProfileJSON(raw []byte) (model.AppSettings, error) {
+	if len(raw) > 256*1024 {
+		return ss.Get(), errors.New("el archivo de tema supera el tamaño permitido")
+	}
+	var prof ThemeExportProfile
+	if err := json.Unmarshal(raw, &prof); err != nil {
+		return ss.Get(), errors.New("el archivo JSON no tiene un formato válido")
+	}
+	if prof.Format != "craftdeck-theme" {
+		return ss.Get(), errors.New("este archivo no es un perfil de apariencia de CraftDeck")
+	}
+	next := ss.Get()
+	next.Theme = prof.Theme
+	next.CustomAccent = prof.CustomAccent
+	if strings.HasPrefix(prof.WallpaperPreset, "preset:") {
+		next.WallpaperFile = prof.WallpaperPreset
+	}
+	if prof.WallpaperBlur > 0 || prof.WallpaperOpacity > 0 {
+		next.WallpaperBlur = prof.WallpaperBlur
+		next.WallpaperOpacity = prof.WallpaperOpacity
+	}
+	next.CornerStyle = prof.CornerStyle
+	next.Density = prof.Density
+	if prof.ConsoleFontSize > 0 {
+		next.ConsoleFontSize = prof.ConsoleFontSize
+	}
+	next.ReduceMotion = prof.ReduceMotion
+	if prof.DashboardTitle != "" {
+		next.DashboardTitle = prof.DashboardTitle
+	}
+	if prof.GlobalMacros != nil {
+		next.GlobalMacros = prof.GlobalMacros
+	}
+	return ss.Save(next)
 }

@@ -56,6 +56,81 @@ func TestBuildSearchFacetsAndLocalToggle(t *testing.T) {
 	}
 }
 
+func TestHybridCapabilitiesAndDualFacets(t *testing.T) {
+	arclightNF := model.ServerInstance{
+		Type:      model.TypeArclight,
+		MCVersion: "1.21.1",
+		Build:     "1.0.2-SNAPSHOT-a3e2991-neoforge",
+	}
+	caps := CapabilitiesFor(arclightNF)
+	if !caps.IsHybrid || !caps.SupportsMods || !caps.SupportsPlugins || !caps.SupportsGeyser {
+		t.Fatalf("expected full hybrid capabilities for Arclight, got %+v", caps)
+	}
+	if caps.ModLoader != "neoforge" {
+		t.Fatalf("expected arclight sub-loader neoforge, got %q", caps.ModLoader)
+	}
+
+	modFacets := BuildSearchFacetsForKind(arclightNF, "mods")
+	if !strings.Contains(modFacets, "project_type:mod") || !strings.Contains(modFacets, "categories:neoforge") {
+		t.Fatalf("unexpected arclight mod facets: %s", modFacets)
+	}
+	if strings.Contains(modFacets, "categories:fabric") || strings.Contains(modFacets, "categories:forge\"") {
+		t.Fatalf("arclight neoforge mod facets must strictly exclude forge/fabric: %s", modFacets)
+	}
+
+	pluginFacets := BuildSearchFacetsForKind(arclightNF, "plugins")
+	if !strings.Contains(pluginFacets, "project_type:plugin") || !strings.Contains(pluginFacets, "categories:spigot") || !strings.Contains(pluginFacets, "categories:bukkit") {
+		t.Fatalf("unexpected arclight plugin facets: %s", pluginFacets)
+	}
+
+	arclightFabric := model.ServerInstance{
+		Type:      model.TypeArclight,
+		MCVersion: "1.21.1",
+		Build:     "1.0.2-SNAPSHOT-fabric",
+	}
+	if got := DetectModSubLoader(arclightFabric); got != "fabric" {
+		t.Fatalf("expected fabric sub-loader, got %q", got)
+	}
+
+	mohist120 := model.ServerInstance{
+		Type:      model.TypeMohist,
+		MCVersion: "1.20.1",
+		Build:     "999",
+	}
+	if got := DetectModSubLoader(mohist120); got != "forge" {
+		t.Fatalf("expected forge sub-loader for Mohist 1.20.1, got %q", got)
+	}
+	mohist121 := model.ServerInstance{
+		Type:      model.TypeMohist,
+		MCVersion: "1.21.1",
+		Build:     "50",
+	}
+	if got := DetectModSubLoader(mohist121); got != "neoforge" {
+		t.Fatalf("expected neoforge sub-loader for Mohist 1.21.1, got %q", got)
+	}
+
+	// Verify dual folders (mods/ and plugins/) work independently on a hybrid server
+	dir := t.TempDir()
+	hyb := model.ServerInstance{Dir: dir, Type: model.TypeArclight, MCVersion: "1.21.1", Build: "1.0.2-neoforge"}
+	if err := os.MkdirAll(filepath.Join(dir, "mods"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "plugins"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "mods", "jei.jar"), []byte("mod"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "plugins", "EssentialsX.jar"), []byte("plugin"), 0o644)
+
+	mods, err := ListInstalledByKind(hyb, "mods")
+	if err != nil || len(mods) != 1 || mods[0].FileName != "jei.jar" {
+		t.Fatalf("expected 1 mod in mods/, got %+v err=%v", mods, err)
+	}
+	plugins, err := ListInstalledByKind(hyb, "plugins")
+	if err != nil || len(plugins) != 1 || plugins[0].FileName != "EssentialsX.jar" {
+		t.Fatalf("expected 1 plugin in plugins/, got %+v err=%v", plugins, err)
+	}
+}
+
 func TestLiveModrinthSearch(t *testing.T) {
 	if os.Getenv("LIVE_API_TEST") != "1" {
 		t.Skip("set LIVE_API_TEST=1 to run live Modrinth API test")

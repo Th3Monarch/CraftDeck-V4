@@ -11,48 +11,125 @@ function parseSVG(markup: string, className = ''): SVGElement {
 }
 
 export type ServerIconKey =
+  | 'papermc'
+  | 'purpur'
+  | 'folia'
+  | 'spigot'
+  | 'fabric'
+  | 'quilt'
+  | 'spark'
+  | 'anvil'
+  | 'arclight'
+  | 'mohist'
   | 'grass'
+  | 'nb_cube3d'
+  | 'nb_forest'
+  | 'nb_amethyst'
+  | 'nb_crimson'
+  | 'nb_glacier'
+  | 'nb_sakura'
+  | 'nb_cyberpunk'
   | 'emerald'
   | 'nether'
-  | 'anvil'
-  | 'spark'
-  | 'fabric'
   | 'sword'
-  | 'compass';
+  | 'compass'
+  | 'crown'
+  | 'heart'
+  | 'skyblock'
+  | 'dragon';
 
 export const SERVER_ICONS: Array<{ key: ServerIconKey; label: string }> = [
+  // Engine & loader dedicated icons (Nano Banana 3D + bespoke emblems)
+  { key: 'papermc', label: 'PaperMC' },
+  { key: 'purpur', label: 'Purpur' },
+  { key: 'folia', label: 'Folia' },
+  { key: 'spigot', label: 'Spigot' },
+  { key: 'fabric', label: 'Fabric' },
+  { key: 'quilt', label: 'Quilt' },
+  { key: 'spark', label: 'NeoForge' },
+  { key: 'anvil', label: 'Forge' },
+  { key: 'arclight', label: 'Arclight' },
+  { key: 'mohist', label: 'Mohist' },
   { key: 'grass', label: 'Césped' },
+  // Nano Banana 3D scenic & studio art icons
+  { key: 'nb_cube3d', label: 'CraftDeck 3D' },
+  { key: 'nb_forest', label: 'Bosque' },
+  { key: 'nb_amethyst', label: 'Amatista' },
+  { key: 'nb_crimson', label: 'Nether' },
+  { key: 'nb_glacier', label: 'Glaciar' },
+  { key: 'nb_sakura', label: 'Sakura' },
+  { key: 'nb_cyberpunk', label: 'Neón' },
+  // Classic & thematic icons
   { key: 'emerald', label: 'Esmeralda' },
   { key: 'nether', label: 'Portal' },
-  { key: 'fabric', label: 'Fabric' },
-  { key: 'spark', label: 'Chispa' },
-  { key: 'anvil', label: 'Yunque' },
   { key: 'sword', label: 'Espada' },
   { key: 'compass', label: 'Brújula' },
+  { key: 'crown', label: 'Corona' },
+  { key: 'heart', label: 'Hardcore' },
+  { key: 'skyblock', label: 'Skyblock' },
+  { key: 'dragon', label: 'Dragón' },
 ];
+
+const BUNDLED_IMAGE_ICONS: Partial<Record<ServerIconKey, string>> = {
+  papermc: './icons/loader_papermc.webp',
+  purpur: './icons/loader_purpur.webp',
+  folia: './icons/loader_folia.webp',
+  spigot: './icons/loader_spigot.webp',
+  nb_cube3d: './icons/nb_cube3d.webp',
+  nb_forest: './icons/nb_forest.webp',
+  nb_amethyst: './icons/nb_amethyst.webp',
+  nb_crimson: './icons/nb_crimson.webp',
+  nb_glacier: './icons/nb_glacier.webp',
+  nb_sakura: './icons/nb_sakura.webp',
+  nb_cyberpunk: './icons/nb_cyberpunk.webp',
+};
 
 export function defaultIconForType(serverType: string): ServerIconKey {
   switch (serverType) {
     case 'papermc':
-      return 'emerald';
+      return 'papermc';
     case 'purpur':
-      return 'nether';
+      return 'purpur';
+    case 'folia':
+      return 'folia';
+    case 'spigot':
+      return 'spigot';
     case 'fabric':
       return 'fabric';
+    case 'quilt':
+      return 'quilt';
     case 'neoforge':
       return 'spark';
     case 'forge':
       return 'anvil';
+    case 'arclight':
+      return 'arclight';
+    case 'mohist':
+      return 'mohist';
     default:
       return 'grass';
   }
 }
 
-export function createServerEmblem(iconKey: string | undefined, serverType: string, size = 40): SVGElement {
+export function createServerEmblem(iconKey: string | undefined, serverType: string, size = 40): HTMLElement | SVGElement {
   const key = (iconKey || defaultIconForType(serverType)) as ServerIconKey;
+  const imgUrl = BUNDLED_IMAGE_ICONS[key];
+  if (imgUrl) {
+    const img = document.createElement('img');
+    img.src = imgUrl;
+    img.width = size;
+    img.height = size;
+    img.alt = '';
+    img.loading = 'lazy';
+    img.className = 'emblem-svg custom-server-img';
+    img.style.width = `${size}px`;
+    img.style.height = `${size}px`;
+    return img;
+  }
+
   const s = String(size);
 
-  const svgs: Record<ServerIconKey, string> = {
+  const svgs: Partial<Record<ServerIconKey, string>> = {
     grass: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
       <rect width="48" height="48" rx="12" fill="url(#g_grass_bg)"/>
       <polygon points="24,10 38,17.5 24,25 10,17.5" fill="#4ADE80"/>
@@ -88,6 +165,15 @@ export function createServerEmblem(iconKey: string | undefined, serverType: stri
       <rect x="14" y="32" width="18" height="5" rx="2.5" fill="#F59E0B"/>
       <defs><linearGradient id="g_fb_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#2C2111"/><stop offset="1" stop-color="#16110B"/></linearGradient></defs>
     </svg>`,
+    quilt: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <rect width="48" height="48" rx="12" fill="url(#g_qt_bg)"/>
+      <rect x="10" y="10" width="13" height="13" rx="3" fill="#C084FC"/>
+      <rect x="25" y="10" width="13" height="13" rx="3" fill="#F472B6"/>
+      <rect x="10" y="25" width="13" height="13" rx="3" fill="#38BDF8"/>
+      <rect x="25" y="25" width="13" height="13" rx="3" fill="#A855F7"/>
+      <path d="M23 13V35M13 23H35" stroke="#FAF5FF" stroke-width="1.6" stroke-dasharray="2.5 2.5" opacity="0.75"/>
+      <defs><linearGradient id="g_qt_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#26133B"/><stop offset="1" stop-color="#130A21"/></linearGradient></defs>
+    </svg>`,
     spark: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
       <rect width="48" height="48" rx="12" fill="url(#g_sp_bg)"/>
       <path d="M26 9L13 26H23L21 39L35 21H25L26 9Z" fill="url(#g_sp_bolt)"/>
@@ -101,6 +187,26 @@ export function createServerEmblem(iconKey: string | undefined, serverType: stri
       <path d="M10 16H38V21C38 24 35 26 31 26H28V31H34V36H14V31H20V26H17C13 26 10 24 10 21V16Z" fill="#94A3B8"/>
       <rect x="10" y="16" width="28" height="4" rx="1" fill="#CBD5E1"/>
       <defs><linearGradient id="g_an_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#1E243C"/><stop offset="1" stop-color="#0E1320"/></linearGradient></defs>
+    </svg>`,
+    arclight: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <rect width="48" height="48" rx="12" fill="url(#g_al_bg)"/>
+      <path d="M14 35V22C14 15.9 18.5 11 24 11C29.5 11 34 15.9 34 22V35" stroke="url(#g_al_arc)" stroke-width="5" stroke-linecap="round"/>
+      <polygon points="24,18 29,25 24,35 19,25" fill="#67E8F9"/>
+      <polygon points="24,18 29,25 24,27 19,25" fill="#ECFEFF" opacity="0.8"/>
+      <defs>
+        <linearGradient id="g_al_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#0B2433"/><stop offset="1" stop-color="#07121C"/></linearGradient>
+        <linearGradient id="g_al_arc" x1="14" y1="11" x2="34" y2="35"><stop stop-color="#38BDF8"/><stop offset="1" stop-color="#06B6D4"/></linearGradient>
+      </defs>
+    </svg>`,
+    mohist: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <rect width="48" height="48" rx="12" fill="url(#g_mh_bg)"/>
+      <polygon points="24,9 37,17 34,34 24,40 14,34 11,17" fill="#9F1239"/>
+      <polygon points="24,12 33,18 31,32 24,36 17,32 15,18" fill="url(#g_mh_in)"/>
+      <path d="M18 30V18L24 24L30 18V30" stroke="#FFE4E6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      <defs>
+        <linearGradient id="g_mh_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#2D0C18"/><stop offset="1" stop-color="#14070C"/></linearGradient>
+        <linearGradient id="g_mh_in" x1="15" y1="12" x2="33" y2="36"><stop stop-color="#FB7185"/><stop offset="1" stop-color="#E11D48"/></linearGradient>
+      </defs>
     </svg>`,
     sword: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
       <rect width="48" height="48" rx="12" fill="url(#g_sw_bg)"/>
@@ -118,9 +224,84 @@ export function createServerEmblem(iconKey: string | undefined, serverType: stri
       <circle cx="24" cy="24" r="2.2" fill="#0F172A"/>
       <defs><linearGradient id="g_cp_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#1A2635"/><stop offset="1" stop-color="#0C1119"/></linearGradient></defs>
     </svg>`,
+    crown: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <rect width="48" height="48" rx="12" fill="url(#g_cr_bg)"/>
+      <path d="M10 31L13 16L20 23L24 13L28 23L35 16L38 31H10Z" fill="url(#g_cr_gold)"/>
+      <rect x="11" y="32" width="26" height="4.5" rx="2" fill="#D97706"/>
+      <circle cx="24" cy="26" r="2.2" fill="#10B981"/>
+      <defs>
+        <linearGradient id="g_cr_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#2D220D"/><stop offset="1" stop-color="#141008"/></linearGradient>
+        <linearGradient id="g_cr_gold" x1="10" y1="13" x2="38" y2="33"><stop stop-color="#FDE047"/><stop offset="1" stop-color="#F59E0B"/></linearGradient>
+      </defs>
+    </svg>`,
+    heart: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <rect width="48" height="48" rx="12" fill="url(#g_ht_bg)"/>
+      <path d="M24 37L12.5 25.5C9.5 22.5 9.5 17.5 12.5 14.5C15.5 11.5 20.5 11.5 23.5 14.5L24 15L24.5 14.5C27.5 11.5 32.5 11.5 35.5 14.5C38.5 17.5 38.5 22.5 35.5 25.5L24 37Z" fill="url(#g_ht_red)"/>
+      <path d="M16 18L19 21M32 18L29 21" stroke="#FFF1F2" stroke-width="2.2" stroke-linecap="round" opacity="0.8"/>
+      <defs>
+        <linearGradient id="g_ht_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#2F0D14"/><stop offset="1" stop-color="#14070B"/></linearGradient>
+        <linearGradient id="g_ht_red" x1="12" y1="12" x2="36" y2="37"><stop stop-color="#FB7185"/><stop offset="1" stop-color="#DC2626"/></linearGradient>
+      </defs>
+    </svg>`,
+    skyblock: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <rect width="48" height="48" rx="12" fill="url(#g_sb_bg)"/>
+      <polygon points="24,22 37,28 24,34 11,28" fill="#4ADE80"/>
+      <polygon points="11,28 24,34 24,40 14,35" fill="#92400E"/>
+      <polygon points="37,28 24,34 24,40 34,35" fill="#78350F"/>
+      <rect x="26" y="16" width="3" height="9" fill="#78350F"/>
+      <rect x="21" y="10" width="13" height="8" rx="2" fill="#22C55E"/>
+      <rect x="13" y="14" width="6" height="3" rx="1.5" fill="#E0F2FE" opacity="0.75"/>
+      <defs><linearGradient id="g_sb_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#0C2A45"/><stop offset="1" stop-color="#081628"/></linearGradient></defs>
+    </svg>`,
+    dragon: `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <rect width="48" height="48" rx="12" fill="url(#g_dr_bg)"/>
+      <path d="M24 9C18 9 14 18 14 27C14 34 18.5 39 24 39C29.5 39 34 34 34 27C34 18 30 9 24 9Z" fill="#1E1B4B" stroke="#A855F7" stroke-width="2"/>
+      <rect x="19" y="18" width="4" height="4" rx="1" fill="#C084FC"/>
+      <rect x="26" y="23" width="4" height="4" rx="1" fill="#E879F9"/>
+      <rect x="20" y="29" width="4" height="4" rx="1" fill="#A855F7"/>
+      <defs><linearGradient id="g_dr_bg" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#1E1038"/><stop offset="1" stop-color="#0B0718"/></linearGradient></defs>
+    </svg>`,
   };
 
-  return parseSVG(svgs[key] || svgs.grass, 'emblem-svg');
+  return parseSVG(svgs[key] || svgs.grass!, 'emblem-svg');
+}
+
+export function createBrandLogo(size = 36): SVGElement {
+  const s = String(size);
+  return parseSVG(
+    `<svg viewBox="0 0 48 48" width="${s}" height="${s}" fill="none">
+      <polygon class="brand-face-top" points="24,8 39,16.5 24,25 9,16.5"/>
+      <polygon class="brand-face-left" points="9,16.5 24,25 24,40 9,31.5"/>
+      <polygon class="brand-face-right" points="39,16.5 24,25 24,40 39,31.5"/>
+      <polygon class="brand-face-rim-l" points="9,16.5 24,25 24,30 9,21.5"/>
+      <polygon class="brand-face-rim-r" points="39,16.5 24,25 24,30 39,21.5"/>
+      <polyline points="9,16.5 24,25 39,16.5" stroke="rgba(255,255,255,0.42)" stroke-width="1.2" stroke-linejoin="round"/>
+      <line x1="24" y1="25" x2="24" y2="40" stroke="rgba(255,255,255,0.18)" stroke-width="1"/>
+    </svg>`,
+    'brand-logo-svg',
+  );
+}
+
+export function createServerVisual(
+  customIconFile: string | undefined,
+  iconKey: string | undefined,
+  serverType: string,
+  mediaMap: Record<string, string>,
+  size = 40,
+): HTMLElement | SVGElement {
+  const dataUrl = customIconFile ? mediaMap[customIconFile] : '';
+  if (dataUrl) {
+    const img = document.createElement('img');
+    img.src = dataUrl;
+    img.width = size;
+    img.height = size;
+    img.className = 'emblem-svg custom-server-img';
+    img.alt = '';
+    img.style.width = `${size}px`;
+    img.style.height = `${size}px`;
+    return img;
+  }
+  return createServerEmblem(iconKey, serverType, size);
 }
 
 export type UIIconName =
@@ -155,7 +336,13 @@ export type UIIconName =
   | 'file'
   | 'download'
   | 'bell'
-  | 'wrench';
+  | 'wrench'
+  | 'image'
+  | 'upload'
+  | 'tag'
+  | 'volume'
+  | 'edit'
+  | 'shield';
 
 const UI_PATHS: Record<UIIconName, string> = {
   home: '<path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1v-9.5z"/>',
@@ -190,6 +377,12 @@ const UI_PATHS: Record<UIIconName, string> = {
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7,10 12,15 17,10"/><line x1="12" y1="15" x2="12" y2="3"/>',
   bell: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
   wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21,15 16,10 5,21"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17,8 12,3 7,8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+  tag: '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
+  volume: '<polygon points="11,5 6,9 2,9 2,15 6,15 11,19"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  edit: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
 };
 
 export function icon(name: UIIconName, size = 15): SVGElement {

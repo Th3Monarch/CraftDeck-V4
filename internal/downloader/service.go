@@ -41,7 +41,14 @@ func (s *Service) ClearCache() {
 }
 
 // GetVersions returns available Minecraft versions for the requested server loader.
+// Uses MCJars API v2 as primary source with automatic fallback to official upstream APIs.
 func (s *Service) GetVersions(ctx context.Context, serverType model.ServerType) ([]model.VersionEntry, error) {
+	if _, supported := mcjarsTypeFor(serverType); supported {
+		if vers, err := s.getMCJarsVersions(ctx, serverType); err == nil && len(vers) > 0 {
+			return vers, nil
+		}
+	}
+
 	switch serverType {
 	case model.TypeVanilla:
 		return s.getVanillaVersions(ctx)
@@ -55,16 +62,27 @@ func (s *Service) GetVersions(ctx context.Context, serverType model.ServerType) 
 		return s.getForgeVersions(ctx)
 	case model.TypeNeoForge:
 		return s.getNeoForgeVersions(ctx)
+	case model.TypeFolia, model.TypeSpigot, model.TypeQuilt, model.TypeArclight, model.TypeMohist:
+		return s.getMCJarsVersions(ctx, serverType)
 	default:
 		return nil, fmt.Errorf("tipo de servidor no soportado: %s", serverType)
 	}
 }
 
 // GetBuilds returns available builds or loaders for a given server type and Minecraft version.
+// Uses MCJars API v2 as primary source with automatic fallback to official upstream APIs.
 func (s *Service) GetBuilds(ctx context.Context, serverType model.ServerType, mcVersion string) ([]model.BuildEntry, error) {
-	switch serverType {
-	case model.TypeVanilla:
+	if serverType == model.TypeVanilla {
 		return []model.BuildEntry{}, nil
+	}
+
+	if _, supported := mcjarsTypeFor(serverType); supported {
+		if builds, err := s.getMCJarsBuilds(ctx, serverType, mcVersion); err == nil && len(builds) > 0 {
+			return builds, nil
+		}
+	}
+
+	switch serverType {
 	case model.TypePaperMC:
 		return s.getPaperBuilds(ctx, mcVersion)
 	case model.TypePurpur:
@@ -75,6 +93,8 @@ func (s *Service) GetBuilds(ctx context.Context, serverType model.ServerType, mc
 		return s.getForgeBuilds(ctx, mcVersion)
 	case model.TypeNeoForge:
 		return s.getNeoForgeBuilds(ctx, mcVersion)
+	case model.TypeFolia, model.TypeSpigot, model.TypeQuilt, model.TypeArclight, model.TypeMohist:
+		return s.getMCJarsBuilds(ctx, serverType, mcVersion)
 	default:
 		return nil, fmt.Errorf("tipo de servidor no soportado: %s", serverType)
 	}
@@ -113,20 +133,39 @@ func (s *Service) InstallServer(ctx context.Context, req model.CreateServerReque
 		err error
 	)
 
-	switch req.Type {
-	case model.TypeVanilla:
-		res, err = s.installVanilla(ctx, req, onProgress)
-	case model.TypePaperMC:
-		res, err = s.installPaper(ctx, req, onProgress)
-	case model.TypePurpur:
-		res, err = s.installPurpur(ctx, req, onProgress)
-	case model.TypeFabric:
-		res, err = s.installFabric(ctx, req, onProgress)
-	case model.TypeForge:
-		res, err = s.installForge(ctx, req, onProgress)
-	case model.TypeNeoForge:
-		res, err = s.installNeoForge(ctx, req, onProgress)
-	default:
+	// Primary: unified MCJars API v2 (safe HTTPS + pre-built Forge/NeoForge/Quilt packages)
+	if _, supported := mcjarsTypeFor(req.Type); supported {
+		res, err = s.installFromMCJars(ctx, req, onProgress)
+		if err == nil {
+			if req.Type == model.TypeVanilla && req.DownloadCli {
+				if detail, derr := s.getVanillaDetail(ctx, req.MCVersion); derr == nil && detail.Downloads.Client != nil && detail.Downloads.Client.URL != "" {
+					cliName := fmt.Sprintf("minecraft_client_%s.jar", req.MCVersion)
+					cliPath := filepath.Join(req.Dir, cliName)
+					var cliSum *ChecksumSpec
+					if detail.Downloads.Client.SHA1 != "" {
+						cliSum = &ChecksumSpec{Algorithm: "sha1", Expected: detail.Downloads.Client.SHA1}
+					}
+					_ = s.client.DownloadFile(ctx, detail.Downloads.Client.URL, cliPath, cliName, cliSum, onProgress)
+				}
+			}
+		} else if !errors.Is(err, context.Canceled) {
+			// Automatic fallback to official upstream APIs for the 6 core loaders
+			switch req.Type {
+			case model.TypeVanilla:
+				res, err = s.installVanilla(ctx, req, onProgress)
+			case model.TypePaperMC:
+				res, err = s.installPaper(ctx, req, onProgress)
+			case model.TypePurpur:
+				res, err = s.installPurpur(ctx, req, onProgress)
+			case model.TypeFabric:
+				res, err = s.installFabric(ctx, req, onProgress)
+			case model.TypeForge:
+				res, err = s.installForge(ctx, req, onProgress)
+			case model.TypeNeoForge:
+				res, err = s.installNeoForge(ctx, req, onProgress)
+			}
+		}
+	} else {
 		return model.ServerInstance{}, fmt.Errorf("tipo de servidor no soportado: %s", req.Type)
 	}
 	if err != nil {
@@ -165,9 +204,10 @@ func (s *Service) InstallServer(ctx context.Context, req model.CreateServerReque
 	}
 	preset := req.JvmPreset
 	if preset == "" {
-		if req.Type == model.TypePaperMC || req.Type == model.TypePurpur {
+		switch req.Type {
+		case model.TypePaperMC, model.TypePurpur, model.TypeFolia, model.TypeSpigot:
 			preset = "aikar"
-		} else {
+		default:
 			preset = "default"
 		}
 	}

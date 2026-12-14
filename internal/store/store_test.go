@@ -92,3 +92,63 @@ func TestStoreSchemaMigrationCreatesBackupAndNormalizes(t *testing.T) {
 		t.Fatalf("migration did not normalize defaults: %+v", inst)
 	}
 }
+
+
+func TestSettingsCustomizationAndThemeExportImport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	ss := NewSettingsStore(path)
+
+	saved, err := ss.Save(model.AppSettings{
+		Language:         "en",
+		Theme:            "diamond",
+		CustomAccent:     "#FF00AA",
+		WallpaperFile:    "preset:diamond",
+		WallpaperBlur:    99, // clamped to 24
+		WallpaperOpacity: 2,  // clamped to 10
+		CornerStyle:      "sharp",
+		Density:          "compact",
+		ConsoleFontSize:  22, // clamped to 18
+		UserNickname:     "  Monarch  ",
+		GlobalMacros: []model.QuickCommand{
+			{Label: "Day", Command: "/time set day", Icon: "sun"},
+			{Label: "", Command: "invalid"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if saved.Theme != "diamond" || saved.CustomAccent != "#ff00aa" || saved.WallpaperBlur != 24 || saved.WallpaperOpacity != 10 || saved.ConsoleFontSize != 18 {
+		t.Fatalf("unexpected sanitized settings: %+v", saved)
+	}
+	if saved.UserNickname != "Monarch" || len(saved.GlobalMacros) != 1 || saved.GlobalMacros[0].Command != "time set day" {
+		t.Fatalf("unexpected nickname/macros sanitization: %+v", saved)
+	}
+
+	raw, err := ss.ExportThemeProfileJSON()
+	if err != nil {
+		t.Fatalf("ExportThemeProfileJSON failed: %v", err)
+	}
+
+	ss2 := NewSettingsStore(filepath.Join(dir, "settings2.json"))
+	imported, err := ss2.ImportThemeProfileJSON(raw)
+	if err != nil {
+		t.Fatalf("ImportThemeProfileJSON failed: %v", err)
+	}
+	if imported.Theme != "diamond" || imported.CustomAccent != "#ff00aa" || imported.WallpaperFile != "preset:diamond" || imported.CornerStyle != "sharp" || imported.Density != "compact" {
+		t.Fatalf("imported profile mismatch: %+v", imported)
+	}
+
+	if _, err := ss2.ImportThemeProfileJSON([]byte(`{"format":"other"}`)); err == nil {
+		t.Fatal("expected invalid format rejection")
+	}
+
+	// Verify dynamic "wallpaper" accent mode is preserved
+	wpMode, err := ss.Save(model.AppSettings{Theme: "emerald", CustomAccent: "wallpaper", WallpaperFile: "preset:sakura"})
+	if err != nil {
+		t.Fatalf("Save wallpaper accent mode failed: %v", err)
+	}
+	if wpMode.CustomAccent != "wallpaper" {
+		t.Fatalf("expected CustomAccent=wallpaper, got %q", wpMode.CustomAccent)
+	}
+}

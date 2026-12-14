@@ -1,0 +1,36 @@
+//go:build !windows
+
+package network
+
+import (
+	"context"
+	"errors"
+
+	"minecraft-server-manager/internal/model"
+)
+
+func hasWinget() bool {
+	return false
+}
+
+func findRadminInstallDirFromRegistry() string {
+	return ""
+}
+
+func InstallVPNProvider(_ context.Context, _ string) error {
+	return errors.New("instalación automática solo disponible en Windows")
+}
+
+func CheckFirewallRules(javaPort, bedrockPort int, geyserDetected bool) model.FirewallStatus {
+	return model.FirewallStatus{
+		JavaPort:       javaPort,
+		JavaRuleOK:     true,
+		GeyserDetected: geyserDetected,
+		BedrockPort:    bedrockPort,
+		BedrockRuleOK:  true,
+	}
+}
+
+func AllowFirewallPorts(_, _ int, _ bool) error {
+	return errors.New("asistente de Windows Firewall solo disponible en Windows")
+}

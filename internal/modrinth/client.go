@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/version"
 )
 
 const (
@@ -53,15 +54,107 @@ func NewService() *Service {
 	}
 }
 
-// FolderForType returns "plugins", "mods", or "" (unsupported/vanilla).
+// IsHybrid returns true for server engines that run both mods and Bukkit/Spigot plugins.
+func IsHybrid(t model.ServerType) bool {
+	return t == model.TypeArclight || t == model.TypeMohist
+}
+
+// FolderForType returns the primary default folder ("plugins", "mods", or "" for vanilla/unknown).
 func FolderForType(t model.ServerType) string {
 	switch t {
-	case model.TypePaperMC, model.TypePurpur:
+	case model.TypePaperMC, model.TypePurpur, model.TypeFolia, model.TypeSpigot:
 		return "plugins"
-	case model.TypeFabric, model.TypeForge, model.TypeNeoForge:
+	case model.TypeFabric, model.TypeQuilt, model.TypeForge, model.TypeNeoForge, model.TypeArclight, model.TypeMohist:
 		return "mods"
 	default:
 		return ""
+	}
+}
+
+// DetectModSubLoader returns the exact Modrinth mod loader tag ("forge", "neoforge", "fabric", "quilt") for an instance.
+func DetectModSubLoader(inst model.ServerInstance) string {
+	switch inst.Type {
+	case model.TypeFabric:
+		return "fabric"
+	case model.TypeQuilt:
+		return "quilt"
+	case model.TypeForge:
+		return "forge"
+	case model.TypeNeoForge:
+		return "neoforge"
+	case model.TypeArclight:
+		sig := strings.ToLower(inst.Build + " " + inst.JarFile + " " + inst.ArgsFile)
+		switch {
+		case strings.Contains(sig, "neoforge"):
+			return "neoforge"
+		case strings.Contains(sig, "fabric"):
+			return "fabric"
+		case strings.Contains(sig, "forge"):
+			return "forge"
+		}
+		if inst.Dir != "" {
+			if _, err := os.Stat(filepath.Join(inst.Dir, "libraries", "net", "neoforged")); err == nil {
+				return "neoforge"
+			}
+			if _, err := os.Stat(filepath.Join(inst.Dir, "libraries", "net", "fabricmc")); err == nil {
+				return "fabric"
+			}
+		}
+		return "forge"
+	case model.TypeMohist:
+		sig := strings.ToLower(inst.Build + " " + inst.JarFile)
+		if strings.Contains(sig, "neoforge") || (inst.MCVersion != "" && version.Compare(inst.MCVersion, "1.21") >= 0) {
+			return "neoforge"
+		}
+		return "forge"
+	default:
+		return ""
+	}
+}
+
+// CapabilitiesFor reports exact mod/plugin support and active sub-loaders for an instance.
+func CapabilitiesFor(inst model.ServerInstance) model.AddonCapabilities {
+	switch inst.Type {
+	case model.TypePaperMC:
+		return model.AddonCapabilities{SupportsPlugins: true, PluginLoaders: []string{"paper", "spigot", "bukkit"}, SupportsGeyser: true}
+	case model.TypePurpur:
+		return model.AddonCapabilities{SupportsPlugins: true, PluginLoaders: []string{"purpur", "paper", "spigot", "bukkit"}, SupportsGeyser: true}
+	case model.TypeFolia:
+		return model.AddonCapabilities{SupportsPlugins: true, PluginLoaders: []string{"folia", "paper", "spigot", "bukkit"}, SupportsGeyser: true}
+	case model.TypeSpigot:
+		return model.AddonCapabilities{SupportsPlugins: true, PluginLoaders: []string{"spigot", "bukkit"}, SupportsGeyser: true}
+	case model.TypeFabric, model.TypeQuilt, model.TypeForge, model.TypeNeoForge:
+		return model.AddonCapabilities{SupportsMods: true, ModLoader: DetectModSubLoader(inst)}
+	case model.TypeArclight, model.TypeMohist:
+		return model.AddonCapabilities{
+			SupportsMods:    true,
+			SupportsPlugins: true,
+			IsHybrid:        true,
+			ModLoader:       DetectModSubLoader(inst),
+			PluginLoaders:   []string{"spigot", "bukkit", "paper"},
+			SupportsGeyser:  true,
+		}
+	default:
+		return model.AddonCapabilities{}
+	}
+}
+
+// ResolveFolder validates and resolves the target addon directory ("mods" or "plugins") for kind.
+func ResolveFolder(inst model.ServerInstance, kind string) string {
+	caps := CapabilitiesFor(inst)
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "plugins", "plugin":
+		if caps.SupportsPlugins {
+			return "plugins"
+		}
+		return ""
+	case "mods", "mod":
+		if caps.SupportsMods {
+			return "mods"
+		}
+		return ""
+	default:
+		return FolderForType(inst.Type)
 	}
 }
 
@@ -73,39 +166,75 @@ func ProjectTypeForServer(t model.ServerType) string {
 	return "mod"
 }
 
-// LoaderCategories returns the Modrinth loader tags compatible with serverType.
+// LoaderCategories returns the default Modrinth loader tags compatible with serverType.
 func LoaderCategories(t model.ServerType) []string {
 	switch t {
 	case model.TypePaperMC:
 		return []string{"paper", "spigot", "bukkit"}
 	case model.TypePurpur:
 		return []string{"purpur", "paper", "spigot", "bukkit"}
+	case model.TypeFolia:
+		return []string{"folia", "paper", "spigot", "bukkit"}
+	case model.TypeSpigot:
+		return []string{"spigot", "bukkit"}
 	case model.TypeFabric:
 		return []string{"fabric"}
+	case model.TypeQuilt:
+		return []string{"quilt", "fabric"}
 	case model.TypeForge:
 		return []string{"forge"}
 	case model.TypeNeoForge:
 		return []string{"neoforge"}
+	case model.TypeArclight, model.TypeMohist:
+		return []string{"forge"}
 	default:
 		return nil
 	}
 }
 
-// BuildSearchFacets constructs the JSON-encoded Modrinth facets array.
+// LoaderCategoriesFor returns the exact Modrinth loader tags for an instance and addon kind ("mods" | "plugins").
+func LoaderCategoriesFor(inst model.ServerInstance, kind string) []string {
+	folder := ResolveFolder(inst, kind)
+	if folder == "" {
+		return nil
+	}
+	caps := CapabilitiesFor(inst)
+	if folder == "plugins" {
+		return caps.PluginLoaders
+	}
+	if inst.Type == model.TypeQuilt {
+		return []string{"quilt", "fabric"}
+	}
+	if caps.ModLoader != "" {
+		return []string{caps.ModLoader}
+	}
+	return nil
+}
+
+// BuildSearchFacets constructs the JSON-encoded Modrinth facets array for a ServerType (kept for compatibility).
 func BuildSearchFacets(t model.ServerType, mcVersion string) string {
-	pt := ProjectTypeForServer(t)
+	return BuildSearchFacetsForKind(model.ServerInstance{Type: t, MCVersion: mcVersion}, "")
+}
+
+// BuildSearchFacetsForKind constructs exact Modrinth search facets for an instance and addon kind ("mods" | "plugins").
+func BuildSearchFacetsForKind(inst model.ServerInstance, kind string) string {
+	folder := ResolveFolder(inst, kind)
+	pt := "mod"
+	if folder == "plugins" {
+		pt = "plugin"
+	}
 	facets := [][]string{
 		{"project_type:" + pt},
 	}
-	if loaders := LoaderCategories(t); len(loaders) > 0 {
+	if loaders := LoaderCategoriesFor(inst, kind); len(loaders) > 0 {
 		catOr := make([]string, 0, len(loaders))
 		for _, l := range loaders {
 			catOr = append(catOr, "categories:"+l)
 		}
 		facets = append(facets, catOr)
 	}
-	if strings.TrimSpace(mcVersion) != "" {
-		facets = append(facets, []string{"versions:" + strings.TrimSpace(mcVersion)})
+	if strings.TrimSpace(inst.MCVersion) != "" {
+		facets = append(facets, []string{"versions:" + strings.TrimSpace(inst.MCVersion)})
 	}
 	raw, _ := json.Marshal(facets)
 	return string(raw)
@@ -147,10 +276,15 @@ type versionResponse struct {
 	} `json:"files"`
 }
 
-// Search queries Modrinth for compatible mods or plugins.
+// Search queries Modrinth for compatible mods or plugins (legacy signature).
 func (s *Service) Search(ctx context.Context, serverType model.ServerType, mcVersion, query string, limit int) ([]model.AddonProject, error) {
-	if FolderForType(serverType) == "" {
-		return nil, errors.New("este tipo de servidor (Vanilla) no soporta mods ni plugins")
+	return s.SearchByKind(ctx, model.ServerInstance{Type: serverType, MCVersion: mcVersion}, "", query, limit)
+}
+
+// SearchByKind queries Modrinth strictly filtered to the server's exact sub-loader and addon kind ("mods" | "plugins").
+func (s *Service) SearchByKind(ctx context.Context, inst model.ServerInstance, kind, query string, limit int) ([]model.AddonProject, error) {
+	if ResolveFolder(inst, kind) == "" {
+		return nil, errors.New("este tipo de servidor no soporta esta categoría de complementos")
 	}
 	if limit <= 0 || limit > 40 {
 		limit = 20
@@ -160,7 +294,7 @@ func (s *Service) Search(ctx context.Context, serverType model.ServerType, mcVer
 	if strings.TrimSpace(query) != "" {
 		params.Set("query", strings.TrimSpace(query))
 	}
-	params.Set("facets", BuildSearchFacets(serverType, mcVersion))
+	params.Set("facets", BuildSearchFacetsForKind(inst, kind))
 	params.Set("limit", fmt.Sprintf("%d", limit))
 	if strings.TrimSpace(query) == "" {
 		params.Set("index", "downloads")
@@ -188,11 +322,16 @@ func (s *Service) Search(ctx context.Context, serverType model.ServerType, mcVer
 	return out, nil
 }
 
-// Install downloads the latest compatible version of projectID (and required dependencies) into mods/ or plugins/.
+// Install downloads the latest compatible version of projectID into the server's default addon folder.
 func (s *Service) Install(ctx context.Context, inst model.ServerInstance, projectID string) (model.AddonInstallResult, error) {
-	folder := FolderForType(inst.Type)
+	return s.InstallByKind(ctx, inst, "", projectID)
+}
+
+// InstallByKind downloads the latest compatible version of projectID (and required dependencies) into mods/ or plugins/.
+func (s *Service) InstallByKind(ctx context.Context, inst model.ServerInstance, kind, projectID string) (model.AddonInstallResult, error) {
+	folder := ResolveFolder(inst, kind)
 	if folder == "" {
-		return model.AddonInstallResult{}, errors.New("Vanilla no soporta mods ni plugins")
+		return model.AddonInstallResult{}, errors.New("este tipo de servidor no soporta esa categoría de complementos")
 	}
 	destDir := filepath.Join(inst.Dir, folder)
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
@@ -201,7 +340,7 @@ func (s *Service) Install(ctx context.Context, inst model.ServerInstance, projec
 
 	visited := make(map[string]bool)
 	var depsInstalled []string
-	mainFile, err := s.installRecursive(ctx, inst, destDir, projectID, 0, visited, &depsInstalled)
+	mainFile, err := s.installRecursive(ctx, inst, folder, destDir, projectID, 0, visited, &depsInstalled)
 	if err != nil {
 		return model.AddonInstallResult{}, err
 	}
@@ -214,9 +353,25 @@ func (s *Service) Install(ctx context.Context, inst model.ServerInstance, projec
 	}, nil
 }
 
+func loaderMatchesAny(gotLoaders, expected []string) bool {
+	if len(expected) == 0 {
+		return true
+	}
+	for _, g := range gotLoaders {
+		gl := strings.ToLower(strings.TrimSpace(g))
+		for _, e := range expected {
+			if gl == strings.ToLower(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Service) installRecursive(
 	ctx context.Context,
 	inst model.ServerInstance,
+	folder string,
 	destDir string,
 	projectID string,
 	depth int,
@@ -228,7 +383,8 @@ func (s *Service) installRecursive(
 	}
 	visited[projectID] = true
 
-	loadersJSON, _ := json.Marshal(LoaderCategories(inst.Type))
+	expectedLoaders := LoaderCategoriesFor(inst, folder)
+	loadersJSON, _ := json.Marshal(expectedLoaders)
 	params := url.Values{}
 	params.Set("loaders", string(loadersJSON))
 	if inst.MCVersion != "" {
@@ -242,17 +398,25 @@ func (s *Service) installRecursive(
 		return "", err
 	}
 	// Many Paper/Spigot plugins work across newer MC versions even before updating Modrinth tags.
-	if len(versions) == 0 && FolderForType(inst.Type) == "plugins" && inst.MCVersion != "" {
+	if len(versions) == 0 && folder == "plugins" && inst.MCVersion != "" {
 		fallbackParams := url.Values{}
 		fallbackParams.Set("loaders", string(loadersJSON))
 		fallbackURL := fmt.Sprintf("%s/project/%s/versions?%s", baseURL, url.PathEscape(projectID), fallbackParams.Encode())
 		_ = s.fetchJSON(ctx, fallbackURL, &versions)
 	}
-	if len(versions) == 0 {
-		return "", fmt.Errorf("no hay versión compatible de %s para %s %s", projectID, inst.Type, inst.MCVersion)
+
+	// Strictly pick a version whose declared loaders match our exact target loader(s)
+	var chosen *versionResponse
+	for i := range versions {
+		if loaderMatchesAny(versions[i].Loaders, expectedLoaders) {
+			chosen = &versions[i]
+			break
+		}
+	}
+	if chosen == nil {
+		return "", fmt.Errorf("no hay versión compatible de %s para %s (%s) %s", projectID, inst.Type, strings.Join(expectedLoaders, "/"), inst.MCVersion)
 	}
 
-	chosen := versions[0]
 	if len(chosen.Files) == 0 {
 		return "", fmt.Errorf("la versión %s no contiene archivos descargables", chosen.VersionNumber)
 	}
@@ -280,7 +444,7 @@ func (s *Service) installRecursive(
 			if dep.DependencyType != "required" || dep.ProjectID == "" {
 				continue
 			}
-			depFile, derr := s.installRecursive(ctx, inst, destDir, dep.ProjectID, depth+1, visited, depsOut)
+			depFile, derr := s.installRecursive(ctx, inst, folder, destDir, dep.ProjectID, depth+1, visited, depsOut)
 			if derr == nil && depFile != "" {
 				*depsOut = append(*depsOut, depFile)
 			}
@@ -299,10 +463,11 @@ type geyserBuildInfo struct {
 }
 
 // InstallGeyserCrossplay downloads official Geyser-Spigot and Floodgate-Spigot JARs from download.geysermc.org/v2
-// with SHA-256 verification into plugins/ for PaperMC/Purpur servers.
+// with SHA-256 verification into plugins/ for Spigot/Paper-family servers (including hybrids like Arclight/Mohist).
 func (s *Service) InstallGeyserCrossplay(ctx context.Context, inst model.ServerInstance) ([]string, error) {
-	if FolderForType(inst.Type) != "plugins" {
-		return nil, errors.New("el atajo de GeyserMC + Floodgate es para servidores PaperMC o Purpur")
+	supportsPlugins := FolderForType(inst.Type) == "plugins" || inst.Type == model.TypeArclight || inst.Type == model.TypeMohist
+	if !supportsPlugins {
+		return nil, errors.New("el atajo de GeyserMC + Floodgate es para servidores con soporte de plugins (Paper, Purpur, Folia, Spigot, Arclight o Mohist)")
 	}
 	pluginsDir := filepath.Join(inst.Dir, "plugins")
 	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {

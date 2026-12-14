@@ -10,9 +10,29 @@ import (
 )
 
 var (
-	joinedRe = regexp.MustCompile(`(?:\]:?\s+|INFO\]:?\s+)([A-Za-z0-9_]{1,16}) joined the game`)
-	leftRe   = regexp.MustCompile(`(?:\]:?\s+|INFO\]:?\s+)([A-Za-z0-9_]{1,16}) left the game`)
+	ansiOSCRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ansiCSIRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	ansiEscRe = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+	joinedRe  = regexp.MustCompile(`(?:\]:?\s+|INFO\]:?\s+)([A-Za-z0-9_]{1,16}) joined the game`)
+	leftRe    = regexp.MustCompile(`(?:\]:?\s+|INFO\]:?\s+)([A-Za-z0-9_]{1,16}) left the game`)
 )
+
+// CleanConsoleLine strips ANSI/VT100 escape sequences (CSI, OSC, 2-byte ESC) and non-printable control chars
+// emitted by JLine / TerminalConsoleAppender / Log4j2 across Arclight, Paper, Purpur, Mohist, Forge, NeoForge, and Fabric.
+func CleanConsoleLine(raw string) string {
+	s := ansiOSCRe.ReplaceAllString(raw, "")
+	s = ansiCSIRe.ReplaceAllString(s, "")
+	s = ansiEscRe.ReplaceAllString(s, "")
+	// Strip stray control characters (including bare ESC 0x1b, CR 0x0d, NUL, DEL) while preserving tabs and valid UTF-8.
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\t' || (r >= 0x20 && r != 0x7f) {
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimRight(b.String(), " \t")
+}
 
 // ConsoleBuffer stores recent console lines with a monotonic sequence counter
 // so streaming never stalls when capacity is reached.
@@ -36,6 +56,8 @@ func NewConsoleBuffer(maxSize int) *ConsoleBuffer {
 
 // Append adds a line, assigns a monotonic sequence ID, and trims old lines if needed.
 func (cb *ConsoleBuffer) Append(text, level string) model.ConsoleLine {
+	text = CleanConsoleLine(text)
+
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
@@ -88,16 +110,17 @@ func (cb *ConsoleBuffer) Clear() {
 	cb.lines = cb.lines[:0]
 }
 
-// DetectLogLevel classifies a Minecraft log line into info, warn, or error.
+// DetectLogLevel classifies a Minecraft log line into info, warn, or error across all server loaders.
 func DetectLogLevel(line string) string {
 	upper := strings.ToUpper(line)
 	switch {
 	case strings.Contains(upper, "/ERROR]") || strings.Contains(upper, "/FATAL]") ||
+		strings.Contains(upper, " ERROR]") || strings.Contains(upper, " FATAL]") ||
 		strings.Contains(upper, "[ERROR]") || strings.Contains(upper, "EXCEPTION") ||
 		strings.Contains(upper, "CRASH REPORT"):
 		return "error"
-	case strings.Contains(upper, "/WARN]") || strings.Contains(upper, "[WARN]") ||
-		strings.Contains(upper, "WARNING"):
+	case strings.Contains(upper, "/WARN]") || strings.Contains(upper, " WARN]") ||
+		strings.Contains(upper, "[WARN]") || strings.Contains(upper, "WARNING"):
 		return "warn"
 	default:
 		return "info"
