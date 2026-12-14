@@ -47,6 +47,7 @@ export async function mountAddonsTab(
 
   const importBtn = el('button', { className: 'btn btn-sm' }, icon('import', 13), t('addons.importJar'));
   importBtn.addEventListener('click', async () => {
+    importBtn.disabled = true;
     try {
       const added = await ImportLocalAddon(inst.id);
       if (added) {
@@ -56,6 +57,8 @@ export async function mountAddonsTab(
       }
     } catch (err) {
       showToast(errorMessage(err), 'error');
+    } finally {
+      importBtn.disabled = false;
     }
   });
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -51,22 +52,54 @@ func SendDiscordEmbed(ctx context.Context, webhookURL, title, description string
 		return err
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimSpace(webhookURL), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "CraftDeck/4.0")
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimSpace(webhookURL), bytes.NewReader(body))
+		if err != nil {
+			cancel()
+			return errors.New("no se pudo preparar la petición al webhook de Discord")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "CraftDeck/4.0")
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("error enviando notificación a Discord: %w", err)
+		resp, err := http.DefaultClient.Do(req)
+		cancel()
+		if err != nil {
+			// Never include raw webhook URL/token in error messages
+			lastErr = errors.New("error de red enviando notificación a Discord")
+		} else {
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return nil
+			}
+			lastErr = fmt.Errorf("Discord respondió HTTP %d", resp.StatusCode)
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+				return lastErr
+			}
+			wait := time.Duration(attempt+1) * 800 * time.Millisecond
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				if secs, perr := strconv.Atoi(strings.TrimSpace(ra)); perr == nil && secs > 0 && secs <= 5 {
+					wait = time.Duration(secs) * time.Second
+				}
+			}
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+			continue
+		}
+
+		t := time.NewTimer(time.Duration(attempt+1) * 600 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Discord respondió HTTP %d", resp.StatusCode)
-	}
-	return nil
+	return lastErr
 }

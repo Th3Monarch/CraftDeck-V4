@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/process"
@@ -44,9 +45,29 @@ type runningServer struct {
 
 // Manager supervises multiple Minecraft server processes concurrently.
 type Manager struct {
-	mu      sync.RWMutex
-	servers map[string]*runningServer
-	cb      EventCallbacks
+	mu           sync.RWMutex
+	servers      map[string]*runningServer
+	cb           EventCallbacks
+	windowHidden atomic.Bool
+}
+
+// SetWindowHidden throttles background telemetry polling when minimized to System Tray to save CPU & battery.
+func (m *Manager) SetWindowHidden(hidden bool) {
+	m.windowHidden.Store(hidden)
+}
+
+// Forget removes a stopped server's in-memory entry and console buffer to prevent memory leaks on deletion.
+func (m *Manager) Forget(serverID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rs, ok := m.servers[serverID]; ok {
+		rs.mu.RLock()
+		isRunning := rs.running
+		rs.mu.RUnlock()
+		if !isRunning {
+			delete(m.servers, serverID)
+		}
+	}
 }
 
 // NewManager creates a multi-instance process manager.
@@ -238,7 +259,14 @@ func (m *Manager) readLoop(rs *runningServer, r io.Reader) {
 }
 
 func (m *Manager) metricsLoop(rs *runningServer) {
-	ticker := time.NewTicker(2 * time.Second)
+	const activeInterval = 2 * time.Second
+	const hiddenInterval = 15 * time.Second
+
+	curInterval := activeInterval
+	if m.windowHidden.Load() {
+		curInterval = hiddenInterval
+	}
+	ticker := time.NewTicker(curInterval)
 	defer ticker.Stop()
 
 	for {
@@ -246,6 +274,14 @@ func (m *Manager) metricsLoop(rs *runningServer) {
 		case <-rs.doneCh:
 			return
 		case <-ticker.C:
+			desired := activeInterval
+			if m.windowHidden.Load() {
+				desired = hiddenInterval
+			}
+			if desired != curInterval {
+				curInterval = desired
+				ticker.Reset(curInterval)
+			}
 			m.emitStatus(m.buildStatus(rs))
 		}
 	}

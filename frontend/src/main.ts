@@ -352,25 +352,32 @@ async function handleDiagnosticAction(inst: model.ServerInstance, issue: model.D
   }
 }
 
+let tabMountSeq = 0;
+
 async function renderActiveTab(inst: model.ServerInstance) {
   if (!tabBodyEl) return;
+  const seq = ++tabMountSeq;
+  const mountHost = el('div', { style: 'display:contents;' });
+  clearChildren(tabBodyEl);
+  tabBodyEl.appendChild(mountHost);
+
   state.consoleHandle = null;
   state.networkHandle = null;
   const st = getStatusFor(inst.id, inst.memoryMB);
 
   if (state.activeTab === 'console') {
     const history = (await GetConsoleHistory(inst.id).catch(() => [])) || [];
-    if (state.selectedId !== inst.id || state.activeTab !== 'console') return;
-    state.consoleHandle = mountConsoleTab(tabBodyEl, inst, st, getMetricHistory(inst.id), history, {
+    if (seq !== tabMountSeq || state.selectedId !== inst.id || state.activeTab !== 'console') return;
+    state.consoleHandle = mountConsoleTab(mountHost, inst, st, getMetricHistory(inst.id), history, {
       onAction: (issue) => handleDiagnosticAction(inst, issue),
     });
   } else if (state.activeTab === 'addons') {
     const q = state.pendingAddonSearch;
     state.pendingAddonSearch = '';
-    await mountAddonsTab(tabBodyEl, inst, q);
+    await mountAddonsTab(mountHost, inst, q);
   } else if (state.activeTab === 'worlds') {
     await mountWorldsFilesTab(
-      tabBodyEl,
+      mountHost,
       inst,
       state.sysInfo,
       () => getStatusFor(inst.id, inst.memoryMB).running,
@@ -383,15 +390,18 @@ async function renderActiveTab(inst: model.ServerInstance) {
       },
     );
   } else if (state.activeTab === 'players') {
-    await mountPlayersTab(tabBodyEl, inst, st);
+    await mountPlayersTab(mountHost, inst, st);
   } else if (state.activeTab === 'network') {
-    state.networkHandle = await mountNetworkAutoTab(tabBodyEl, inst, (updated) => {
+    const handle = await mountNetworkAutoTab(mountHost, inst, (updated) => {
       const idx = state.servers.findIndex((s) => s.id === updated.id);
       if (idx >= 0) state.servers[idx] = updated;
     });
+    if (seq === tabMountSeq) {
+      state.networkHandle = handle;
+    }
   } else if (state.activeTab === 'config') {
     await mountConfigTab(
-      tabBodyEl,
+      mountHost,
       inst,
       state.sysInfo,
       state.javaList,

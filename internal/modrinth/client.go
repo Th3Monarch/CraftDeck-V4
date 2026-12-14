@@ -14,7 +14,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"minecraft-server-manager/internal/model"
@@ -24,11 +26,21 @@ const (
 	baseURL          = "https://api.modrinth.com/v2"
 	geyserAPIBaseURL = "https://download.geysermc.org/v2"
 	userAgent        = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
+	apiCacheTTL      = 3 * time.Minute
+	minReqInterval   = 150 * time.Millisecond
 )
+
+type jsonCacheEntry struct {
+	data      []byte
+	expiresAt time.Time
+}
 
 // Service interacts with Modrinth API v2 and manages local mods/plugins folders.
 type Service struct {
-	client *http.Client
+	client   *http.Client
+	mu       sync.Mutex
+	cache    map[string]jsonCacheEntry
+	lastCall time.Time
 }
 
 // NewService creates a Modrinth addon service.
@@ -37,6 +49,7 @@ func NewService() *Service {
 		client: &http.Client{
 			Transport: &http.Transport{ResponseHeaderTimeout: 25 * time.Second},
 		},
+		cache: make(map[string]jsonCacheEntry),
 	}
 }
 
@@ -329,48 +342,163 @@ func (s *Service) InstallGeyserCrossplay(ctx context.Context, inst model.ServerI
 	return installed, nil
 }
 
+func (s *Service) waitRateLimit(ctx context.Context) error {
+	s.mu.Lock()
+	wait := time.Until(s.lastCall.Add(minReqInterval))
+	if wait <= 0 {
+		s.lastCall = time.Now()
+		s.mu.Unlock()
+		return nil
+	}
+	s.lastCall = s.lastCall.Add(minReqInterval)
+	s.mu.Unlock()
+
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) error {
-	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return err
+	s.mu.Lock()
+	if entry, ok := s.cache[targetURL]; ok && time.Now().Before(entry.expiresAt) {
+		s.mu.Unlock()
+		return json.Unmarshal(entry.data, out)
 	}
-	req.Header.Set("User-Agent", userAgent)
+	s.mu.Unlock()
 
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("error de red al consultar %s: %w", targetURL, err)
-	}
-	defer resp.Body.Close()
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := s.waitRateLimit(ctx); err != nil {
+			return err
+		}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("el servidor respondió HTTP %d", resp.StatusCode)
+		reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			cancel()
+			return err
+		}
+		req.Header.Set("User-Agent", userAgent)
+
+		resp, err := s.client.Do(req)
+		if err != nil {
+			cancel()
+			if errors.Is(err, context.Canceled) {
+				return context.Canceled
+			}
+			lastErr = fmt.Errorf("error de red al consultar %s: %w", targetURL, err)
+			t := time.NewTimer(time.Duration(attempt+1) * 600 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+			continue
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("el servidor respondió HTTP %d", resp.StatusCode)
+			wait := time.Duration(attempt+1) * 800 * time.Millisecond
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				if secs, perr := strconv.Atoi(strings.TrimSpace(ra)); perr == nil && secs > 0 && secs <= 10 {
+					wait = time.Duration(secs) * time.Second
+				}
+			}
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+			continue
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("el servidor respondió HTTP %d", resp.StatusCode)
+		}
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+
+		if err := json.Unmarshal(body, out); err != nil {
+			return err
+		}
+
+		s.mu.Lock()
+		now := time.Now()
+		for k, v := range s.cache {
+			if now.After(v.expiresAt) {
+				delete(s.cache, k)
+			}
+		}
+		s.cache[targetURL] = jsonCacheEntry{data: body, expiresAt: now.Add(apiCacheTTL)}
+		s.mu.Unlock()
+		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+
+	return lastErr
 }
 
 func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, hashAlg, expectedHash string) error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			t := time.NewTimer(time.Duration(attempt) * 800 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+		retryable, err := s.downloadVerifiedOnce(ctx, targetURL, destPath, hashAlg, expectedHash)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			break
+		}
+	}
+	return lastErr
+}
+
+func (s *Service) downloadVerifiedOnce(ctx context.Context, targetURL, destPath, hashAlg, expectedHash string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("error descargando archivo: %w", err)
+		if errors.Is(err, context.Canceled) {
+			return false, context.Canceled
+		}
+		return true, fmt.Errorf("error descargando archivo: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("error HTTP %d descargando archivo", resp.StatusCode)
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		return retryable, fmt.Errorf("error HTTP %d descargando archivo", resp.StatusCode)
 	}
 
 	tmpPath := destPath + ".part"
 	out, err := os.Create(tmpPath)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	var hasher hash.Hash
@@ -392,19 +520,19 @@ func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, has
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
 		if copyErr != nil {
-			return copyErr
+			return true, copyErr
 		}
-		return closeErr
+		return false, closeErr
 	}
 
 	if hasher != nil && expectedHash != "" {
 		got := hex.EncodeToString(hasher.Sum(nil))
 		if !strings.EqualFold(got, expectedHash) {
 			_ = os.Remove(tmpPath)
-			return fmt.Errorf("falló la verificación de integridad %s del archivo descargado", strings.ToUpper(hashAlg))
+			return true, fmt.Errorf("falló la verificación de integridad %s del archivo descargado", strings.ToUpper(hashAlg))
 		}
 	}
 
 	_ = os.Remove(destPath)
-	return os.Rename(tmpPath, destPath)
+	return false, os.Rename(tmpPath, destPath)
 }

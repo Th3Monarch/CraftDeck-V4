@@ -50,6 +50,27 @@ type App struct {
 	dlMu     sync.Mutex
 	dlCancel context.CancelFunc
 	dlActive bool
+
+	opMu      sync.Mutex
+	activeOps map[string]bool
+}
+
+func (a *App) beginOp(key, busyMsg string) (func(), error) {
+	a.opMu.Lock()
+	if a.activeOps == nil {
+		a.activeOps = make(map[string]bool)
+	}
+	if a.activeOps[key] {
+		a.opMu.Unlock()
+		return nil, errors.New(busyMsg)
+	}
+	a.activeOps[key] = true
+	a.opMu.Unlock()
+	return func() {
+		a.opMu.Lock()
+		delete(a.activeOps, key)
+		a.opMu.Unlock()
+	}, nil
 }
 
 // NewApp constructs the application backend.
@@ -124,6 +145,7 @@ func (a *App) startup(ctx context.Context) {
 	a.scheduler.Start()
 	a.trayCtrl = tray.Start("CraftDeck — Minecraft Server Manager", tray.Callbacks{
 		OnShow: func() {
+			a.runner.SetWindowHidden(false)
 			if a.ctx != nil {
 				wailsRuntime.WindowShow(a.ctx)
 				wailsRuntime.WindowUnminimise(a.ctx)
@@ -144,6 +166,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	}
 	cfg := a.settings.Get()
 	if cfg.MinimizeToTray && a.runner.HasRunningServers() {
+		a.runner.SetWindowHidden(true)
 		wailsRuntime.WindowHide(ctx)
 		return true // Prevent app exit; keep servers alive in System Tray
 	}
@@ -276,6 +299,12 @@ func (a *App) CheckJavaForVersion(mcVersion, preferredPath string) model.JavaChe
 
 // InstallPortableJava downloads and installs an Eclipse Temurin JRE (8, 17, 21, or 25) without admin privileges.
 func (a *App) InstallPortableJava(major int) (model.JavaInstallation, error) {
+	done, err := a.beginOp(fmt.Sprintf("java:%d", major), fmt.Sprintf("Java %d ya se está instalando", major))
+	if err != nil {
+		return model.JavaInstallation{}, err
+	}
+	defer done()
+
 	emit := func(p model.DownloadProgress) {
 		if a.ctx != nil {
 			wailsRuntime.EventsEmit(a.ctx, "java:install-progress", p)
@@ -353,6 +382,7 @@ func (a *App) DeleteServer(serverID string, deleteFiles bool) error {
 	if err := a.store.Delete(serverID); err != nil {
 		return err
 	}
+	a.runner.Forget(serverID)
 	if deleteFiles && inst.Dir != "" {
 		if err := os.RemoveAll(inst.Dir); err != nil {
 			return fmt.Errorf("perfil eliminado, pero no se pudo borrar la carpeta: %w", err)
@@ -372,6 +402,12 @@ func (a *App) CheckServerUpdate(serverID string) (model.ServerUpdateInfo, error)
 
 // ApplyServerUpdate safely backs up and updates a server to targetVersion/targetBuild.
 func (a *App) ApplyServerUpdate(serverID, targetVersion, targetBuild string) (model.ServerInstance, error) {
+	done, err := a.beginOp("update:"+serverID, "ya hay una actualización en curso para este servidor")
+	if err != nil {
+		return model.ServerInstance{}, err
+	}
+	defer done()
+
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return model.ServerInstance{}, errors.New("servidor no encontrado")
@@ -393,6 +429,12 @@ func (a *App) ApplyServerUpdate(serverID, targetVersion, targetBuild string) (mo
 
 // CloneServer duplicates a server instance into a new directory and registers it.
 func (a *App) CloneServer(serverID, newName, destDir string, includeBackups bool) (model.ServerInstance, error) {
+	done, err := a.beginOp("clone:"+serverID, "ya hay una clonación en curso para este servidor")
+	if err != nil {
+		return model.ServerInstance{}, err
+	}
+	defer done()
+
 	if a.runner.IsRunning(serverID) {
 		return model.ServerInstance{}, errors.New("detén el servidor antes de clonarlo")
 	}
@@ -563,6 +605,12 @@ func (a *App) ListInstalledAddons(serverID string) ([]model.InstalledAddon, erro
 }
 
 func (a *App) InstallAddon(serverID, projectID string) (model.AddonInstallResult, error) {
+	done, err := a.beginOp("addon:"+serverID+":"+projectID, "este mod/plugin ya se está instalando")
+	if err != nil {
+		return model.AddonInstallResult{}, err
+	}
+	defer done()
+
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return model.AddonInstallResult{}, errors.New("servidor no encontrado")
@@ -571,6 +619,12 @@ func (a *App) InstallAddon(serverID, projectID string) (model.AddonInstallResult
 }
 
 func (a *App) InstallGeyserCrossplay(serverID string) ([]string, error) {
+	done, err := a.beginOp("geyser:"+serverID, "GeyserMC + Floodgate ya se está instalando")
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return nil, errors.New("servidor no encontrado")
@@ -617,6 +671,12 @@ func (a *App) GetWorldSummary(serverID string) (model.WorldSummary, error) {
 }
 
 func (a *App) ResetWorldDimension(serverID, dimension string, createPreBackup bool) error {
+	done, err := a.beginOp("world:"+serverID, "ya hay una operación de mundo en curso")
+	if err != nil {
+		return err
+	}
+	defer done()
+
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return errors.New("servidor no encontrado")
@@ -878,6 +938,12 @@ func (a *App) ListBackups(serverID string) ([]model.BackupInfo, error) {
 }
 
 func (a *App) CreateBackup(serverID string) (model.BackupInfo, error) {
+	done, err := a.beginOp("backup:"+serverID, "ya hay un backup o restauración en curso para este servidor")
+	if err != nil {
+		return model.BackupInfo{}, err
+	}
+	defer done()
+
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return model.BackupInfo{}, errors.New("servidor no encontrado")
@@ -902,6 +968,12 @@ func (a *App) CreateBackup(serverID string) (model.BackupInfo, error) {
 }
 
 func (a *App) RestoreBackup(serverID, backupName string) error {
+	done, err := a.beginOp("backup:"+serverID, "ya hay un backup o restauración en curso para este servidor")
+	if err != nil {
+		return err
+	}
+	defer done()
+
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return errors.New("servidor no encontrado")

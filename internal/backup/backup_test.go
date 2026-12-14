@@ -103,3 +103,38 @@ func TestPathTraversalAndZipSlipBlocked(t *testing.T) {
 		t.Fatalf("expected Zip Slip error, got: %v", err)
 	}
 }
+
+func TestCorruptBackupPreservesLiveWorld(t *testing.T) {
+	dir := t.TempDir()
+	worldDir := filepath.Join(dir, "world")
+	backupDir := filepath.Join(dir, "backups")
+	if err := os.MkdirAll(worldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	levelDat := filepath.Join(worldDir, "level.dat")
+	if err := os.WriteFile(levelDat, []byte("precious-live-world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a truncated/corrupt ZIP file
+	corruptZip := filepath.Join(backupDir, "backup_20260102_000000.zip")
+	if err := os.WriteFile(corruptZip, []byte("PK\x03\x04corrupted-garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Restore(dir, "backup_20260102_000000.zip", false); err == nil {
+		t.Fatal("expected Restore to fail on corrupt ZIP")
+	}
+
+	// Live world MUST remain 100% untouched
+	got, err := os.ReadFile(levelDat)
+	if err != nil {
+		t.Fatalf("live world was deleted on corrupt restore: %v", err)
+	}
+	if string(got) != "precious-live-world" {
+		t.Fatalf("live world corrupted: got %q", string(got))
+	}
+}

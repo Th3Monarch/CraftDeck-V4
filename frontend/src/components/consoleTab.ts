@@ -188,6 +188,8 @@ export function mountConsoleTab(
     return true;
   }
 
+  const MAX_DOM_LINES = 800;
+
   function renderAllLines() {
     clearChildren(consoleBox);
     const visible = allLines.filter(matchesFilters);
@@ -201,8 +203,9 @@ export function mountConsoleTab(
       );
       return;
     }
+    const tail = visible.length > MAX_DOM_LINES ? visible.slice(visible.length - MAX_DOM_LINES) : visible;
     const frag = document.createDocumentFragment();
-    for (const l of visible) {
+    for (const l of tail) {
       frag.appendChild(createLineNode(l));
     }
     consoleBox.appendChild(frag);
@@ -442,6 +445,9 @@ export function mountConsoleTab(
       frag.appendChild(createLineNode(l));
     }
     consoleBox.appendChild(frag);
+    while (consoleBox.childElementCount > MAX_DOM_LINES && consoleBox.firstElementChild) {
+      consoleBox.firstElementChild.remove();
+    }
     if (autoScroll) {
       consoleBox.scrollTop = consoleBox.scrollHeight;
     }

@@ -48,6 +48,7 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 	now := time.Now()
 	name := fmt.Sprintf("backup_%s.zip", now.Format("20060102_150405"))
 	destPath := filepath.Join(backupDir, name)
+	tmpPath := destPath + ".tmp"
 
 	if hooks != nil && hooks.Prepare != nil {
 		hooks.Prepare()
@@ -56,7 +57,7 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 		}
 	}
 
-	outFile, err := os.Create(destPath)
+	outFile, err := os.Create(tmpPath)
 	if err != nil {
 		return model.BackupInfo{}, 0, err
 	}
@@ -113,17 +114,24 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 		if walkErr != nil {
 			_ = zw.Close()
 			_ = outFile.Close()
-			_ = os.Remove(destPath)
+			_ = os.Remove(tmpPath)
 			return model.BackupInfo{}, skipped, walkErr
 		}
 	}
 
 	if err := zw.Close(); err != nil {
 		_ = outFile.Close()
-		_ = os.Remove(destPath)
+		_ = os.Remove(tmpPath)
 		return model.BackupInfo{}, skipped, err
 	}
 	if err := outFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return model.BackupInfo{}, skipped, err
+	}
+
+	_ = os.Remove(destPath)
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return model.BackupInfo{}, skipped, err
 	}
 
@@ -206,7 +214,7 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 	}
 	prefix := absServerDir + string(os.PathSeparator)
 
-	// First pass: validate EVERY entry against Zip Slip BEFORE deleting anything!
+	// First pass: validate EVERY entry against Zip Slip BEFORE touching disk!
 	topDirs := make(map[string]bool)
 	for _, f := range zr.File {
 		if strings.Contains(f.Name, "..") {
@@ -224,33 +232,31 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 		}
 	}
 
-	// Remove previous world folders safely
-	for dirName := range topDirs {
-		wdPath := filepath.Join(absServerDir, dirName)
-		if info, err := os.Stat(wdPath); err == nil && info.IsDir() {
-			if err := os.RemoveAll(wdPath); err != nil {
-				return fmt.Errorf("no se pudo limpiar %s antes de restaurar: %w", dirName, err)
-			}
-		}
+	// Second pass: extract the entire archive into a staging directory first.
+	// If the ZIP is corrupted or unreadable, the live world remains 100% untouched.
+	ts := time.Now().Format("20060102_150405.000")
+	stagingDir := filepath.Join(absServerDir, ".restore_staging_"+ts)
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		return fmt.Errorf("no se pudo crear carpeta temporal de restauración: %w", err)
 	}
+	defer os.RemoveAll(stagingDir)
 
-	// Second pass: extract validated files
 	for _, f := range zr.File {
-		targetPath := filepath.Join(absServerDir, filepath.FromSlash(f.Name))
+		stagedTarget := filepath.Join(stagingDir, filepath.FromSlash(f.Name))
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(targetPath, 0o755); err != nil {
+			if err := os.MkdirAll(stagedTarget, 0o755); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(stagedTarget), 0o755); err != nil {
 			return err
 		}
 		src, err := f.Open()
 		if err != nil {
-			return err
+			return fmt.Errorf("archivo dañado dentro del backup (%s): %w", f.Name, err)
 		}
-		dst, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		dst, err := os.OpenFile(stagedTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
 			_ = src.Close()
 			return err
@@ -259,10 +265,65 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 		_ = src.Close()
 		_ = dst.Close()
 		if copyErr != nil {
-			return copyErr
+			return fmt.Errorf("error extrayendo %s (backup posiblemente corrupto): %w", f.Name, copyErr)
 		}
 	}
 
+	// Third pass: swap staged folders into place with automatic rollback on failure.
+	rollbackDir := filepath.Join(absServerDir, ".restore_rollback_"+ts)
+	if err := os.MkdirAll(rollbackDir, 0o755); err != nil {
+		return err
+	}
+	movedOld := make([]string, 0, len(topDirs))
+	movedNew := make([]string, 0, len(topDirs))
+
+	rollback := func() {
+		for _, d := range movedNew {
+			_ = os.RemoveAll(filepath.Join(absServerDir, d))
+		}
+		for _, d := range movedOld {
+			_ = os.Rename(filepath.Join(rollbackDir, d), filepath.Join(absServerDir, d))
+		}
+		_ = os.RemoveAll(rollbackDir)
+	}
+
+	for dirName := range topDirs {
+		livePath := filepath.Join(absServerDir, dirName)
+		if info, err := os.Stat(livePath); err == nil && info.IsDir() {
+			if err := os.Rename(livePath, filepath.Join(rollbackDir, dirName)); err != nil {
+				rollback()
+				return fmt.Errorf("no se pudo respaldar %s antes de restaurar: %w", dirName, err)
+			}
+			movedOld = append(movedOld, dirName)
+		}
+	}
+
+	// Move staged top-level entries into serverDir
+	stagedEntries, err := os.ReadDir(stagingDir)
+	if err != nil {
+		rollback()
+		return err
+	}
+	for _, entry := range stagedEntries {
+		name := entry.Name()
+		srcPath := filepath.Join(stagingDir, name)
+		dstPath := filepath.Join(absServerDir, name)
+		if entry.IsDir() {
+			if err := os.Rename(srcPath, dstPath); err != nil {
+				rollback()
+				return fmt.Errorf("no se pudo restaurar %s: %w", name, err)
+			}
+			movedNew = append(movedNew, name)
+		} else {
+			_ = os.Remove(dstPath)
+			if err := os.Rename(srcPath, dstPath); err != nil {
+				rollback()
+				return fmt.Errorf("no se pudo restaurar archivo %s: %w", name, err)
+			}
+		}
+	}
+
+	_ = os.RemoveAll(rollbackDir)
 	return nil
 }
 

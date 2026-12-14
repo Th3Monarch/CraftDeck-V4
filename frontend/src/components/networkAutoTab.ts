@@ -215,11 +215,21 @@ export async function mountNetworkAutoTab(
   }) as HTMLInputElement;
 
   const webhookInput = el('input', {
-    type: 'text',
+    type: 'password',
     className: 'input',
+    autocomplete: 'off',
     value: auto.discordWebhookUrl || '',
     placeholder: 'https://discord.com/api/webhooks/...',
   }) as HTMLInputElement;
+
+  const toggleWebhookVisBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-sm',
+    title: 'Mostrar / ocultar URL',
+  }, '👁');
+  toggleWebhookVisBtn.addEventListener('click', () => {
+    webhookInput.type = webhookInput.type === 'password' ? 'text' : 'password';
+  });
 
   const notifyStartChk = el('input', { type: 'checkbox', checked: Boolean(auto.notifyStartStop) }) as HTMLInputElement;
   const notifyCrashChk = el('input', { type: 'checkbox', checked: Boolean(auto.notifyCrash) }) as HTMLInputElement;
@@ -227,11 +237,14 @@ export async function mountNetworkAutoTab(
 
   const testWebhookBtn = el('button', { className: 'btn btn-sm' }, icon('bell', 13), t('network.testWebhookBtn'));
   testWebhookBtn.addEventListener('click', async () => {
+    testWebhookBtn.disabled = true;
     try {
       await TestDiscordWebhook(webhookInput.value, inst.name);
       showToast(t('network.testWebhookToast'), 'success');
     } catch (err) {
       showToast(errorMessage(err), 'error', 5000);
+    } finally {
+      testWebhookBtn.disabled = false;
     }
   });
 
@@ -281,7 +294,7 @@ export async function mountNetworkAutoTab(
       'div',
       { className: 'field' },
       el('label', { className: 'field-label' }, t('network.webhookLabel')),
-      el('div', { className: 'input-row' }, webhookInput, testWebhookBtn),
+      el('div', { className: 'input-row' }, webhookInput, toggleWebhookVisBtn, testWebhookBtn),
     ),
     el(
       'div',

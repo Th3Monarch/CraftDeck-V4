@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"minecraft-server-manager/internal/backup"
@@ -18,8 +19,15 @@ import (
 )
 
 const (
-	AppVersion       = "4.0.0"
+	AppVersion       = "4.0.1"
 	githubReleaseAPI = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
+	updateCacheTTL   = 10 * time.Minute
+)
+
+var (
+	updateCacheMu   sync.Mutex
+	updateCacheVal  model.AppUpdateInfo
+	updateCacheTill time.Time
 )
 
 // CheckServerUpdate compares an instance's current version/build against the latest official release.
@@ -161,8 +169,16 @@ func ApplyServerUpdate(
 	return inst, nil
 }
 
-// CheckAppUpdate queries GitHub Releases to check whether a newer CraftDeck release exists.
+// CheckAppUpdate queries GitHub Releases (with a 10-minute TTL cache) to check whether a newer CraftDeck release exists.
 func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
+	updateCacheMu.Lock()
+	if time.Now().Before(updateCacheTill) {
+		cached := updateCacheVal
+		updateCacheMu.Unlock()
+		return cached
+	}
+	updateCacheMu.Unlock()
+
 	res := model.AppUpdateInfo{
 		CurrentVersion: AppVersion,
 		LatestVersion:  AppVersion,
@@ -204,5 +220,10 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 	if version.Compare(cleanLatest, AppVersion) > 0 {
 		res.HasUpdate = true
 	}
+
+	updateCacheMu.Lock()
+	updateCacheVal = res
+	updateCacheTill = time.Now().Add(updateCacheTTL)
+	updateCacheMu.Unlock()
 	return res
 }

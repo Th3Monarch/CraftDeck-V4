@@ -3,12 +3,20 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 
 	"minecraft-server-manager/internal/model"
 )
+
+const SettingsSchemaVersion = 2
+
+type persistedSettings struct {
+	SchemaVersion int `json:"schemaVersion"`
+	model.AppSettings
+}
 
 // SettingsStore persists global app settings (theme, language, tray, updates).
 type SettingsStore struct {
@@ -58,7 +66,7 @@ func (ss *SettingsStore) load() error {
 		}
 		return err
 	}
-	parsed := DefaultSettings()
+	parsed := persistedSettings{AppSettings: DefaultSettings()}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return err
 	}
@@ -70,7 +78,12 @@ func (ss *SettingsStore) load() error {
 	default:
 		parsed.Theme = "emerald"
 	}
-	ss.settings = parsed
+	ss.settings = parsed.AppSettings
+	if parsed.SchemaVersion < SettingsSchemaVersion {
+		bakPath := fmt.Sprintf("%s.v%d.bak", ss.filePath, parsed.SchemaVersion)
+		_ = os.WriteFile(bakPath, raw, 0o600)
+		_, _ = ss.Save(ss.settings)
+	}
 	return nil
 }
 
@@ -95,15 +108,19 @@ func (ss *SettingsStore) Save(next model.AppSettings) (model.AppSettings, error)
 		next.Theme = "emerald"
 	}
 
-	if err := os.MkdirAll(filepath.Dir(ss.filePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(ss.filePath), 0o700); err != nil {
 		return ss.settings, err
 	}
-	raw, err := json.MarshalIndent(next, "", "  ")
+	payload := persistedSettings{
+		SchemaVersion: SettingsSchemaVersion,
+		AppSettings:   next,
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return ss.settings, err
 	}
 	tmp := ss.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return ss.settings, err
 	}
 	_ = os.Remove(ss.filePath)

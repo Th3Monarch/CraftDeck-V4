@@ -21,9 +21,26 @@ import (
 )
 
 const (
-	UserAgent = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
-	cacheTTL  = 10 * time.Minute
+	UserAgent     = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
+	cacheTTL      = 10 * time.Minute
+	maxRetries    = 3
+	baseRetryWait = 600 * time.Millisecond
 )
+
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusRequestTimeout || code >= 500
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // ProgressFn receives live download and installation updates.
 type ProgressFn func(model.DownloadProgress)
@@ -54,7 +71,7 @@ func NewClient() *Client {
 	}
 }
 
-// FetchBytes retrieves raw bytes with an optional TTL cache.
+// FetchBytes retrieves raw bytes with an optional TTL cache and automatic retries on unstable networks.
 func (c *Client) FetchBytes(ctx context.Context, url string, useCache bool) ([]byte, error) {
 	if useCache {
 		c.mu.RLock()
@@ -65,40 +82,70 @@ func (c *Client) FetchBytes(ctx context.Context, url string, useCache bool) ([]b
 		}
 	}
 
+	var lastErr error
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if attempt > 0 {
+			backoff := baseRetryWait * time.Duration(1<<(attempt-1))
+			if err := sleepWithContext(ctx, backoff); err != nil {
+				return nil, err
+			}
+		}
+
+		data, retryable, err := c.fetchBytesOnce(ctx, url)
+		if err == nil {
+			if useCache {
+				c.mu.Lock()
+				now := time.Now()
+				for k, v := range c.cache {
+					if now.After(v.expiresAt) {
+						delete(c.cache, k)
+					}
+				}
+				c.cache[url] = cacheEntry{
+					data:      data,
+					expiresAt: now.Add(cacheTTL),
+				}
+				c.mu.Unlock()
+			}
+			return data, nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			break
+		}
+	}
+
+	return nil, lastErr
+}
+
+func (c *Client) fetchBytesOnce(ctx context.Context, url string) ([]byte, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("error de red al consultar %s: %w", url, err)
+		if errors.Is(err, context.Canceled) {
+			return nil, false, context.Canceled
+		}
+		return nil, true, fmt.Errorf("error de red al consultar %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("el servidor respondió HTTP %d para %s", resp.StatusCode, url)
+		return nil, isRetryableStatus(resp.StatusCode), fmt.Errorf("el servidor respondió HTTP %d para %s", resp.StatusCode, url)
 	}
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("error leyendo respuesta de %s: %w", url, err)
+		return nil, true, fmt.Errorf("error leyendo respuesta de %s: %w", url, err)
 	}
-
-	if useCache {
-		c.mu.Lock()
-		c.cache[url] = cacheEntry{
-			data:      data,
-			expiresAt: time.Now().Add(cacheTTL),
-		}
-		c.mu.Unlock()
-	}
-
-	return data, nil
+	return data, false, nil
 }
 
 // FetchJSON fetches and decodes JSON into target.
@@ -126,7 +173,7 @@ type ChecksumSpec struct {
 	Expected  string
 }
 
-// DownloadFile streams url to destPath with progress reporting, cancellation, and optional checksum verification.
+// DownloadFile streams url to destPath with progress reporting, cancellation, retries, and optional checksum verification.
 func (c *Client) DownloadFile(
 	ctx context.Context,
 	url string,
@@ -139,29 +186,65 @@ func (c *Client) DownloadFile(
 		return fmt.Errorf("no se pudo crear la carpeta destino: %w", err)
 	}
 
+	var lastErr error
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if attempt > 0 {
+			if onProgress != nil {
+				onProgress(model.DownloadProgress{
+					Phase:    "downloading",
+					Message:  fmt.Sprintf("Reintentando descarga de %s (%d/%d)...", label, attempt+1, maxRetries),
+					Progress: -1,
+				})
+			}
+			backoff := baseRetryWait * time.Duration(1<<(attempt-1))
+			if err := sleepWithContext(ctx, backoff); err != nil {
+				return context.Canceled
+			}
+		}
+
+		retryable, err := c.downloadFileOnce(ctx, url, destPath, label, checksum, onProgress)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			break
+		}
+	}
+	return lastErr
+}
+
+func (c *Client) downloadFileOnce(
+	ctx context.Context,
+	url string,
+	destPath string,
+	label string,
+	checksum *ChecksumSpec,
+	onProgress ProgressFn,
+) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			return context.Canceled
+			return false, context.Canceled
 		}
-		return fmt.Errorf("no se pudo descargar %s: %w", label, err)
+		return true, fmt.Errorf("no se pudo descargar %s: %w", label, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("error HTTP %d descargando %s", resp.StatusCode, label)
+		return isRetryableStatus(resp.StatusCode), fmt.Errorf("error HTTP %d descargando %s", resp.StatusCode, label)
 	}
 
 	tmpPath := destPath + ".part"
 	out, err := os.Create(tmpPath)
 	if err != nil {
-		return fmt.Errorf("error creando archivo temporal: %w", err)
+		return false, fmt.Errorf("error creando archivo temporal: %w", err)
 	}
 
 	cleanup := func() {
@@ -192,13 +275,13 @@ func (c *Client) DownloadFile(
 	for {
 		if ctx.Err() != nil {
 			cleanup()
-			return context.Canceled
+			return false, context.Canceled
 		}
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, werr := writer.Write(buf[:n]); werr != nil {
 				cleanup()
-				return fmt.Errorf("error escribiendo %s: %w", label, werr)
+				return false, fmt.Errorf("error escribiendo %s: %w", label, werr)
 			}
 			downloaded += int64(n)
 
@@ -233,15 +316,15 @@ func (c *Client) DownloadFile(
 		if rerr != nil {
 			cleanup()
 			if ctx.Err() != nil {
-				return context.Canceled
+				return false, context.Canceled
 			}
-			return fmt.Errorf("error durante la descarga de %s: %w", label, rerr)
+			return true, fmt.Errorf("error durante la descarga de %s: %w", label, rerr)
 		}
 	}
 
 	if err := out.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return false, err
 	}
 
 	if hasher != nil && checksum != nil && checksum.Expected != "" {
@@ -255,7 +338,7 @@ func (c *Client) DownloadFile(
 		got := hex.EncodeToString(hasher.Sum(nil))
 		if !strings.EqualFold(got, checksum.Expected) {
 			_ = os.Remove(tmpPath)
-			return fmt.Errorf("falló la verificación %s de %s (esperado %s, obtenido %s)", checksum.Algorithm, label, checksum.Expected, got)
+			return true, fmt.Errorf("falló la verificación %s de %s (esperado %s, obtenido %s)", checksum.Algorithm, label, checksum.Expected, got)
 		}
 	}
 
@@ -263,8 +346,8 @@ func (c *Client) DownloadFile(
 	_ = os.Remove(destPath)
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("no se pudo mover el archivo descargado: %w", err)
+		return false, fmt.Errorf("no se pudo mover el archivo descargado: %w", err)
 	}
 
-	return nil
+	return false, nil
 }

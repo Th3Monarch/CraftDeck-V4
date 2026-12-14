@@ -54,3 +54,41 @@ func TestDetectModernArgsFileImport(t *testing.T) {
 		t.Fatalf("unexpected detection: %+v", inst)
 	}
 }
+
+func TestStoreSchemaMigrationCreatesBackupAndNormalizes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "instances.json")
+	legacyJSON := `{
+  "version": 2,
+  "instances": [
+    {
+      "id": "legacy-1",
+      "name": "Old Survival",
+      "type": "papermc",
+      "mcVersion": "1.20.4",
+      "dir": "C:\\mc\\old",
+      "jarFile": "paper-1.20.4.jar",
+      "memoryMB": 0,
+      "port": 0
+    }
+  ]
+}`
+	if err := os.WriteFile(path, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := New(path)
+	if err != nil {
+		t.Fatalf("New failed on legacy schema: %v", err)
+	}
+	if _, err := os.Stat(path + ".v2.bak"); err != nil {
+		t.Fatalf("expected pre-migration backup %s.v2.bak: %v", path, err)
+	}
+	inst, ok := st.Get("legacy-1")
+	if !ok {
+		t.Fatal("legacy instance missing after migration")
+	}
+	if inst.MemoryMB != 2048 || inst.Port != 25565 || inst.JvmPreset != "default" || inst.LaunchMode != model.LaunchModeJar {
+		t.Fatalf("migration did not normalize defaults: %+v", inst)
+	}
+}

@@ -16,6 +16,8 @@ import (
 	"minecraft-server-manager/internal/model"
 )
 
+const CurrentSchemaVersion = 4
+
 var versionExtractRe = regexp.MustCompile(`(\d+\.\d+(?:\.\d+)?)`)
 
 // Store persists managed server instances in a user-scoped JSON file.
@@ -48,7 +50,7 @@ func New(filePath string) (*Store, error) {
 	s := &Store{
 		filePath: filePath,
 		data: storeData{
-			Version:   3,
+			Version:   CurrentSchemaVersion,
 			Instances: []model.ServerInstance{},
 		},
 	}
@@ -70,12 +72,49 @@ func (s *Store) load() error {
 	if parsed.Instances == nil {
 		parsed.Instances = []model.ServerInstance{}
 	}
+	migrated := false
+	if parsed.Version < CurrentSchemaVersion {
+		// Create an automatic pre-migration safety backup before upgrading the schema.
+		bakPath := fmt.Sprintf("%s.v%d.bak", s.filePath, parsed.Version)
+		_ = os.WriteFile(bakPath, raw, 0o600)
+		migrateStoreData(&parsed)
+		migrated = true
+	}
 	s.data = parsed
+	if migrated {
+		_ = s.saveLocked()
+	}
 	return nil
 }
 
+func migrateStoreData(d *storeData) {
+	for i := range d.Instances {
+		inst := &d.Instances[i]
+		if inst.MemoryMB < 512 {
+			inst.MemoryMB = 2048
+		}
+		if inst.Port <= 0 || inst.Port > 65535 {
+			inst.Port = 25565
+		}
+		if inst.JvmPreset == "" {
+			inst.JvmPreset = "default"
+		}
+		if inst.LaunchMode == "" {
+			if inst.ArgsFile != "" {
+				inst.LaunchMode = model.LaunchModeArgsFile
+			} else {
+				inst.LaunchMode = model.LaunchModeJar
+			}
+		}
+		if inst.CreatedAt == "" {
+			inst.CreatedAt = time.Now().Format(time.RFC3339)
+		}
+	}
+	d.Version = CurrentSchemaVersion
+}
+
 func (s *Store) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(s.data, "", "  ")
@@ -83,9 +122,10 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
+	_ = os.Remove(s.filePath)
 	return os.Rename(tmp, s.filePath)
 }
 
