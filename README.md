@@ -12,7 +12,7 @@
 [![Windows x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases)
 [![Release](https://img.shields.io/github/v/release/Th3Monarch/Local-Minecraft-Installer?style=flat-square&color=22c55e)](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases)
 
-[⬇ Descargar desde la Web Oficial](https://th3monarch.github.io/CraftDeck/) · [📦 GitHub Releases](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/Local-Minecraft-Installer/issues)
+[⬇ Descargar desde la Web Oficial](https://th3monarch.github.io/CraftDeckWebPage/) · [📦 GitHub Releases](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/Local-Minecraft-Installer/issues)
 
 </div>
 
@@ -42,7 +42,7 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 
 ## 📥 Descarga rápida (Windows 10/11)
 
-1. Descarga `MinecraftServerManager.exe` desde la **[Página Oficial de Descargas](https://th3monarch.github.io/CraftDeck/)** o desde **[GitHub Releases](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases/latest)**.
+1. Descarga `MinecraftServerManager.exe` desde la **[Página Oficial de Descargas](https://th3monarch.github.io/CraftDeckWebPage/)** o desde **[GitHub Releases](https://github.com/Th3Monarch/Local-Minecraft-Installer/releases/latest)**.
 2. Ejecútalo directamente (es **100% portable**, no requiere instalador ni Python).
 3. *(Opcional)* Verifica su integridad en PowerShell comparándolo con `SHA256SUMS.txt`:
    ```powershell
