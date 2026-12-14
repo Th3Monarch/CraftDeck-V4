@@ -56,6 +56,6 @@ La actualización más grande de **CraftDeck**: 11 motores oficiales mediante **
 
 ## 📦 Descarga y Verificación
 
-1. Descarga **`MinecraftServerManager.exe`** desde los *Assets* de este release.
+1. Descarga **`CraftDeck V4.0.2.exe`** desde los *Assets* de este release.
 2. Verifica su integridad opcionalmente con **`SHA256SUMS.txt`**.
 3. Web oficial: **https://craftdeck-minecraft.vercel.app/**
