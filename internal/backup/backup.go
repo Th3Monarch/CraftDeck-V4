@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -14,6 +15,99 @@ import (
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/serverfiles"
 )
+
+const (
+	maxBackupZipEntries = 50000
+	maxBackupFileBytes  = 512 * 1024 * 1024      // 512 MB per file
+	maxBackupTotalBytes = 4 * 1024 * 1024 * 1024 // 4 GB total restore cap
+)
+
+var reservedNonWorldDirs = map[string]bool{
+	"backups":       true,
+	"plugins":       true,
+	"mods":          true,
+	"libraries":     true,
+	"config":        true,
+	"logs":          true,
+	"crash-reports": true,
+	"cache":         true,
+	"versions":      true,
+	"bundler":       true,
+	"jre":           true,
+	"runtime":       true,
+}
+
+var blockedBackupExts = map[string]bool{
+	".jar":      true,
+	".disabled": true,
+	".exe":      true,
+	".dll":      true,
+	".bat":      true,
+	".cmd":      true,
+	".ps1":      true,
+	".sh":       true,
+	".vbs":      true,
+	".com":      true,
+	".msi":      true,
+	".scr":      true,
+	".class":    true,
+}
+
+func isValidWorldDirName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\:`+"\x00") || filepath.Base(name) != name {
+		return false
+	}
+	low := strings.ToLower(name)
+	if reservedNonWorldDirs[low] || strings.HasPrefix(low, ".restore_") {
+		return false
+	}
+	return true
+}
+
+func isBlockedBackupFileExt(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	return blockedBackupExts[ext]
+}
+
+func isContainedPath(root, target string) bool {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		realRoot = absRoot
+	}
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		cur := absTarget
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return false
+			}
+			if r, rerr := filepath.EvalSymlinks(parent); rerr == nil {
+				realTarget = r
+				break
+			}
+			cur = parent
+		}
+	}
+	sep := string(os.PathSeparator)
+	if runtime.GOOS == "windows" {
+		rl := strings.ToLower(realRoot)
+		tl := strings.ToLower(realTarget)
+		return tl == rl || strings.HasPrefix(tl, rl+sep)
+	}
+	return realTarget == realRoot || strings.HasPrefix(realTarget, realRoot+sep)
+}
 
 // ValidateBackupName ensures backupName is a plain filename inside backups/ (blocks path traversal).
 func ValidateBackupName(name string) (string, error) {
@@ -72,7 +166,28 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 				skipped++
 				return nil
 			}
+			// Never dereference symlinks or archive non-regular files.
+			linfo, lerr := os.Lstat(path)
+			if lerr != nil {
+				skipped++
+				return nil
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				skipped++
+				if linfo.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if info.IsDir() {
+				return nil
+			}
+			if !linfo.Mode().IsRegular() {
+				skipped++
+				return nil
+			}
+			if !isContainedPath(serverDir, path) {
+				skipped++
 				return nil
 			}
 			// Skip session.lock which is locked by the JVM on Windows while running
@@ -208,32 +323,97 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 	}
 	defer zr.Close()
 
+	if len(zr.File) > maxBackupZipEntries {
+		return fmt.Errorf("el backup supera el límite máximo de %d archivos", maxBackupZipEntries)
+	}
+
 	absServerDir, err := filepath.Abs(serverDir)
 	if err != nil {
 		return err
 	}
-	prefix := absServerDir + string(os.PathSeparator)
+	sep := string(os.PathSeparator)
 
-	// First pass: validate EVERY entry against Zip Slip BEFORE touching disk!
-	topDirs := make(map[string]bool)
+	// Build allowlist of valid world directory roots: configured level-name(+_nether/_the_end),
+	// standard world(+_nether/_the_end), plus top-level directories inside the ZIP that contain world data.
+	allowedRoots := map[string]bool{
+		"world":         true,
+		"world_nether":  true,
+		"world_the_end": true,
+	}
+	if props, perr := serverfiles.LoadProperties(serverDir); perr == nil {
+		if ln := strings.TrimSpace(props["level-name"]); isValidWorldDirName(ln) {
+			allowedRoots[strings.ToLower(ln)] = true
+			allowedRoots[strings.ToLower(ln+"_nether")] = true
+			allowedRoots[strings.ToLower(ln+"_the_end")] = true
+		}
+	}
+	zipWorldRoots := make(map[string]bool)
 	for _, f := range zr.File {
-		if strings.Contains(f.Name, "..") {
+		slash := strings.TrimPrefix(filepath.ToSlash(f.Name), "/")
+		slash = strings.TrimSuffix(slash, "/")
+		parts := strings.Split(slash, "/")
+		if len(parts) >= 2 && isValidWorldDirName(parts[0]) {
+			sub := strings.ToLower(parts[1])
+			if sub == "level.dat" || sub == "dim-1" || sub == "dim1" || sub == "region" {
+				zipWorldRoots[strings.ToLower(parts[0])] = true
+			}
+		}
+	}
+	for k := range zipWorldRoots {
+		allowedRoots[k] = true
+	}
+
+	// First pass: validate EVERY entry against Zip Slip, symlinks, and world allowlist BEFORE touching disk!
+	topDirs := make(map[string]string)
+	for _, f := range zr.File {
+		rawSlash := filepath.ToSlash(f.Name)
+		if strings.HasPrefix(rawSlash, "/") || strings.HasPrefix(f.Name, `\`) || strings.Contains(f.Name, ":") || strings.Contains(f.Name, "..") || strings.Contains(f.Name, "\x00") {
 			return fmt.Errorf("archivo inseguro en el backup (Zip Slip bloqueado): %s", f.Name)
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("archivo inseguro en el backup (enlace simbólico bloqueado): %s", f.Name)
 		}
 		targetPath := filepath.Join(absServerDir, filepath.FromSlash(f.Name))
 		cleanTarget, err := filepath.Abs(targetPath)
-		if err != nil || (!strings.HasPrefix(cleanTarget, prefix) && cleanTarget != absServerDir) {
+		if err != nil {
 			return fmt.Errorf("ruta fuera de la carpeta del servidor bloqueada: %s", f.Name)
 		}
-		slashName := strings.TrimPrefix(filepath.ToSlash(f.Name), "/")
-		parts := strings.Split(slashName, "/")
-		if len(parts) > 1 && parts[0] != "" && parts[0] != "backups" {
-			topDirs[parts[0]] = true
+		var contained bool
+		if runtime.GOOS == "windows" {
+			contained = strings.HasPrefix(strings.ToLower(cleanTarget), strings.ToLower(absServerDir)+sep)
+		} else {
+			contained = strings.HasPrefix(cleanTarget, absServerDir+sep)
 		}
+		if !contained {
+			return fmt.Errorf("ruta fuera de la carpeta del servidor bloqueada: %s", f.Name)
+		}
+
+		trimmed := strings.TrimSuffix(rawSlash, "/")
+		parts := strings.Split(trimmed, "/")
+		if len(parts) == 0 || !isValidWorldDirName(parts[0]) {
+			return fmt.Errorf("entrada de backup fuera de carpeta de mundo permitida: %s", f.Name)
+		}
+		top := parts[0]
+		if !allowedRoots[strings.ToLower(top)] {
+			return fmt.Errorf("carpeta no reconocida como mundo en backup: %s", top)
+		}
+		if len(parts) == 1 && !f.FileInfo().IsDir() {
+			return fmt.Errorf("archivo de nivel superior no permitido en backup de mundo: %s", f.Name)
+		}
+		if !f.FileInfo().IsDir() && isBlockedBackupFileExt(trimmed) {
+			return fmt.Errorf("extensión de archivo ejecutable bloqueada en backup: %s", f.Name)
+		}
+		if existing, ok := topDirs[strings.ToLower(top)]; ok && existing != top {
+			return fmt.Errorf("colisión de nombres de carpeta en backup: %s", top)
+		}
+		topDirs[strings.ToLower(top)] = top
+	}
+	if len(topDirs) == 0 {
+		return errors.New("el backup no contiene carpetas de mundo válidas")
 	}
 
-	// Second pass: extract the entire archive into a staging directory first.
-	// If the ZIP is corrupted or unreadable, the live world remains 100% untouched.
+	// Second pass: extract the entire archive into a staging directory first with zip-bomb bounds.
+	// If the ZIP is corrupted or exceeds size caps, the live world remains 100% untouched.
 	ts := time.Now().Format("20060102_150405.000")
 	stagingDir := filepath.Join(absServerDir, ".restore_staging_"+ts)
 	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
@@ -241,6 +421,7 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 	}
 	defer os.RemoveAll(stagingDir)
 
+	var totalWritten int64
 	for _, f := range zr.File {
 		stagedTarget := filepath.Join(stagingDir, filepath.FromSlash(f.Name))
 		if f.FileInfo().IsDir() {
@@ -252,6 +433,15 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 		if err := os.MkdirAll(filepath.Dir(stagedTarget), 0o755); err != nil {
 			return err
 		}
+		remaining := maxBackupTotalBytes - totalWritten
+		if remaining <= 0 {
+			return errors.New("el backup supera el tamaño total máximo permitido al descomprimir")
+		}
+		entryCap := int64(maxBackupFileBytes)
+		if remaining < entryCap {
+			entryCap = remaining
+		}
+
 		src, err := f.Open()
 		if err != nil {
 			return fmt.Errorf("archivo dañado dentro del backup (%s): %w", f.Name, err)
@@ -261,15 +451,22 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 			_ = src.Close()
 			return err
 		}
-		_, copyErr := io.Copy(dst, src)
+		n, copyErr := io.Copy(dst, io.LimitReader(src, entryCap+1))
 		_ = src.Close()
-		_ = dst.Close()
+		closeErr := dst.Close()
 		if copyErr != nil {
 			return fmt.Errorf("error extrayendo %s (backup posiblemente corrupto): %w", f.Name, copyErr)
 		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if n > entryCap {
+			return fmt.Errorf("el archivo %s supera el límite de tamaño permitido en el backup", f.Name)
+		}
+		totalWritten += n
 	}
 
-	// Third pass: swap staged folders into place with automatic rollback on failure.
+	// Third pass: swap staged world folders into place with automatic rollback on failure.
 	rollbackDir := filepath.Join(absServerDir, ".restore_rollback_"+ts)
 	if err := os.MkdirAll(rollbackDir, 0o755); err != nil {
 		return err
@@ -287,7 +484,7 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 		_ = os.RemoveAll(rollbackDir)
 	}
 
-	for dirName := range topDirs {
+	for _, dirName := range topDirs {
 		livePath := filepath.Join(absServerDir, dirName)
 		if info, err := os.Stat(livePath); err == nil && info.IsDir() {
 			if err := os.Rename(livePath, filepath.Join(rollbackDir, dirName)); err != nil {
@@ -298,7 +495,7 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 		}
 	}
 
-	// Move staged top-level entries into serverDir
+	// Move only validated world top-level directories into serverDir (never overwrite top-level files).
 	stagedEntries, err := os.ReadDir(stagingDir)
 	if err != nil {
 		rollback()
@@ -306,21 +503,17 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 	}
 	for _, entry := range stagedEntries {
 		name := entry.Name()
+		if !entry.IsDir() || !isValidWorldDirName(name) {
+			rollback()
+			return fmt.Errorf("entrada inesperada en staging de restauración: %s", name)
+		}
 		srcPath := filepath.Join(stagingDir, name)
 		dstPath := filepath.Join(absServerDir, name)
-		if entry.IsDir() {
-			if err := os.Rename(srcPath, dstPath); err != nil {
-				rollback()
-				return fmt.Errorf("no se pudo restaurar %s: %w", name, err)
-			}
-			movedNew = append(movedNew, name)
-		} else {
-			_ = os.Remove(dstPath)
-			if err := os.Rename(srcPath, dstPath); err != nil {
-				rollback()
-				return fmt.Errorf("no se pudo restaurar archivo %s: %w", name, err)
-			}
+		if err := os.Rename(srcPath, dstPath); err != nil {
+			rollback()
+			return fmt.Errorf("no se pudo restaurar %s: %w", name, err)
 		}
+		movedNew = append(movedNew, name)
 	}
 
 	_ = os.RemoveAll(rollbackDir)
@@ -346,7 +539,7 @@ func Delete(serverDir, backupName string) error {
 func detectWorldDirs(serverDir string) []string {
 	props, _ := serverfiles.LoadProperties(serverDir)
 	levelName := strings.TrimSpace(props["level-name"])
-	if levelName == "" {
+	if !isValidWorldDirName(levelName) {
 		levelName = "world"
 	}
 
@@ -359,8 +552,11 @@ func detectWorldDirs(serverDir string) []string {
 	var found []string
 	seen := make(map[string]bool)
 	for _, name := range candidates {
+		if !isValidWorldDirName(name) {
+			continue
+		}
 		p := filepath.Join(serverDir, name)
-		if info, err := os.Stat(p); err == nil && info.IsDir() && !seen[name] {
+		if linfo, err := os.Lstat(p); err == nil && linfo.Mode()&os.ModeSymlink == 0 && linfo.IsDir() && isContainedPath(serverDir, p) && !seen[name] {
 			seen[name] = true
 			found = append(found, name)
 		}
@@ -371,11 +567,16 @@ func detectWorldDirs(serverDir string) []string {
 		entries, err := os.ReadDir(serverDir)
 		if err == nil {
 			for _, e := range entries {
-				if !e.IsDir() || e.Name() == "backups" || strings.HasPrefix(e.Name(), ".") {
+				name := e.Name()
+				if !isValidWorldDirName(name) || strings.HasPrefix(name, ".") {
 					continue
 				}
-				if _, err := os.Stat(filepath.Join(serverDir, e.Name(), "level.dat")); err == nil {
-					found = append(found, e.Name())
+				cand := filepath.Join(serverDir, name)
+				if linfo, lerr := os.Lstat(cand); lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() || !isContainedPath(serverDir, cand) {
+					continue
+				}
+				if _, err := os.Stat(filepath.Join(cand, "level.dat")); err == nil {
+					found = append(found, name)
 				}
 			}
 		}

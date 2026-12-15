@@ -2,6 +2,8 @@ package java
 
 import (
 	"archive/zip"
+	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,5 +43,22 @@ func TestExtractZipSafeBlocksZipSlip(t *testing.T) {
 	err = extractZipSafe(zipPath, filepath.Join(dir, "out"))
 	if err == nil || !strings.Contains(err.Error(), "Zip Slip") {
 		t.Fatalf("expected Zip Slip error, got %v", err)
+	}
+}
+
+func TestDownloadAndVerifySHA256FailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "jre.zip")
+	client := &http.Client{}
+	ctx := context.Background()
+
+	for _, badSum := range []string{"", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"} {
+		if err := downloadAndVerifySHA256(ctx, client, "https://github.com/adoptium/a.zip", dest, badSum, 21, nil); err == nil {
+			t.Errorf("expected downloadAndVerifySHA256 to fail closed for checksum %q", badSum)
+		}
+	}
+	validSum := strings.Repeat("a", 64)
+	if err := downloadAndVerifySHA256(ctx, client, "http://127.0.0.1/a.zip", dest, validSum, 21, nil); err == nil {
+		t.Fatal("expected http/loopback Adoptium download URL to be blocked")
 	}
 }

@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,9 +15,25 @@ import (
 )
 
 var (
-	classFileVerRe = regexp.MustCompile(`class file version (\d+)\.0`)
-	missingModRe   = regexp.MustCompile(`(?i)(?:requires|missing(?: or unsupported)?(?: mandatory)? dependenc(?:y|ies)?:?\s*)([a-z0-9_-]{2,32})`)
+	classFileVerRe   = regexp.MustCompile(`class file version (\d+)\.0`)
+	missingModRe     = regexp.MustCompile(`(?i)(?:requires|missing(?: or unsupported)?(?: mandatory)? dependenc(?:y|ies)?:?\s*)([a-z0-9_-]{2,32})`)
+	playerChatLineRe = regexp.MustCompile(`(?i)^\[[^\]]+\](?:\s+\[[^\]]+\]){0,2}:\s+(?:\[Not Secure\]\s+)?<[^>]+>\s+`)
 )
+
+type diagCandidate struct {
+	text            string
+	infoOnlyEULA    bool
+}
+
+func isStructuredInfoLine(text string) bool {
+	idx := strings.Index(text, "]:")
+	if idx <= 0 {
+		return false
+	}
+	hdr := strings.ToUpper(text[:idx+2])
+	return (strings.Contains(hdr, "/INFO]") || strings.Contains(hdr, " INFO]") || strings.Contains(hdr, "[INFO]")) &&
+		!strings.Contains(hdr, "WARN") && !strings.Contains(hdr, "ERROR") && !strings.Contains(hdr, "FATAL")
+}
 
 // Analyze inspects recent console lines (and optionally the latest crash report) and returns actionable issues.
 func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.DiagnosticIssue {
@@ -31,22 +48,45 @@ func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.Dia
 		issues = append(issues, issue)
 	}
 
-	rawLines := make([]string, 0, len(lines)+64)
+	candidates := make([]diagCandidate, 0, len(lines)+64)
 	for _, l := range lines {
-		rawLines = append(rawLines, l.Text)
+		if l.Level == "command" {
+			continue
+		}
+		if playerChatLineRe.MatchString(l.Text) || strings.Contains(strings.ToLower(l.Text), "async chat thread") {
+			continue
+		}
+		infoOnly := l.Level == "info" || (l.Level == "" && isStructuredInfoLine(l.Text))
+		candidates = append(candidates, diagCandidate{text: l.Text, infoOnlyEULA: infoOnly})
 	}
 
-	// Also inspect the most recent crash report (first 80 lines) if present
+	// Also inspect the most recent crash report (first 6000 bytes) if present
 	if serverDir != "" {
 		if crashText := readLatestCrashReport(serverDir); crashText != "" {
 			for _, ln := range strings.Split(crashText, "\n") {
-				rawLines = append(rawLines, ln)
+				candidates = append(candidates, diagCandidate{text: ln, infoOnlyEULA: false})
 			}
 		}
 	}
 
-	for _, text := range rawLines {
+	for _, cand := range candidates {
+		text := cand.text
 		lower := strings.ToLower(text)
+
+		if strings.Contains(lower, "you need to agree to the eula") {
+			add(model.DiagnosticIssue{
+				ID:          "eula_not_accepted",
+				Severity:    "warn",
+				Title:       "Falta aceptar el EULA de Minecraft",
+				Explanation: "El archivo eula.txt no está marcado como eula=true.",
+				ActionType:  "accept_eula",
+				ActionLabel: "Aceptar EULA",
+				SourceLine:  trimLine(text),
+			})
+		}
+		if cand.infoOnlyEULA {
+			continue
+		}
 
 		if strings.Contains(lower, "failed to bind to port") || strings.Contains(lower, "address already in use") {
 			add(model.DiagnosticIssue{
@@ -89,18 +129,6 @@ func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.Dia
 				Explanation: "La RAM asignada no es suficiente para el mundo, los jugadores o los mods cargados. Sube la memoria asignada en Configuración.",
 				ActionType:  "increase_ram",
 				ActionLabel: "Aumentar RAM",
-				SourceLine:  trimLine(text),
-			})
-		}
-
-		if strings.Contains(lower, "you need to agree to the eula") {
-			add(model.DiagnosticIssue{
-				ID:          "eula_not_accepted",
-				Severity:    "warn",
-				Title:       "Falta aceptar el EULA de Minecraft",
-				Explanation: "El archivo eula.txt no está marcado como eula=true.",
-				ActionType:  "accept_eula",
-				ActionLabel: "Aceptar EULA",
 				SourceLine:  trimLine(text),
 			})
 		}
@@ -158,7 +186,11 @@ func readLatestCrashReport(serverDir string) string {
 	}
 	var names []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".txt") {
+		// Accept regular files only; reject symlinks and directories
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(e.Name()), ".txt") {
 			names = append(names, e.Name())
 		}
 	}
@@ -167,13 +199,14 @@ func readLatestCrashReport(serverDir string) string {
 	}
 	sort.Strings(names)
 	latest := filepath.Join(dir, names[len(names)-1])
-	raw, err := os.ReadFile(latest)
+	f, err := os.Open(latest)
 	if err != nil {
 		return ""
 	}
-	text := string(raw)
-	if len(text) > 6000 {
-		text = text[:6000]
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 6000))
+	if err != nil {
+		return ""
 	}
-	return text
+	return string(raw)
 }

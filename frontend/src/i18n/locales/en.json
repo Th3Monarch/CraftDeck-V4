@@ -689,6 +689,7 @@
     "appearanceCardTitle": "Server Appearance & Identity",
     "saveAppearanceBtn": "Save appearance",
     "propsRunningWarn": "Server is currently running: Minecraft may overwrite server.properties on shutdown. Use 'Stop, save & restart' to apply changes safely.",
+    "propsLoadError": "Could not load server.properties. Saving is disabled to prevent overwriting your server configuration with defaults.",
     "saveAndRestartBtn": "Stop, save & restart",
     "savingAndRestarting": "Stopping, saving & restarting...",
     "worldSavedRestartedToast": "server.properties saved and server restarted successfully",

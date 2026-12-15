@@ -38,7 +38,7 @@ La actualización más grande de **CraftDeck**: 11 motores oficiales mediante **
   - **Configuración** dividido en 3 sub-pestañas: `Mundo (server.properties)` | `Motor, RAM y Java` | `Apariencia`.
 - **Resolución automática de puertos reales**: los túneles y reglas de Firewall leen el `server-port` real desde `server.properties` y el puerto UDP de Bedrock desde `plugins/Geyser-Spigot/config.yml`.
 - **Reemplazo de `bore.exe`**: eliminado `bore.pub` por bloqueos de antivirus y caídas DNS `SERVFAIL`, reemplazado por `Pinggy.io` en Go puro.
-- **i18n completo (ES / EN)**: 761 claves sincronizadas y verificadas automáticamente en español e inglés.
+- **i18n completo (ES / EN)**: 762 claves sincronizadas y verificadas automáticamente en español e inglés.
 
 ---
 
@@ -51,6 +51,17 @@ La actualización más grande de **CraftDeck**: 11 motores oficiales mediante **
 - **Servidores fantasma**: limpieza automática en interfaz si se intenta eliminar o abrir un servidor que ya no existe en disco.
 - **Color de acento "Usar color del tema"**: corregido el fallo donde al cambiar de wallpaper conservaba el acento anterior.
 - **Estilos de bordes y badges del asistente**: corregida la alineación de botones de bordes y el salto de línea en los badges de `Arclight (Fabric)`.
+
+---
+
+## 🛡️ Endurecimiento de Seguridad (Patch Log — 2026-12-15)
+
+Se corrigieron las **30 vulnerabilidades confirmadas** y las **6 primitivas relacionadas** detectadas en la auditoría de seguridad completa de CraftDeck:
+
+- **Descargas verificadas y anti-SSRF (`internal/safenet`, `downloader`, `java`, `modrinth`)**: verificación criptográfica fail-closed (`SHA-256` / `SHA-1` / `SHA-512` / `MD5`) en servidores, instaladores Maven de Forge/NeoForge, Java portable y complementos de Modrinth/Geyser; conexiones restringidas a `https://` y dominios oficiales verificados, con límites de tamaño, caché y descompresión.
+- **Túneles y Firewall de Windows (`Pinggy`, `playit.gg`, `Firewall`)**: clave SSH oficial de Pinggy verificada por firma SHA-256, tope de 64 conexiones y cierre bidireccional limpio sin fugas; `playit.gg` fijado a `v2.1.0` con verificación SHA-256 + firma Authenticode en Windows; reglas de Firewall limitadas a red privada (`profile=private`), puertos `>= 1024`, binario `java.exe`, rutas absolutas de `System32` en UAC y limpieza automática al borrar el servidor.
+- **Backups y Mundos (`backup`, `worlds`, `files`)**: restauración restringida estrictamente a carpetas de mundo válidas (bloqueando JARs/ejecutables, archivos raíz, colisiones de `BACKUPS/` y zip-bombs), omisión de enlaces simbólicos en backups/clonaciones/diagnósticos y resolución segura de rutas y archivos temporales.
+- **Consola, Jugadores y Personalización (`runner`, `diagnostics`, `lists`, `store`, `media`, UI)**: anclaje estricto contra spoofing desde el chat de jugadores en eventos de conexión, niveles de log y alertas de diagnóstico (con debounce en consola); `ResolveUUID` fail-closed en servidores `online-mode=true`; rechazo de saltos de línea en comandos; perfiles de tema estrictamente cosméticos sin macros ejecutables; validación previa de dimensiones en imágenes contra bombas de píxeles; validación de iconos CDN de Modrinth y guardado seguro fail-closed de `server.properties`.
 
 ---
 

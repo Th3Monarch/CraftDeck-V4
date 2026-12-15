@@ -569,6 +569,17 @@ func (a *App) DeleteServer(serverID string, deleteFiles bool) error {
 		a.media.Delete(inst.CustomBanner)
 	}
 	a.runner.Forget(serverID)
+	javaPort, bedrockPort, geyser := a.resolveServerPorts(inst)
+	portInUseElsewhere := false
+	for _, other := range a.store.List() {
+		if other.Port == javaPort {
+			portInUseElsewhere = true
+			break
+		}
+	}
+	if !portInUseElsewhere {
+		_ = network.RemoveFirewallPorts(javaPort, bedrockPort, geyser)
+	}
 	if deleteFiles && inst.Dir != "" {
 		if err := os.RemoveAll(inst.Dir); err != nil {
 			return fmt.Errorf("perfil eliminado, pero no se pudo borrar la carpeta: %w", err)
@@ -1105,7 +1116,8 @@ func (a *App) AllowServerFirewall(serverID string) (model.FirewallStatus, error)
 		return model.FirewallStatus{}, errors.New("servidor no encontrado")
 	}
 	javaPort, bedrockPort, geyser := a.resolveServerPorts(inst)
-	if err := network.AllowFirewallPorts(javaPort, bedrockPort, geyser); err != nil {
+	javaCheck := java.CheckCompatibility(inst.MCVersion, inst.JavaPath)
+	if err := network.AllowFirewallPorts(javaPort, bedrockPort, geyser, javaCheck.SelectedPath); err != nil {
 		return model.FirewallStatus{}, err
 	}
 	return network.CheckFirewallRules(javaPort, bedrockPort, geyser), nil
@@ -1215,13 +1227,17 @@ func (a *App) RemoveWhitelist(serverID, name string) error {
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
+	clean, err := serverfiles.ValidatePlayerName(name)
+	if err != nil {
+		return err
+	}
 	if a.runner.IsRunning(serverID) {
-		_ = a.runner.SendCommand(serverID, "whitelist remove "+strings.TrimSpace(name))
+		_ = a.runner.SendCommand(serverID, "whitelist remove "+clean)
 		time.Sleep(250 * time.Millisecond)
-		_ = serverfiles.RemoveWhitelist(inst.Dir, name)
+		_ = serverfiles.RemoveWhitelist(inst.Dir, clean)
 		return nil
 	}
-	return serverfiles.RemoveWhitelist(inst.Dir, name)
+	return serverfiles.RemoveWhitelist(inst.Dir, clean)
 }
 
 func (a *App) AddOp(serverID, name string, level int) error {
@@ -1247,13 +1263,22 @@ func (a *App) RemoveOp(serverID, name string) error {
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
+	clean, err := serverfiles.ValidatePlayerName(name)
+	if err != nil {
+		return err
+	}
 	if a.runner.IsRunning(serverID) {
-		_ = a.runner.SendCommand(serverID, "deop "+strings.TrimSpace(name))
+		_ = a.runner.SendCommand(serverID, "deop "+clean)
 		time.Sleep(250 * time.Millisecond)
-		_ = serverfiles.RemoveOp(inst.Dir, name)
+		_ = serverfiles.RemoveOp(inst.Dir, clean)
 		return nil
 	}
-	return serverfiles.RemoveOp(inst.Dir, name)
+	return serverfiles.RemoveOp(inst.Dir, clean)
+}
+
+func sanitizeInlineReason(reason string) string {
+	r := strings.NewReplacer("\r", " ", "\n", " ", "\x00", "")
+	return strings.TrimSpace(r.Replace(reason))
 }
 
 func (a *App) BanPlayer(serverID, name, reason string) error {
@@ -1265,17 +1290,18 @@ func (a *App) BanPlayer(serverID, name, reason string) error {
 	if err != nil {
 		return err
 	}
+	safeReason := sanitizeInlineReason(reason)
 	if a.runner.IsRunning(serverID) {
 		cmd := "ban " + clean
-		if strings.TrimSpace(reason) != "" {
-			cmd += " " + strings.TrimSpace(reason)
+		if safeReason != "" {
+			cmd += " " + safeReason
 		}
 		_ = a.runner.SendCommand(serverID, cmd)
 		time.Sleep(250 * time.Millisecond)
-		_ = serverfiles.BanPlayer(a.ctx, inst.Dir, clean, reason)
+		_ = serverfiles.BanPlayer(a.ctx, inst.Dir, clean, safeReason)
 		return nil
 	}
-	return serverfiles.BanPlayer(a.ctx, inst.Dir, clean, reason)
+	return serverfiles.BanPlayer(a.ctx, inst.Dir, clean, safeReason)
 }
 
 func (a *App) PardonPlayer(serverID, name string) error {
@@ -1283,13 +1309,17 @@ func (a *App) PardonPlayer(serverID, name string) error {
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
+	clean, err := serverfiles.ValidatePlayerName(name)
+	if err != nil {
+		return err
+	}
 	if a.runner.IsRunning(serverID) {
-		_ = a.runner.SendCommand(serverID, "pardon "+strings.TrimSpace(name))
+		_ = a.runner.SendCommand(serverID, "pardon "+clean)
 		time.Sleep(250 * time.Millisecond)
-		_ = serverfiles.PardonPlayer(inst.Dir, name)
+		_ = serverfiles.PardonPlayer(inst.Dir, clean)
 		return nil
 	}
-	return serverfiles.PardonPlayer(inst.Dir, name)
+	return serverfiles.PardonPlayer(inst.Dir, clean)
 }
 
 func (a *App) KickPlayer(serverID, name, reason string) error {
@@ -1297,9 +1327,10 @@ func (a *App) KickPlayer(serverID, name, reason string) error {
 	if err != nil {
 		return err
 	}
+	safeReason := sanitizeInlineReason(reason)
 	cmd := "kick " + clean
-	if strings.TrimSpace(reason) != "" {
-		cmd += " " + strings.TrimSpace(reason)
+	if safeReason != "" {
+		cmd += " " + safeReason
 	}
 	return a.runner.SendCommand(serverID, cmd)
 }

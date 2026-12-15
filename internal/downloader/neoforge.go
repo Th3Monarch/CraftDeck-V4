@@ -5,7 +5,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -158,11 +157,15 @@ func (s *Service) getNeoForgeBuilds(ctx context.Context, mcVersion string) ([]mo
 }
 
 func (s *Service) installNeoForge(ctx context.Context, req model.CreateServerRequest, onProgress ProgressFn) (installResult, error) {
+	safeVer, err := validateSafeIdent(req.MCVersion)
+	if err != nil {
+		return installResult{}, err
+	}
 	nfVer := strings.TrimSpace(req.Build)
 	if nfVer == "" || strings.EqualFold(nfVer, "latest") {
-		builds, err := s.getNeoForgeBuilds(ctx, req.MCVersion)
+		builds, err := s.getNeoForgeBuilds(ctx, safeVer)
 		if err != nil || len(builds) == 0 {
-			return installResult{}, fmt.Errorf("no hay builds de NeoForge para %s", req.MCVersion)
+			return installResult{}, fmt.Errorf("no hay builds de NeoForge para %s", safeVer)
 		}
 		nfVer = builds[0].ID
 		for _, b := range builds {
@@ -172,12 +175,23 @@ func (s *Service) installNeoForge(ctx context.Context, req model.CreateServerReq
 			}
 		}
 	}
+	safeNFVer, err := validateSafeIdent(nfVer)
+	if err != nil {
+		return installResult{}, err
+	}
 
-	installerName := fmt.Sprintf("neoforge-%s-installer.jar", nfVer)
-	installerPath := filepath.Join(req.Dir, installerName)
-	installerURL := fmt.Sprintf("%s/%s/%s", neoForgeMavenURL, nfVer, installerName)
+	installerName := fmt.Sprintf("neoforge-%s-installer.jar", safeNFVer)
+	installerPath, err := safeResolveInDir(req.Dir, installerName)
+	if err != nil {
+		return installResult{}, err
+	}
+	installerURL := fmt.Sprintf("%s/%s/%s", neoForgeMavenURL, safeNFVer, installerName)
+	csum, err := s.fetchMavenChecksum(ctx, installerURL)
+	if err != nil {
+		return installResult{}, err
+	}
 
-	if err := s.client.DownloadFile(ctx, installerURL, installerPath, installerName, nil, onProgress); err != nil {
+	if err := s.client.DownloadFile(ctx, installerURL, installerPath, installerName, csum, onProgress); err != nil {
 		return installResult{}, err
 	}
 	defer func() {

@@ -48,6 +48,7 @@ interface ConsoleEventPayload {
 }
 
 const MAX_METRIC_SAMPLES = 28;
+let diagDebounceTimer: number | null = null;
 
 const state = {
   servers: [] as model.ServerInstance[],
@@ -678,7 +679,15 @@ async function bootstrap() {
     if (ev && ev.serverId === state.selectedId && state.activeTab === 'console' && state.consoleHandle) {
       state.consoleHandle.appendLines(ev.lines || []);
       const hasErr = (ev.lines || []).some((l) => l.level === 'error' || l.level === 'warn');
-      if (hasErr) state.consoleHandle.refreshDiagnostics();
+      if (hasErr && diagDebounceTimer === null) {
+        const srvId = ev.serverId;
+        diagDebounceTimer = window.setTimeout(() => {
+          diagDebounceTimer = null;
+          if (state.selectedId === srvId && state.activeTab === 'console' && state.consoleHandle) {
+            state.consoleHandle.refreshDiagnostics();
+          }
+        }, 1500);
+      }
     }
   });
 

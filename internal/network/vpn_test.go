@@ -96,3 +96,12 @@ func TestIsAddrListeningValidation(t *testing.T) {
 	}
 	_ = ln.Close()
 }
+
+func TestAllowFirewallPortsRejectsPrivilegedPorts(t *testing.T) {
+	if err := AllowFirewallPorts(445, 19132, false, ""); err == nil {
+		t.Fatal("expected privileged port 445 to be rejected")
+	}
+	if err := AllowFirewallPorts(25565, 80, true, ""); err == nil {
+		t.Fatal("expected privileged Bedrock port 80 to be rejected")
+	}
+}

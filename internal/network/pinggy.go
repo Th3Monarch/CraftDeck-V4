@@ -19,6 +19,46 @@ import (
 // Matches tcp://xxx.run.pinggy-free.link:45385, xxx.a.pinggy.link:12345, xxx.pinggy.io:12345
 var pinggyAddrRe = regexp.MustCompile(`(?:tcp://)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.pinggy(?:-[a-zA-Z0-9]+)*\.(?:link|io):\d+)`)
 
+const (
+	maxPinggyConns  = 64
+	pinggyIdleLimit = 10 * time.Minute
+)
+
+// Official Pinggy SSH host key SHA-256 fingerprints across free.pinggy.io and a.pinggy.io.
+var pinggyPinnedHostKeyFingerprints = map[string]bool{
+	"SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM": true,
+}
+
+func verifyPinggyHostKey(hostname string, _ net.Addr, key ssh.PublicKey) error {
+	if key == nil {
+		return errors.New("el servidor SSH de Pinggy no presentó clave de host")
+	}
+	fp := ssh.FingerprintSHA256(key)
+	if !pinggyPinnedHostKeyFingerprints[fp] {
+		return fmt.Errorf("clave SSH del servidor Pinggy (%s) no coincide con la firma oficial (%s)", hostname, fp)
+	}
+	return nil
+}
+
+type idleDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *idleDeadlineConn) Read(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *idleDeadlineConn) Write(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Write(b)
+}
+
 // PinggyAgent manages a 100% pure-Go reverse TCP tunnel to Pinggy.io over SSH port 443.
 // Requires zero external binaries, zero downloads, and never triggers Windows Defender false positives.
 type PinggyAgent struct {
@@ -166,7 +206,7 @@ func (p *PinggyAgent) runLoop(ctx context.Context, localPort int) {
 				return make([]string, len(questions)), nil
 			}),
 		},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: verifyPinggyHostKey,
 		Timeout:         10 * time.Second,
 	}
 
@@ -247,8 +287,9 @@ func (p *PinggyAgent) runLoop(ctx context.Context, localPort int) {
 	// Periodic SSH keepalive & local server port listening check
 	go p.monitorLoop(ctx, client, localPort)
 
-	// Forward incoming remote TCP connections directly to the local Minecraft server port
+	// Forward incoming remote TCP connections directly to the local Minecraft server port (bounded concurrency).
 	targetAddr := fmt.Sprintf("127.0.0.1:%d", localPort)
+	connSem := make(chan struct{}, maxPinggyConns)
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
@@ -257,7 +298,15 @@ func (p *PinggyAgent) runLoop(ctx context.Context, localPort int) {
 			if err != nil {
 				return
 			}
-			go p.forwardConn(remoteConn, targetAddr)
+			select {
+			case connSem <- struct{}{}:
+				go func(rc net.Conn) {
+					defer func() { <-connSem }()
+					p.forwardConn(rc, targetAddr)
+				}(remoteConn)
+			default:
+				_ = remoteConn.Close()
+			}
 		}
 	}()
 
@@ -364,20 +413,27 @@ func (p *PinggyAgent) forwardConn(remoteConn net.Conn, targetAddr string) {
 		p.emit()
 	}()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = localConn.Close()
+			_ = remoteConn.Close()
+		})
+	}
+	defer closeBoth()
+
+	trackedLocal := &idleDeadlineConn{Conn: localConn, timeout: pinggyIdleLimit}
+	_ = localConn.SetDeadline(time.Now().Add(pinggyIdleLimit))
+
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(localConn, remoteConn)
-		if tc, ok := localConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
+		defer close(done)
+		defer closeBoth()
+		_, _ = io.Copy(trackedLocal, remoteConn)
 	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(remoteConn, localConn)
-	}()
-	wg.Wait()
+	_, _ = io.Copy(remoteConn, trackedLocal)
+	closeBoth()
+	<-done
 }
 
 func (p *PinggyAgent) appendLog(line string) {

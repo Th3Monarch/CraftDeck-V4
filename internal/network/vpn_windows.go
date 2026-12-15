@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -18,6 +19,43 @@ import (
 
 	"minecraft-server-manager/internal/model"
 )
+
+func windowsSystemRoot() string {
+	root := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if root != "" && filepath.IsAbs(root) {
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			return filepath.Clean(root)
+		}
+	}
+	return `C:\Windows`
+}
+
+func windowsPowerShellPath() string {
+	return filepath.Join(windowsSystemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+}
+
+func windowsNetshPath() string {
+	return filepath.Join(windowsSystemRoot(), "System32", "netsh.exe")
+}
+
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func validateFirewallJavaProgram(javaProgram string) string {
+	clean := filepath.Clean(strings.TrimSpace(javaProgram))
+	if clean == "" || !filepath.IsAbs(clean) || strings.ContainsAny(clean, "\"\r\n\x00") {
+		return ""
+	}
+	if !strings.EqualFold(filepath.Ext(clean), ".exe") {
+		return ""
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+		return ""
+	}
+	return clean
+}
 
 func findRadminInstallDirFromRegistry() string {
 	roots := []string{
@@ -111,7 +149,7 @@ func InstallVPNProvider(ctx context.Context, provider string) error {
 func netshRuleExists(ruleName string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "netsh", "advfirewall", "firewall", "show", "rule", "name="+ruleName)
+	cmd := exec.CommandContext(ctx, windowsNetshPath(), "advfirewall", "firewall", "show", "rule", "name="+ruleName)
 	configureSilentCmd(cmd)
 	err := cmd.Run()
 	return err == nil
@@ -139,40 +177,54 @@ func CheckFirewallRules(javaPort, bedrockPort int, geyserDetected bool) model.Fi
 	return st
 }
 
-// AllowFirewallPorts prompts UAC once via PowerShell to create inbound Windows Defender Firewall rules
-// for the server's validated numeric TCP Java port (and UDP Bedrock port when Geyser is installed).
-func AllowFirewallPorts(javaPort, bedrockPort int, geyserDetected bool) error {
-	if javaPort <= 0 || javaPort > 65535 {
-		return errors.New("puerto Java inválido")
+// AllowFirewallPorts prompts UAC once via PowerShell (using full System32 paths) to create inbound
+// Private-network Windows Defender Firewall rules for validated unprivileged ports (>=1024),
+// scoped to javaProgram when provided.
+func AllowFirewallPorts(javaPort, bedrockPort int, geyserDetected bool, javaProgram string) error {
+	if javaPort < 1024 || javaPort > 65535 {
+		return errors.New("puerto Java inválido o privilegiado (usa un puerto entre 1024 y 65535)")
 	}
-	if bedrockPort <= 0 || bedrockPort > 65535 {
+	if geyserDetected {
+		if bedrockPort < 1024 || bedrockPort > 65535 {
+			return errors.New("puerto Bedrock inválido o privilegiado (usa un puerto entre 1024 y 65535)")
+		}
+	} else if bedrockPort < 1024 || bedrockPort > 65535 {
 		bedrockPort = 19132
 	}
 
-	// Strictly numeric ports only — zero untrusted strings interpolated into elevated shell commands.
+	psExe := windowsPowerShellPath()
+	netshExe := windowsNetshPath()
+	netshCmdPrefix := "& " + psSingleQuote(netshExe)
+	progClause := ""
+	if safeProg := validateFirewallJavaProgram(javaProgram); safeProg != "" {
+		progClause = fmt.Sprintf(` "program=%s"`, safeProg)
+	}
+
+	// Strictly validated numeric ports & System32 executables, profile=private only.
 	javaRule := fmt.Sprintf("CraftDeck Minecraft Java TCP %d", javaPort)
 	cmds := []string{
-		fmt.Sprintf(`netsh advfirewall firewall delete rule name="%s" >$null 2>&1`, javaRule),
-		fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=in action=allow protocol=TCP localport=%d profile=any`, javaRule, javaPort),
+		fmt.Sprintf(`%s advfirewall firewall delete rule name="%s" >$null 2>&1`, netshCmdPrefix, javaRule),
+		fmt.Sprintf(`%s advfirewall firewall add rule name="%s" dir=in action=allow protocol=TCP localport=%d profile=private%s`, netshCmdPrefix, javaRule, javaPort, progClause),
 	}
 	if geyserDetected {
 		bedrockRule := fmt.Sprintf("CraftDeck Minecraft Bedrock UDP %d", bedrockPort)
 		cmds = append(cmds,
-			fmt.Sprintf(`netsh advfirewall firewall delete rule name="%s" >$null 2>&1`, bedrockRule),
-			fmt.Sprintf(`netsh advfirewall firewall add rule name="%s" dir=in action=allow protocol=UDP localport=%d profile=any`, bedrockRule, bedrockPort),
+			fmt.Sprintf(`%s advfirewall firewall delete rule name="%s" >$null 2>&1`, netshCmdPrefix, bedrockRule),
+			fmt.Sprintf(`%s advfirewall firewall add rule name="%s" dir=in action=allow protocol=UDP localport=%d profile=private%s`, netshCmdPrefix, bedrockRule, bedrockPort, progClause),
 		)
 	}
 
 	innerScript := strings.Join(cmds, "; ")
 	encoded := encodePowerShellUTF16LE(innerScript)
 	wrapper := fmt.Sprintf(
-		`Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-EncodedCommand","%s"`,
+		`Start-Process -FilePath %s -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-EncodedCommand","%s"`,
+		psSingleQuote(psExe),
 		encoded,
 	)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", wrapper)
+	cmd := exec.CommandContext(ctx, psExe, "-NoProfile", "-NonInteractive", "-Command", wrapper)
 	configureSilentCmd(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("permiso de Firewall cancelado o fallido: %s", strings.TrimSpace(string(out)))
@@ -183,4 +235,45 @@ func AllowFirewallPorts(javaPort, bedrockPort int, geyserDetected bool) error {
 		return errors.New("no se pudieron verificar las reglas en Windows Firewall (¿aceptaste el permiso de administrador?)")
 	}
 	return nil
+}
+
+// RemoveFirewallPorts cleans up CraftDeck inbound firewall rules for the given ports when they exist.
+func RemoveFirewallPorts(javaPort, bedrockPort int, geyserDetected bool) error {
+	if javaPort < 1024 || javaPort > 65535 {
+		return nil
+	}
+	javaRule := fmt.Sprintf("CraftDeck Minecraft Java TCP %d", javaPort)
+	hasJava := netshRuleExists(javaRule)
+	hasBedrock := false
+	bedrockRule := ""
+	if geyserDetected && bedrockPort >= 1024 && bedrockPort <= 65535 {
+		bedrockRule = fmt.Sprintf("CraftDeck Minecraft Bedrock UDP %d", bedrockPort)
+		hasBedrock = netshRuleExists(bedrockRule)
+	}
+	if !hasJava && !hasBedrock {
+		return nil
+	}
+
+	psExe := windowsPowerShellPath()
+	netshCmdPrefix := "& " + psSingleQuote(windowsNetshPath())
+	var cmds []string
+	if hasJava {
+		cmds = append(cmds, fmt.Sprintf(`%s advfirewall firewall delete rule name="%s" >$null 2>&1`, netshCmdPrefix, javaRule))
+	}
+	if hasBedrock {
+		cmds = append(cmds, fmt.Sprintf(`%s advfirewall firewall delete rule name="%s" >$null 2>&1`, netshCmdPrefix, bedrockRule))
+	}
+	innerScript := strings.Join(cmds, "; ")
+	encoded := encodePowerShellUTF16LE(innerScript)
+	wrapper := fmt.Sprintf(
+		`Start-Process -FilePath %s -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-EncodedCommand","%s"`,
+		psSingleQuote(psExe),
+		encoded,
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, psExe, "-NoProfile", "-NonInteractive", "-Command", wrapper)
+	configureSilentCmd(cmd)
+	_, err := cmd.CombinedOutput()
+	return err
 }

@@ -12,14 +12,34 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 )
 
-const adoptiumUserAgent = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
+const (
+	adoptiumUserAgent    = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
+	maxAdoptiumMetaBytes = 4 * 1024 * 1024         // 4 MB API JSON cap
+	maxJREDownloadBytes  = 512 * 1024 * 1024       // 512 MB portable JRE archive cap
+	maxJREZipEntries     = 20000                   // Max entries inside JRE ZIP
+	maxJREExtractBytes   = 1536 * 1024 * 1024      // 1.5 GB total extracted JRE cap
+	jreDownloadTimeout   = 15 * time.Minute
+)
+
+var (
+	adoptiumAllowedHosts = []string{
+		"api.adoptium.net",
+		"github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		".githubusercontent.com",
+	}
+	jreHex64Re = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
 
 type adoptiumAsset struct {
 	Binary struct {
@@ -90,7 +110,8 @@ func installPortableJREInto(ctx context.Context, major int, runtimesRoot, custom
 	}
 
 	httpClient := &http.Client{
-		Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second},
+		Transport:     safenet.NewSafeTransport(30 * time.Second),
+		CheckRedirect: safenet.CheckRedirect(adoptiumAllowedHosts),
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -110,8 +131,16 @@ func installPortableJREInto(ctx context.Context, major int, runtimesRoot, custom
 		return model.JavaInstallation{}, fmt.Errorf("Adoptium API respondió HTTP %d", resp.StatusCode)
 	}
 
+	metaBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxAdoptiumMetaBytes+1))
+	if err != nil {
+		return model.JavaInstallation{}, fmt.Errorf("error leyendo respuesta de Adoptium API: %w", err)
+	}
+	if len(metaBytes) > maxAdoptiumMetaBytes {
+		return model.JavaInstallation{}, errors.New("la respuesta de Adoptium API excede el tamaño máximo permitido")
+	}
+
 	var assets []adoptiumAsset
-	if err := json.NewDecoder(resp.Body).Decode(&assets); err != nil {
+	if err := json.Unmarshal(metaBytes, &assets); err != nil {
 		return model.JavaInstallation{}, fmt.Errorf("respuesta Adoptium inválida: %w", err)
 	}
 	if len(assets) == 0 || assets[0].Binary.Package.Link == "" {
@@ -119,11 +148,22 @@ func installPortableJREInto(ctx context.Context, major int, runtimesRoot, custom
 	}
 
 	pkg := assets[0].Binary.Package
+	if _, err := safenet.ValidateHTTPSURL(pkg.Link, adoptiumAllowedHosts); err != nil {
+		return model.JavaInstallation{}, fmt.Errorf("URL de descarga Adoptium no autorizada: %w", err)
+	}
+	if !jreHex64Re.MatchString(strings.TrimSpace(pkg.Checksum)) {
+		return model.JavaInstallation{}, fmt.Errorf("Adoptium API no incluyó un checksum SHA-256 válido para Java %d", major)
+	}
 	if err := os.MkdirAll(runtimesRoot, 0o755); err != nil {
 		return model.JavaInstallation{}, err
 	}
 
-	zipPath := filepath.Join(runtimesRoot, fmt.Sprintf("temurin-%d.zip.part", major))
+	zipFile, err := os.CreateTemp(runtimesRoot, fmt.Sprintf(".temurin-%d-*.zip.part", major))
+	if err != nil {
+		return model.JavaInstallation{}, err
+	}
+	zipPath := zipFile.Name()
+	_ = zipFile.Close()
 	defer os.Remove(zipPath)
 
 	if err := downloadAndVerifySHA256(ctx, httpClient, pkg.Link, zipPath, pkg.Checksum, major, onProgress); err != nil {
@@ -190,7 +230,17 @@ func RemovePortableJRE(major int) error {
 }
 
 func downloadAndVerifySHA256(ctx context.Context, client *http.Client, url, destPath, expectedSHA256 string, major int, onProgress ProgressCallback) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	expected := strings.TrimSpace(expectedSHA256)
+	if !jreHex64Re.MatchString(expected) {
+		return fmt.Errorf("se requiere un checksum SHA-256 válido para instalar Java %d", major)
+	}
+	if _, err := safenet.ValidateHTTPSURL(url, adoptiumAllowedHosts); err != nil {
+		return fmt.Errorf("URL de descarga de Java %d bloqueada: %w", major, err)
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, jreDownloadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
@@ -225,6 +275,9 @@ func downloadAndVerifySHA256(ctx context.Context, client *http.Client, url, dest
 		}
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			if downloaded+int64(n) > maxJREDownloadBytes {
+				return fmt.Errorf("el paquete de Java %d supera el límite máximo permitido (512 MB)", major)
+			}
 			if _, werr := writer.Write(buf[:n]); werr != nil {
 				return werr
 			}
@@ -262,23 +315,29 @@ func downloadAndVerifySHA256(ctx context.Context, client *http.Client, url, dest
 		}
 	}
 
-	if expectedSHA256 != "" {
-		if onProgress != nil {
-			onProgress(model.DownloadProgress{
-				Phase:    "verifying",
-				Message:  "Verificando integridad SHA-256...",
-				Progress: 1.0,
-			})
-		}
-		got := hex.EncodeToString(hasher.Sum(nil))
-		if !strings.EqualFold(got, expectedSHA256) {
-			return fmt.Errorf("checksum SHA-256 inválido para Java %d", major)
-		}
+	if onProgress != nil {
+		onProgress(model.DownloadProgress{
+			Phase:    "verifying",
+			Message:  "Verificando integridad SHA-256...",
+			Progress: 1.0,
+		})
+	}
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(got, expected) {
+		return fmt.Errorf("checksum SHA-256 inválido para Java %d", major)
 	}
 	return nil
 }
 
-// extractZipSafe extracts a ZIP into destDir with strict Zip-Slip protection.
+func sameJREPath(base, target string) bool {
+	sep := string(os.PathSeparator)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(target, base) || strings.HasPrefix(strings.ToLower(target), strings.ToLower(base)+sep)
+	}
+	return target == base || strings.HasPrefix(target, base+sep)
+}
+
+// extractZipSafe extracts a ZIP into destDir with strict Zip-Slip, symlink, and zip-bomb protection.
 func extractZipSafe(zipPath, destDir string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -286,19 +345,33 @@ func extractZipSafe(zipPath, destDir string) error {
 	}
 	defer zr.Close()
 
+	if len(zr.File) > maxJREZipEntries {
+		return errors.New("el paquete ZIP de Java contiene demasiados archivos")
+	}
+
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
 		return err
 	}
-	prefix := absDest + string(os.PathSeparator)
+	if err := os.MkdirAll(absDest, 0o755); err != nil {
+		return err
+	}
+	realDest, err := filepath.EvalSymlinks(absDest)
+	if err != nil {
+		return err
+	}
 
+	var totalExtracted int64
 	for _, f := range zr.File {
-		if strings.Contains(f.Name, "..") {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("enlace simbólico bloqueado en ZIP de Java: %s", f.Name)
+		}
+		if strings.Contains(f.Name, "..") || strings.Contains(f.Name, ":") || strings.Contains(f.Name, "\x00") {
 			return fmt.Errorf("ruta insegura en ZIP (Zip Slip bloqueado): %s", f.Name)
 		}
-		target := filepath.Join(absDest, filepath.FromSlash(f.Name))
+		target := filepath.Join(realDest, filepath.FromSlash(f.Name))
 		cleanTarget, err := filepath.Abs(target)
-		if err != nil || (!strings.HasPrefix(cleanTarget, prefix) && cleanTarget != absDest) {
+		if err != nil || !sameJREPath(realDest, cleanTarget) {
 			return fmt.Errorf("ruta fuera de destino bloqueada: %s", f.Name)
 		}
 		if f.FileInfo().IsDir() {
@@ -310,6 +383,10 @@ func extractZipSafe(zipPath, destDir string) error {
 		if err := os.MkdirAll(filepath.Dir(cleanTarget), 0o755); err != nil {
 			return err
 		}
+		remaining := maxJREExtractBytes - totalExtracted
+		if remaining <= 0 {
+			return errors.New("el paquete ZIP de Java supera el tamaño máximo permitido al extraer")
+		}
 		src, err := f.Open()
 		if err != nil {
 			return err
@@ -319,11 +396,18 @@ func extractZipSafe(zipPath, destDir string) error {
 			_ = src.Close()
 			return err
 		}
-		_, copyErr := io.Copy(dst, src)
+		n, copyErr := io.Copy(dst, io.LimitReader(src, remaining+1))
 		_ = src.Close()
-		_ = dst.Close()
+		closeErr := dst.Close()
 		if copyErr != nil {
 			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		totalExtracted += n
+		if totalExtracted > maxJREExtractBytes {
+			return errors.New("el paquete ZIP de Java supera el tamaño máximo permitido al extraer")
 		}
 	}
 	return nil

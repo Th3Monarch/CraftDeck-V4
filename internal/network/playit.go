@@ -3,6 +3,8 @@ package network
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +20,41 @@ import (
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 )
+
+const (
+	playitPinnedTag     = "v2.1.0"
+	playitMetaURL       = "https://api.github.com/repos/playit-cloud/playit-agent/releases/tags/" + playitPinnedTag
+	playitMaxJSONBytes  = 4 * 1024 * 1024  // 4 MB cap for GitHub Release metadata
+	playitMaxBinBytes   = 64 * 1024 * 1024 // 64 MB cap for playit CLI binary
+	playitDownloadLimit = 5 * time.Minute
+)
+
+var playitAllowedHosts = []string{
+	"api.github.com",
+	"github.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	".githubusercontent.com",
+}
+
+// Verified SHA-256 digests from official playit-cloud/playit-agent release v2.1.0.
+var playitPinnedSHA256 = map[string]string{
+	"playit-windows-x86_64-signed.exe": "a39ce69272301b6a5b69b5e0d1bab0cf9348918864e8bd28f87352103908b47b",
+	"playit-windows-x86-signed.exe":    "469c3ec75c6e36e4a1ac51c68b235f570a24b702aa53bcf37aeb1a6555693580",
+	"playit-cli-linux-amd64":           "364c365900fbc207b85846e9d7534d0a747a0f70b22c5d967f3b001f2c14363e",
+	"playit-linux-amd64":               "86f36c295f281b575269c216d58268c4ebdb7efa7fe9d012542295cc7d043e24",
+	"playit-cli-linux-aarch64":         "54d5e3bbbf98f4ebdf29b317f45d45e10c3775eaf0418ea75b01fb4fda6477f5",
+	"playit-linux-aarch64":             "b72725a627685e0064ba3c5ccf3ac5ba45278620e3fc1bba1bb5d9f8ec40a538",
+}
+
+func playitHTTPClient() *http.Client {
+	return &http.Client{
+		Transport:     safenet.NewSafeTransport(30 * time.Second),
+		CheckRedirect: safenet.CheckRedirect(playitAllowedHosts),
+	}
+}
 
 var (
 	ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
@@ -37,31 +73,26 @@ type githubReleaseAsset struct {
 	Size               int64  `json:"size"`
 }
 
-// SelectPlayitReleaseAsset strictly picks the standalone CLI binary from playit-agent GitHub Releases,
-// explicitly rejecting GUI apps (playit-gui-*), daemon services (playitd-*), tray apps, and installers (.msi).
+// SelectPlayitReleaseAsset strictly picks the signed standalone CLI binary from playit-agent GitHub Releases,
+// explicitly rejecting unsigned Windows .exe binaries, GUI apps (playit-gui-*), daemon services (playitd-*), tray apps, and installers (.msi).
 func SelectPlayitReleaseAsset(assets []githubReleaseAsset, goos, goarch string) (name, dlURL string) {
 	if goos == "windows" {
 		archTag := "x86_64"
 		if goarch == "386" {
 			archTag = "x86"
 		}
-		preferred := []string{
-			fmt.Sprintf("playit-windows-%s-signed.exe", archTag),
-			fmt.Sprintf("playit-windows-%s.exe", archTag),
-		}
-		for _, want := range preferred {
-			for _, a := range assets {
-				if strings.EqualFold(a.Name, want) {
-					return a.Name, a.BrowserDownloadURL
-				}
+		want := fmt.Sprintf("playit-windows-%s-signed.exe", archTag)
+		for _, a := range assets {
+			if strings.EqualFold(a.Name, want) {
+				return a.Name, a.BrowserDownloadURL
 			}
 		}
-		// Secondary safe fallback if naming slightly changes in future releases
+		// Signed CLI fallback only (never allow unsigned executables)
 		for _, a := range assets {
 			low := strings.ToLower(a.Name)
 			if strings.HasPrefix(low, "playit-windows-") &&
 				strings.Contains(low, archTag) &&
-				strings.HasSuffix(low, ".exe") &&
+				strings.HasSuffix(low, "-signed.exe") &&
 				!strings.Contains(low, "gui") &&
 				!strings.Contains(low, "playitd") &&
 				!strings.Contains(low, "tray") {
@@ -258,15 +289,17 @@ func (p *PlayitAgent) Download(ctx context.Context) error {
 		return err
 	}
 
+	client := playitHTTPClient()
+
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://api.github.com/repos/playit-cloud/playit-agent/releases/latest", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, playitMetaURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "CraftDeck/4.1")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("error consultando releases de playit.gg: %w", err)
 	}
@@ -275,25 +308,42 @@ func (p *PlayitAgent) Download(ctx context.Context) error {
 		return fmt.Errorf("GitHub respondió HTTP %d al buscar playit-agent", resp.StatusCode)
 	}
 
+	metaBytes, err := io.ReadAll(io.LimitReader(resp.Body, playitMaxJSONBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(metaBytes) > playitMaxJSONBytes {
+		return errors.New("la respuesta de releases de playit-agent excede el tamaño máximo permitido")
+	}
+
 	var release struct {
 		TagName string               `json:"tag_name"`
 		Assets  []githubReleaseAsset `json:"assets"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+	if err := json.Unmarshal(metaBytes, &release); err != nil {
 		return err
 	}
 
 	assetName, dlURL := SelectPlayitReleaseAsset(release.Assets, runtime.GOOS, runtime.GOARCH)
 	if dlURL == "" {
-		return errors.New("no se encontró el binario CLI compatible en playit-agent releases (descárgalo desde https://playit.gg/download)")
+		return errors.New("no se encontró el binario CLI firmado compatible en playit-agent releases (descárgalo desde https://playit.gg/download)")
+	}
+	expectedSHA256, ok := playitPinnedSHA256[strings.ToLower(assetName)]
+	if !ok || expectedSHA256 == "" {
+		return fmt.Errorf("no existe un hash SHA-256 verificado para el binario %s", assetName)
+	}
+	if _, err := safenet.ValidateHTTPSURL(dlURL, playitAllowedHosts); err != nil {
+		return fmt.Errorf("URL de descarga no permitida para playit.gg: %w", err)
 	}
 
-	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	dlCtx, dlCancel := context.WithTimeout(ctx, playitDownloadLimit)
+	defer dlCancel()
+	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return err
 	}
 	dlReq.Header.Set("User-Agent", "CraftDeck/4.1")
-	dlResp, err := http.DefaultClient.Do(dlReq)
+	dlResp, err := client.Do(dlReq)
 	if err != nil {
 		return err
 	}
@@ -302,13 +352,15 @@ func (p *PlayitAgent) Download(ctx context.Context) error {
 		return fmt.Errorf("error HTTP %d descargando %s", dlResp.StatusCode, assetName)
 	}
 
-	tmp := destPath + ".part"
-	out, err := os.Create(tmp)
+	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".playit-*.part")
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(out, dlResp.Body)
-	closeErr := out.Close()
+	tmp := tmpFile.Name()
+
+	hasher := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(dlResp.Body, playitMaxBinBytes+1))
+	closeErr := tmpFile.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
 		if copyErr != nil {
@@ -316,8 +368,22 @@ func (p *PlayitAgent) Download(ctx context.Context) error {
 		}
 		return closeErr
 	}
+	if n > playitMaxBinBytes {
+		_ = os.Remove(tmp)
+		return errors.New("el binario descargado de playit.gg excede el límite máximo permitido (64 MB)")
+	}
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(gotSHA, expectedSHA256) {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("falló la verificación SHA-256 del binario de playit.gg (esperado %s, obtenido %s)", expectedSHA256, gotSHA)
+	}
+	if err := verifyPlayitBinarySignature(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	_ = os.Remove(destPath)
 	if err := os.Rename(tmp, destPath); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if runtime.GOOS != "windows" {

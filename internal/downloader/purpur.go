@@ -3,7 +3,7 @@ package downloader
 import (
 	"context"
 	"fmt"
-	"path/filepath"
+	"net/url"
 	"strings"
 
 	"minecraft-server-manager/internal/model"
@@ -47,9 +47,13 @@ func (s *Service) getPurpurVersions(ctx context.Context) ([]model.VersionEntry, 
 }
 
 func (s *Service) getPurpurBuilds(ctx context.Context, mcVersion string) ([]model.BuildEntry, error) {
+	safeVer, err := validateSafeIdent(mcVersion)
+	if err != nil {
+		return nil, err
+	}
 	var info purpurVersionInfo
-	url := fmt.Sprintf("%s/%s", purpurBaseURL, mcVersion)
-	if err := s.client.FetchJSON(ctx, url, true, &info); err != nil {
+	endpoint := fmt.Sprintf("%s/%s", purpurBaseURL, url.PathEscape(safeVer))
+	if err := s.client.FetchJSON(ctx, endpoint, true, &info); err != nil {
 		return nil, err
 	}
 
@@ -77,21 +81,37 @@ func (s *Service) getPurpurBuilds(ctx context.Context, mcVersion string) ([]mode
 }
 
 func (s *Service) installPurpur(ctx context.Context, req model.CreateServerRequest, onProgress ProgressFn) (installResult, error) {
+	safeVer, err := validateSafeIdent(req.MCVersion)
+	if err != nil {
+		return installResult{}, err
+	}
 	build := strings.TrimSpace(req.Build)
 	if build == "" {
 		build = "latest"
 	}
-	jarName := fmt.Sprintf("purpur-%s-%s.jar", req.MCVersion, build)
-	destPath := filepath.Join(req.Dir, jarName)
-	url := fmt.Sprintf("%s/%s/%s/download", purpurBaseURL, req.MCVersion, build)
+	safeBuild, err := validateSafeIdent(build)
+	if err != nil {
+		return installResult{}, err
+	}
+	md5Hex, err := s.fetchPurpurBuildMD5(ctx, safeVer, safeBuild)
+	if err != nil {
+		return installResult{}, err
+	}
+	jarName := fmt.Sprintf("purpur-%s-%s.jar", safeVer, safeBuild)
+	destPath, err := safeResolveInDir(req.Dir, jarName)
+	if err != nil {
+		return installResult{}, err
+	}
+	dlURL := fmt.Sprintf("%s/%s/%s/download", purpurBaseURL, url.PathEscape(safeVer), url.PathEscape(safeBuild))
+	csum := &ChecksumSpec{Algorithm: "md5", Expected: md5Hex}
 
-	if err := s.client.DownloadFile(ctx, url, destPath, jarName, nil, onProgress); err != nil {
+	if err := s.client.DownloadFile(ctx, dlURL, destPath, jarName, csum, onProgress); err != nil {
 		return installResult{}, err
 	}
 
 	return installResult{
 		LaunchMode: model.LaunchModeJar,
 		JarFile:    jarName,
-		Build:      build,
+		Build:      safeBuild,
 	}, nil
 }

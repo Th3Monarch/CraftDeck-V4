@@ -172,3 +172,39 @@ func TestLiveGeyserCrossplayInstall(t *testing.T) {
 		t.Logf("OK geyser    | installed %s (%.1f MB)", f, float64(info.Size())/(1024*1024))
 	}
 }
+
+func TestModrinthSecurityValidation(t *testing.T) {
+	// Icon URL sanitization
+	if got := sanitizeModrinthIconURL("https://cdn.modrinth.com/data/foo/icon.png"); got == "" {
+		t.Fatal("expected official cdn.modrinth.com HTTPS icon URL to pass")
+	}
+	for _, bad := range []string{"http://cdn.modrinth.com/a.png", "https://127.0.0.1/a.png", "https://evil.com/tracker.png", "javascript:alert(1)"} {
+		if got := sanitizeModrinthIconURL(bad); got != "" {
+			t.Errorf("sanitizeModrinthIconURL(%q) = %q, want empty", bad, got)
+		}
+	}
+
+	// Installable JAR filename validation (must reject .exe, "/", "..")
+	for _, badName := range []string{"/", "\\", "payload.exe", "mod.jar.disabled", "../evil.jar", ""} {
+		if _, err := validateInstallableJarName(badName); err == nil {
+			t.Errorf("validateInstallableJarName(%q) should fail", badName)
+		}
+	}
+	if _, err := validateInstallableJarName("sodium-fabric-0.6.jar"); err != nil {
+		t.Fatalf("expected valid jar name, got %v", err)
+	}
+
+	// downloadVerified must fail closed without valid hash or on non-allowlisted URL
+	svc := NewService()
+	dest := filepath.Join(t.TempDir(), "mod.jar")
+	ctx := context.Background()
+	if err := svc.downloadVerified(ctx, "https://cdn.modrinth.com/data/x.jar", dest, "sha512", ""); err == nil {
+		t.Fatal("expected empty hash to fail closed")
+	}
+	if err := svc.downloadVerified(ctx, "http://cdn.modrinth.com/data/x.jar", dest, "sha256", strings.Repeat("a", 64)); err == nil {
+		t.Fatal("expected HTTP URL to be rejected")
+	}
+	if err := svc.downloadVerified(ctx, "https://127.0.0.1/x.jar", dest, "sha256", strings.Repeat("a", 64)); err == nil {
+		t.Fatal("expected loopback SSRF URL to be rejected")
+	}
+}

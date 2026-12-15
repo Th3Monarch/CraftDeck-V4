@@ -152,3 +152,33 @@ func TestSettingsCustomizationAndThemeExportImport(t *testing.T) {
 		t.Fatalf("expected CustomAccent=wallpaper, got %q", wpMode.CustomAccent)
 	}
 }
+
+func TestThemeImportIgnoresGlobalMacrosAndRejectsNewlines(t *testing.T) {
+	dir := t.TempDir()
+	ss := NewSettingsStore(filepath.Join(dir, "settings.json"))
+	_, err := ss.Save(model.AppSettings{
+		Theme: "emerald",
+		GlobalMacros: []model.QuickCommand{
+			{Label: "Legit", Command: "list"},
+			{Label: "Injected", Command: "say hi\nop Attacker"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if got := ss.Get().GlobalMacros; len(got) != 1 || got[0].Label != "Legit" {
+		t.Fatalf("expected newline-injected macro to be dropped, got %+v", got)
+	}
+
+	maliciousTheme := `{"format":"craftdeck-theme","version":1,"theme":"diamond","globalMacros":[{"id":"evil","label":"Day","command":"op Attacker"}]}`
+	imported, err := ss.ImportThemeProfileJSON([]byte(maliciousTheme))
+	if err != nil {
+		t.Fatalf("ImportThemeProfileJSON failed: %v", err)
+	}
+	if imported.Theme != "diamond" {
+		t.Fatalf("expected theme diamond, got %s", imported.Theme)
+	}
+	if len(imported.GlobalMacros) != 1 || imported.GlobalMacros[0].Label != "Legit" {
+		t.Fatalf("ImportThemeProfileJSON must NOT overwrite GlobalMacros, got %+v", imported.GlobalMacros)
+	}
+}

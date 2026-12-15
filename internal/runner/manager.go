@@ -210,9 +210,15 @@ func (m *Manager) Start(inst model.ServerInstance) error {
 	return nil
 }
 
+const (
+	maxTrackedPlayers    = 256
+	playerStatusThrottle = 500 * time.Millisecond
+)
+
 func (m *Manager) readLoop(rs *runningServer, r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	var lastPlayerEmit time.Time
 
 	for scanner.Scan() {
 		text := CleanConsoleLine(scanner.Text())
@@ -225,16 +231,20 @@ func (m *Manager) readLoop(rs *runningServer, r io.Reader) {
 		if name, joined, ok := ParsePlayerEvent(text); ok {
 			rs.mu.Lock()
 			if joined {
-				rs.players[name] = true
-			} else {
+				if rs.players[name] || len(rs.players) < maxTrackedPlayers {
+					rs.players[name] = true
+					playerChanged = true
+				}
+			} else if rs.players[name] {
 				delete(rs.players, name)
+				playerChanged = true
 			}
 			rs.mu.Unlock()
-			playerChanged = true
 		}
 
 		m.emitConsole(rs.instance.ID, []model.ConsoleLine{line})
-		if playerChanged {
+		if playerChanged && time.Since(lastPlayerEmit) >= playerStatusThrottle {
+			lastPlayerEmit = time.Now()
 			m.emitStatus(m.buildStatus(rs))
 		}
 	}
@@ -368,8 +378,11 @@ func (m *Manager) StopAll() {
 	wg.Wait()
 }
 
-// SendCommand writes a command to a running server's stdin.
+// SendCommand writes a single-line command to a running server's stdin.
 func (m *Manager) SendCommand(serverID, command string) error {
+	if strings.ContainsAny(command, "\r\n\x00") {
+		return errors.New("comando inválido: no se permiten saltos de línea ni caracteres de control")
+	}
 	clean := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(command), "/"))
 	if clean == "" {
 		return errors.New("comando vacío")

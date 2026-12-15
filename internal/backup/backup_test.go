@@ -138,3 +138,92 @@ func TestCorruptBackupPreservesLiveWorld(t *testing.T) {
 		t.Fatalf("live world corrupted: got %q", string(got))
 	}
 }
+
+func TestRestoreBlocksNonWorldEntriesExecutablesAndCaseBackups(t *testing.T) {
+	dir := t.TempDir()
+	backupDir := filepath.Join(dir, "backups")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	serverJar := filepath.Join(dir, "server.jar")
+	if err := os.WriteFile(serverJar, []byte("legit-jar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	badPayloads := []struct {
+		name  string
+		files map[string]string
+	}{
+		{"topfile", map[string]string{"server.jar": "pwned", "world/level.dat": "ok"}},
+		{"plugins", map[string]string{"plugins/evil.jar": "pwned", "world/level.dat": "ok"}},
+		{"backups_case", map[string]string{"BACKUPS/wipe.txt": "pwned", "world/level.dat": "ok"}},
+		{"jar_in_world", map[string]string{"world/payload.jar": "pwned"}},
+	}
+
+	for _, tc := range badPayloads {
+		zipName := "backup_" + tc.name + ".zip"
+		zp := filepath.Join(backupDir, zipName)
+		f, err := os.Create(zp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		for k, v := range tc.files {
+			w, _ := zw.Create(k)
+			_, _ = w.Write([]byte(v))
+		}
+		_ = zw.Close()
+		_ = f.Close()
+
+		if err := Restore(dir, zipName, false); err == nil {
+			t.Errorf("Restore(%s) should have been rejected", tc.name)
+		}
+	}
+
+	got, _ := os.ReadFile(serverJar)
+	if string(got) != "legit-jar" {
+		t.Fatalf("server.jar was modified: %q", string(got))
+	}
+}
+
+func TestCreateRejectsLevelNameTraversalAndSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "server.properties"), []byte("level-name=../../etc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Without a valid world dir inside serverDir, Create must not walk ../../etc
+	if _, _, err := Create(dir, nil); err == nil {
+		t.Fatal("expected Create to reject traversal level-name with no valid local world")
+	}
+
+	// Create valid world dir with an extra outside-target symlink (skipped or ignored)
+	worldDir := filepath.Join(dir, "world")
+	if err := os.MkdirAll(worldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worldDir, "level.dat"), []byte("safe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(outside, []byte("top-secret"), 0o600)
+	symPath := filepath.Join(worldDir, "leak.txt")
+	if err := os.Symlink(outside, symPath); err == nil {
+		info, skipped, err := Create(dir, nil)
+		if err != nil {
+			t.Fatalf("Create failed: %v", err)
+		}
+		if skipped < 1 {
+			t.Fatalf("expected symlink to be skipped, skipped=%d", skipped)
+		}
+		zr, err := zip.OpenReader(filepath.Join(dir, "backups", info.Name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if strings.Contains(f.Name, "leak.txt") {
+				t.Fatalf("symlink target %q was archived into backup!", f.Name)
+			}
+		}
+	}
+}

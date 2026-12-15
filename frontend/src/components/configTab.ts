@@ -38,15 +38,26 @@ export async function mountConfigTab(
   container.appendChild(el('div', { className: 'empty-box' }, t('config.loading')));
 
   let props: Record<string, string> = {};
+  let propsLoaded = false;
+  let propsLoadErr = '';
   let javaCheck: model.JavaCheckResult | null = null;
   let worldIconDataUrl = '';
   try {
     const [p, jc, ws] = await Promise.all([
-      GetProperties(inst.id),
-      CheckJavaForVersion(inst.mcVersion || '1.21', inst.javaPath || ''),
+      GetProperties(inst.id)
+        .then((loaded) => {
+          propsLoaded = true;
+          return loaded || {};
+        })
+        .catch((err) => {
+          propsLoadErr = errorMessage(err);
+          showToast(propsLoadErr, 'error');
+          return {} as Record<string, string>;
+        }),
+      CheckJavaForVersion(inst.mcVersion || '1.21', inst.javaPath || '').catch(() => null),
       GetWorldSummary(inst.id).catch(() => null),
     ]);
-    props = p || {};
+    props = p;
     javaCheck = jc;
     worldIconDataUrl = ws?.iconDataUrl || '';
   } catch (err) {
@@ -539,13 +550,13 @@ export async function mountConfigTab(
   ];
 
   const boolToggles = [
-    { key: 'online-mode', title: t('config.toggleOnlineTitle'), desc: t('config.toggleOnlineDesc') },
-    { key: 'pvp', title: t('config.togglePvpTitle'), desc: t('config.togglePvpDesc') },
-    { key: 'white-list', title: t('config.toggleWhitelistTitle'), desc: t('config.toggleWhitelistDesc') },
-    { key: 'allow-nether', title: t('config.toggleNetherTitle'), desc: t('config.toggleNetherDesc') },
-    { key: 'allow-flight', title: t('config.toggleFlightTitle'), desc: t('config.toggleFlightDesc') },
-    { key: 'enable-command-block', title: t('config.toggleCmdBlockTitle'), desc: t('config.toggleCmdBlockDesc') },
-    { key: 'hardcore', title: t('config.toggleHardcoreTitle'), desc: t('config.toggleHardcoreDesc') },
+    { key: 'online-mode', defaultOn: true, title: t('config.toggleOnlineTitle'), desc: t('config.toggleOnlineDesc') },
+    { key: 'pvp', defaultOn: true, title: t('config.togglePvpTitle'), desc: t('config.togglePvpDesc') },
+    { key: 'white-list', defaultOn: false, title: t('config.toggleWhitelistTitle'), desc: t('config.toggleWhitelistDesc') },
+    { key: 'allow-nether', defaultOn: true, title: t('config.toggleNetherTitle'), desc: t('config.toggleNetherDesc') },
+    { key: 'allow-flight', defaultOn: false, title: t('config.toggleFlightTitle'), desc: t('config.toggleFlightDesc') },
+    { key: 'enable-command-block', defaultOn: false, title: t('config.toggleCmdBlockTitle'), desc: t('config.toggleCmdBlockDesc') },
+    { key: 'hardcore', defaultOn: false, title: t('config.toggleHardcoreTitle'), desc: t('config.toggleHardcoreDesc') },
   ];
 
   let selectedGamemode = props['gamemode'] || 'survival';
@@ -607,9 +618,11 @@ export async function mountConfigTab(
   const toggleInputs = new Map<string, HTMLInputElement>();
   const toggleGrid = el('div', { className: 'toggle-grid' });
   for (const tg of boolToggles) {
+    const rawVal = props[tg.key];
+    const isChecked = rawVal !== undefined ? rawVal.toLowerCase() === 'true' : tg.defaultOn;
     const chk = el('input', {
       type: 'checkbox',
-      checked: (props[tg.key] || 'false').toLowerCase() === 'true',
+      checked: isChecked,
     }) as HTMLInputElement;
     toggleInputs.set(tg.key, chk);
     toggleGrid.appendChild(
@@ -643,6 +656,10 @@ export async function mountConfigTab(
   };
 
   const runSaveProps = async (restartIfRunning: boolean, triggerBtn: HTMLButtonElement) => {
+    if (!propsLoaded) {
+      showToast(propsLoadErr || t('config.propsLoadError'), 'error');
+      return;
+    }
     const prevText = triggerBtn.textContent || '';
     triggerBtn.disabled = true;
     if (restartIfRunning) {
@@ -667,17 +684,23 @@ export async function mountConfigTab(
   };
 
   const serverOnlineNow = isRunning();
-  const savePropsBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveWorldBtn')) as HTMLButtonElement;
+  const savePropsBtn = el('button', { className: 'btn btn-primary btn-sm', disabled: !propsLoaded }, icon('save', 14), t('config.saveWorldBtn')) as HTMLButtonElement;
   savePropsBtn.addEventListener('click', () => runSaveProps(false, savePropsBtn));
 
-  const savePropsBottomBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('save', 14), t('config.saveWorldBtn')) as HTMLButtonElement;
+  const savePropsBottomBtn = el('button', { className: 'btn btn-primary btn-sm', disabled: !propsLoaded }, icon('save', 14), t('config.saveWorldBtn')) as HTMLButtonElement;
   savePropsBottomBtn.addEventListener('click', () => runSaveProps(false, savePropsBottomBtn));
 
   let runningPropsBanner: HTMLElement | null = null;
-  if (serverOnlineNow) {
+  if (!propsLoaded) {
+    runningPropsBanner = el(
+      'div',
+      { className: 'alert alert-err' },
+      el('span', {}, propsLoadErr ? `${t('config.propsLoadError')} (${propsLoadErr})` : t('config.propsLoadError')),
+    );
+  } else if (serverOnlineNow) {
     const saveRestartBtn = el(
       'button',
-      { type: 'button', className: 'btn btn-primary btn-sm' },
+      { type: 'button', className: 'btn btn-primary btn-sm', disabled: !propsLoaded },
       icon('restart', 13),
       t('config.saveAndRestartBtn'),
     ) as HTMLButtonElement;

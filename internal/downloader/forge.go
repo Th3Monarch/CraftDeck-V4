@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"minecraft-server-manager/internal/model"
@@ -93,21 +92,36 @@ func (s *Service) getForgeBuilds(ctx context.Context, mcVersion string) ([]model
 }
 
 func (s *Service) installForge(ctx context.Context, req model.CreateServerRequest, onProgress ProgressFn) (installResult, error) {
+	safeVer, err := validateSafeIdent(req.MCVersion)
+	if err != nil {
+		return installResult{}, err
+	}
 	forgeVer := strings.TrimSpace(req.Build)
 	if forgeVer == "" || strings.EqualFold(forgeVer, "latest") {
-		builds, err := s.getForgeBuilds(ctx, req.MCVersion)
+		builds, err := s.getForgeBuilds(ctx, safeVer)
 		if err != nil || len(builds) == 0 {
-			return installResult{}, fmt.Errorf("no hay builds de Forge para %s", req.MCVersion)
+			return installResult{}, fmt.Errorf("no hay builds de Forge para %s", safeVer)
 		}
 		forgeVer = builds[0].ID
 	}
+	safeForgeVer, err := validateSafeIdent(forgeVer)
+	if err != nil {
+		return installResult{}, err
+	}
 
-	fullVer := fmt.Sprintf("%s-%s", req.MCVersion, forgeVer)
+	fullVer := fmt.Sprintf("%s-%s", safeVer, safeForgeVer)
 	installerName := fmt.Sprintf("forge-%s-installer.jar", fullVer)
-	installerPath := filepath.Join(req.Dir, installerName)
+	installerPath, err := safeResolveInDir(req.Dir, installerName)
+	if err != nil {
+		return installResult{}, err
+	}
 	installerURL := fmt.Sprintf("%s/%s/%s", forgeMavenURL, fullVer, installerName)
+	csum, err := s.fetchMavenChecksum(ctx, installerURL)
+	if err != nil {
+		return installResult{}, err
+	}
 
-	if err := s.client.DownloadFile(ctx, installerURL, installerPath, installerName, nil, onProgress); err != nil {
+	if err := s.client.DownloadFile(ctx, installerURL, installerPath, installerName, csum, onProgress); err != nil {
 		return installResult{}, err
 	}
 	defer func() {

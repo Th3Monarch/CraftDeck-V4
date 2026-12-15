@@ -22,21 +22,20 @@ type persistedSettings struct {
 	model.AppSettings
 }
 
-// ThemeExportProfile is a safe, portable subset of AppSettings (excludes local file paths & secrets).
+// ThemeExportProfile is a safe, portable cosmetic subset of AppSettings (excludes macros, paths & secrets).
 type ThemeExportProfile struct {
-	Format           string               `json:"format"`
-	Version          int                  `json:"version"`
-	Theme            string               `json:"theme"`
-	CustomAccent     string               `json:"customAccent,omitempty"`
-	WallpaperPreset  string               `json:"wallpaperPreset,omitempty"`
-	WallpaperBlur    int                  `json:"wallpaperBlur"`
-	WallpaperOpacity int                  `json:"wallpaperOpacity"`
-	CornerStyle      string               `json:"cornerStyle"`
-	Density          string               `json:"density"`
-	ConsoleFontSize  int                  `json:"consoleFontSize"`
-	ReduceMotion     bool                 `json:"reduceMotion"`
-	DashboardTitle   string               `json:"dashboardTitle,omitempty"`
-	GlobalMacros     []model.QuickCommand `json:"globalMacros,omitempty"`
+	Format           string `json:"format"`
+	Version          int    `json:"version"`
+	Theme            string `json:"theme"`
+	CustomAccent     string `json:"customAccent,omitempty"`
+	WallpaperPreset  string `json:"wallpaperPreset,omitempty"`
+	WallpaperBlur    int    `json:"wallpaperBlur"`
+	WallpaperOpacity int    `json:"wallpaperOpacity"`
+	CornerStyle      string `json:"cornerStyle"`
+	Density          string `json:"density"`
+	ConsoleFontSize  int    `json:"consoleFontSize"`
+	ReduceMotion     bool   `json:"reduceMotion"`
+	DashboardTitle   string `json:"dashboardTitle,omitempty"`
 }
 
 // SettingsStore persists global app settings (theme, language, appearance, alerts, tray, updates).
@@ -103,18 +102,22 @@ func SanitizeHexColor(raw string) string {
 	return ""
 }
 
-// SanitizeQuickCommands cleans and bounds user-defined console macros.
+// SanitizeQuickCommands cleans and bounds user-defined single-line console macros.
 func SanitizeQuickCommands(list []model.QuickCommand) []model.QuickCommand {
 	if len(list) == 0 {
 		return nil
 	}
+	ctrlReplacer := strings.NewReplacer("\r", "", "\n", "", "\x00", "")
 	out := make([]model.QuickCommand, 0, len(list))
 	for i, item := range list {
 		if len(out) >= 24 {
 			break
 		}
-		label := strings.TrimSpace(item.Label)
-		cmd := strings.TrimSpace(strings.TrimPrefix(item.Command, "/"))
+		if strings.ContainsAny(item.Command, "\r\n\x00") {
+			continue
+		}
+		label := strings.TrimSpace(ctrlReplacer.Replace(item.Label))
+		cmd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(item.Command), "/"))
 		if label == "" || cmd == "" {
 			continue
 		}
@@ -274,7 +277,6 @@ func (ss *SettingsStore) ExportThemeProfileJSON() ([]byte, error) {
 		ConsoleFontSize:  cur.ConsoleFontSize,
 		ReduceMotion:     cur.ReduceMotion,
 		DashboardTitle:   cur.DashboardTitle,
-		GlobalMacros:     cur.GlobalMacros,
 	}
 	return json.MarshalIndent(prof, "", "  ")
 }
@@ -310,8 +312,6 @@ func (ss *SettingsStore) ImportThemeProfileJSON(raw []byte) (model.AppSettings, 
 	if prof.DashboardTitle != "" {
 		next.DashboardTitle = prof.DashboardTitle
 	}
-	if prof.GlobalMacros != nil {
-		next.GlobalMacros = prof.GlobalMacros
-	}
+	// Security: theme profiles are strictly cosmetic and never overwrite executable GlobalMacros.
 	return ss.Save(next)
 }

@@ -83,3 +83,32 @@ func TestSaveWallpaperIconBannerAndValidation(t *testing.T) {
 		t.Fatalf("expected error loading deleted file")
 	}
 }
+
+func TestDecodeDimensionBombAndNarrowBanner(t *testing.T) {
+	tmp := t.TempDir()
+	ms := NewStore(filepath.Join(tmp, "media"))
+
+	// Narrow 2x100 banner must not panic or hit empty cropRect
+	narrow := createTestPNG(t, tmp, 2, 100)
+	if _, _, err := ms.SaveServerBanner("narrow", narrow); err != nil {
+		t.Fatalf("SaveServerBanner on narrow image failed: %v", err)
+	}
+
+	// Craft minimal PNG IHDR claiming 65000x65000 pixels (<100 bytes file, >8192x8192)
+	bombPath := filepath.Join(tmp, "bomb.png")
+	// 8-byte signature + length(13) + "IHDR" + width(65000=0x0000FDE8) + height(65000) + rest
+	ihdr := []byte{
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0xfd, 0xe8, // width 65000
+		0x00, 0x00, 0xfd, 0xe8, // height 65000
+		8, 6, 0, 0, 0,
+		0x00, 0x00, 0x00, 0x00,
+	}
+	if err := os.WriteFile(bombPath, ihdr, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeLocalImage(bombPath); err == nil {
+		t.Fatal("expected DecodeConfig to reject 65000x65000 decompression bomb")
+	}
+}

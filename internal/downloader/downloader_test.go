@@ -179,3 +179,80 @@ func TestArclightSubLoaderDetectionAndLiveBuilds(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadFileFailsClosedWithoutValidChecksum(t *testing.T) {
+	c := NewClient()
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "server.jar")
+	ctx := context.Background()
+
+	badSpecs := []*ChecksumSpec{
+		nil,
+		{Algorithm: "sha256", Expected: ""},
+		{Algorithm: "crc32", Expected: "deadbeef"},
+		{Algorithm: "sha256", Expected: "not-hex"},
+		{Algorithm: "sha256", Expected: "abcd"},
+	}
+	for i, cs := range badSpecs {
+		if err := c.DownloadFile(ctx, "https://fill-data.papermc.io/v1/objects/a/server.jar", dest, "test", cs, nil); err == nil {
+			t.Errorf("case %d: expected DownloadFile to fail closed on invalid checksum %+v", i, cs)
+		}
+	}
+}
+
+func TestSafeResolveAndValidatorHardening(t *testing.T) {
+	dir := t.TempDir()
+	// "." must be rejected as file target
+	if _, err := safeResolveInDir(dir, "."); err == nil {
+		t.Fatal("expected '.' to be rejected by safeResolveInDir")
+	}
+
+	// Symlink escape inside dir must be rejected
+	outside := t.TempDir()
+	linkDir := filepath.Join(dir, "esc")
+	if err := os.Symlink(outside, linkDir); err == nil {
+		if _, err := safeResolveInDir(dir, "esc/evil.jar"); err == nil {
+			t.Fatal("expected symlink escape in safeResolveInDir to be rejected")
+		}
+	}
+
+	// validateSafeJarName & validateSafeIdent checks
+	for _, badJar := range []string{"../paper.jar", "sub/paper.jar", "paper.exe", ""} {
+		if _, err := validateSafeJarName(badJar); err == nil {
+			t.Errorf("validateSafeJarName(%q) should fail", badJar)
+		}
+	}
+	if _, err := validateSafeJarName("paper-1.21.4-232.jar"); err != nil {
+		t.Fatalf("expected valid jar name, got %v", err)
+	}
+	for _, badID := range []string{"../1.21", "1.21/foo", "1.21\\bar", ""} {
+		if _, err := validateSafeIdent(badID); err == nil {
+			t.Errorf("validateSafeIdent(%q) should fail", badID)
+		}
+	}
+
+	// MCJars step limit & cumulative unzip cap
+	svc := NewService()
+	tooManyStages := make([][]mcjarsInstallStep, maxMCJarsStages+1)
+	if err := svc.executeMCJarsInstallation(context.Background(), dir, mcjarsBuild{Installation: tooManyStages}, nil); err == nil {
+		t.Fatal("expected excessive MCJars stages to be rejected")
+	}
+	tooManySteps := make([][]mcjarsInstallStep, 1)
+	for i := 0; i < maxMCJarsSteps+1; i++ {
+		tooManySteps[0] = append(tooManySteps[0], mcjarsInstallStep{Type: "remove", Location: "world"})
+	}
+	if err := svc.executeMCJarsInstallation(context.Background(), dir, mcjarsBuild{Installation: tooManySteps}, nil); err == nil {
+		t.Fatal("expected excessive MCJars steps to be rejected")
+	}
+}
+
+func TestExtractEmbeddedHashFromURL(t *testing.T) {
+	p := extractEmbeddedHashFromURL("https://fill-data.papermc.io/v1/objects/5ee4f542f628a14c644410b08c94ea42e772ef4d29fe92973636b6813d4eaffc/paper-1.21.4-232.jar")
+	if p == nil || p.Algorithm != "sha256" || len(p.Expected) != 64 {
+		t.Fatalf("expected sha256 from fill-data URL, got %+v", p)
+	}
+	m := extractEmbeddedHashFromURL("https://piston-data.mojang.com/v1/objects/4707d00eb834b446575d89a61a11b5d548d8c001/server.jar")
+	if m == nil || m.Algorithm != "sha1" || len(m.Expected) != 40 {
+		t.Fatalf("expected sha1 from piston-data URL, got %+v", m)
+	}
+}

@@ -3,10 +3,10 @@ package downloader
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sort"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 	"minecraft-server-manager/internal/version"
 )
 
@@ -66,6 +66,9 @@ func (s *Service) getVanillaDetail(ctx context.Context, mcVersion string) (*moja
 	}
 	for _, entry := range manifest.Versions {
 		if entry.ID == mcVersion {
+			if _, uerr := safenet.ValidateHTTPSURL(entry.URL, allowedDownloaderHosts); uerr != nil {
+				return nil, fmt.Errorf("URL de manifiesto Mojang no permitida: %w", uerr)
+			}
 			var detail mojangVersionDetail
 			if err := s.client.FetchJSON(ctx, entry.URL, true, &detail); err != nil {
 				return nil, err
@@ -77,33 +80,38 @@ func (s *Service) getVanillaDetail(ctx context.Context, mcVersion string) (*moja
 }
 
 func (s *Service) installVanilla(ctx context.Context, req model.CreateServerRequest, onProgress ProgressFn) (installResult, error) {
-	detail, err := s.getVanillaDetail(ctx, req.MCVersion)
+	safeVer, err := validateSafeIdent(req.MCVersion)
+	if err != nil {
+		return installResult{}, err
+	}
+	detail, err := s.getVanillaDetail(ctx, safeVer)
 	if err != nil {
 		return installResult{}, err
 	}
 	if detail.Downloads.Server == nil || detail.Downloads.Server.URL == "" {
-		return installResult{}, fmt.Errorf("Mojang no dispone de servidor descargable para %s", req.MCVersion)
+		return installResult{}, fmt.Errorf("Mojang no dispone de servidor descargable para %s", safeVer)
+	}
+	if detail.Downloads.Server.SHA1 == "" {
+		return installResult{}, fmt.Errorf("Mojang no incluye hash SHA-1 para el servidor %s", safeVer)
 	}
 
-	jarName := fmt.Sprintf("minecraft_server_%s.jar", req.MCVersion)
-	destPath := filepath.Join(req.Dir, jarName)
-	var csum *ChecksumSpec
-	if detail.Downloads.Server.SHA1 != "" {
-		csum = &ChecksumSpec{Algorithm: "sha1", Expected: detail.Downloads.Server.SHA1}
+	jarName := fmt.Sprintf("minecraft_server_%s.jar", safeVer)
+	destPath, err := safeResolveInDir(req.Dir, jarName)
+	if err != nil {
+		return installResult{}, err
 	}
+	csum := &ChecksumSpec{Algorithm: "sha1", Expected: detail.Downloads.Server.SHA1}
 
 	if err := s.client.DownloadFile(ctx, detail.Downloads.Server.URL, destPath, jarName, csum, onProgress); err != nil {
 		return installResult{}, err
 	}
 
-	if req.DownloadCli && detail.Downloads.Client != nil && detail.Downloads.Client.URL != "" {
-		cliName := fmt.Sprintf("minecraft_client_%s.jar", req.MCVersion)
-		cliPath := filepath.Join(req.Dir, cliName)
-		var cliSum *ChecksumSpec
-		if detail.Downloads.Client.SHA1 != "" {
-			cliSum = &ChecksumSpec{Algorithm: "sha1", Expected: detail.Downloads.Client.SHA1}
+	if req.DownloadCli && detail.Downloads.Client != nil && detail.Downloads.Client.URL != "" && detail.Downloads.Client.SHA1 != "" {
+		cliName := fmt.Sprintf("minecraft_client_%s.jar", safeVer)
+		if cliPath, perr := safeResolveInDir(req.Dir, cliName); perr == nil {
+			cliSum := &ChecksumSpec{Algorithm: "sha1", Expected: detail.Downloads.Client.SHA1}
+			_ = s.client.DownloadFile(ctx, detail.Downloads.Client.URL, cliPath, cliName, cliSum, onProgress)
 		}
-		_ = s.client.DownloadFile(ctx, detail.Downloads.Client.URL, cliPath, cliName, cliSum, onProgress)
 	}
 
 	return installResult{

@@ -9,11 +9,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 	"minecraft-server-manager/internal/store"
 	"minecraft-server-manager/internal/version"
 )
@@ -22,7 +25,34 @@ const (
 	mcjarsAPIBase       = "https://mcjars.app/api/v2"
 	maxUnzipTotalBytes  = 2 * 1024 * 1024 * 1024 // 2 GB zip-bomb safety cap
 	maxUnzipFileEntries = 20000
+	maxMCJarsStages     = 10
+	maxMCJarsSteps      = 50
 )
+
+var (
+	paperObjectSHA256Re  = regexp.MustCompile(`^/v1/objects/([0-9a-fA-F]{64})/`)
+	mojangObjectSHA1Re   = regexp.MustCompile(`^/v1/objects/([0-9a-fA-F]{40})/`)
+	purpurDownloadPathRe = regexp.MustCompile(`^/v2/purpur/([^/]+)/([^/]+)/download$`)
+)
+
+func extractEmbeddedHashFromURL(rawURL string) *ChecksumSpec {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "fill-data.papermc.io" {
+		if m := paperObjectSHA256Re.FindStringSubmatch(u.Path); m != nil {
+			return &ChecksumSpec{Algorithm: "sha256", Expected: m[1]}
+		}
+	}
+	if host == "piston-data.mojang.com" || host == "launcher.mojang.com" {
+		if m := mojangObjectSHA1Re.FindStringSubmatch(u.Path); m != nil {
+			return &ChecksumSpec{Algorithm: "sha1", Expected: m[1]}
+		}
+	}
+	return nil
+}
 
 type mcjarsVersionsResponse struct {
 	Success bool                         `json:"success"`
@@ -211,11 +241,15 @@ func (s *Service) getMCJarsVersions(ctx context.Context, serverType model.Server
 }
 
 func (s *Service) fetchMCJarsBuildsRaw(ctx context.Context, serverType model.ServerType, mcVersion string) ([]mcjarsBuild, error) {
+	safeVer, err := validateSafeIdent(mcVersion)
+	if err != nil {
+		return nil, err
+	}
 	apiType, ok := mcjarsTypeFor(serverType)
 	if !ok {
 		return nil, fmt.Errorf("tipo no soportado por MCJars: %s", serverType)
 	}
-	endpoint := fmt.Sprintf("%s/builds/%s/%s", mcjarsAPIBase, apiType, url.PathEscape(mcVersion))
+	endpoint := fmt.Sprintf("%s/builds/%s/%s", mcjarsAPIBase, apiType, url.PathEscape(safeVer))
 	var resp mcjarsBuildsResponse
 	if err := s.client.FetchJSON(ctx, endpoint, true, &resp); err != nil {
 		return nil, err
@@ -395,23 +429,50 @@ func (s *Service) executeMCJarsInstallation(ctx context.Context, serverDir strin
 		}
 	}
 
+	if len(stages) > maxMCJarsStages {
+		return errors.New("el paquete MCJars contiene demasiadas etapas de instalación")
+	}
+
+	totalSteps := 0
+	var cumulativeExtracted int64
+
 	for _, stage := range stages {
 		for _, step := range stage {
+			totalSteps++
+			if totalSteps > maxMCJarsSteps {
+				return errors.New("el paquete MCJars supera el límite máximo de pasos de instalación")
+			}
 			if ctx.Err() != nil {
 				return context.Canceled
 			}
 			switch strings.ToLower(strings.TrimSpace(step.Type)) {
 			case "download":
-				if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(step.URL)), "https://") {
-					return fmt.Errorf("URL de descarga no segura en MCJars: %s", step.URL)
+				if _, err := safenet.ValidateHTTPSURL(step.URL, allowedDownloaderHosts); err != nil {
+					return fmt.Errorf("URL de descarga no autorizada en MCJars (%s): %w", step.URL, err)
 				}
 				dest, err := safeResolveInDir(serverDir, step.File)
 				if err != nil {
 					return fmt.Errorf("ruta de archivo inválida en MCJars (%s): %w", step.File, err)
 				}
 				label := fmt.Sprintf("%s %s (%s)", build.Type, build.VersionID, filepath.Base(dest))
-				if err := s.client.DownloadFile(ctx, step.URL, dest, label, nil, onProgress); err != nil {
-					return err
+				csum := extractEmbeddedHashFromURL(step.URL)
+				if csum == nil {
+					if u, uerr := url.Parse(step.URL); uerr == nil && strings.EqualFold(u.Hostname(), "api.purpurmc.org") {
+						if m := purpurDownloadPathRe.FindStringSubmatch(u.Path); m != nil {
+							if md5Hex, merr := s.fetchPurpurBuildMD5(ctx, m[1], m[2]); merr == nil && md5Hex != "" {
+								csum = &ChecksumSpec{Algorithm: "md5", Expected: md5Hex}
+							}
+						}
+					}
+				}
+				if csum != nil {
+					if err := s.client.DownloadFile(ctx, step.URL, dest, label, csum, onProgress); err != nil {
+						return err
+					}
+				} else {
+					if err := s.client.DownloadFileUnverifiedSize(ctx, step.URL, dest, label, step.Size, onProgress); err != nil {
+						return err
+					}
 				}
 
 			case "unzip":
@@ -433,7 +494,7 @@ func (s *Service) executeMCJarsInstallation(ctx context.Context, serverDir strin
 						Progress: -1,
 					})
 				}
-				if err := extractZipSafely(ctx, zipPath, destDir); err != nil {
+				if err := extractZipSafelyWithTotal(ctx, zipPath, destDir, &cumulativeExtracted); err != nil {
 					return fmt.Errorf("error extrayendo paquete MCJars: %w", err)
 				}
 
@@ -453,20 +514,57 @@ func (s *Service) executeMCJarsInstallation(ctx context.Context, serverDir strin
 	return nil
 }
 
-// safeResolveInDir guarantees relPath resolves strictly inside baseDir (no path traversal).
+func samePathPrefix(base, target string) bool {
+	sep := string(os.PathSeparator)
+	if runtime.GOOS == "windows" {
+		bl := strings.ToLower(base)
+		tl := strings.ToLower(target)
+		return tl == bl || strings.HasPrefix(tl, bl+sep)
+	}
+	return target == base || strings.HasPrefix(target, base+sep)
+}
+
+func verifyAncestorNotSymlinkEscape(baseDir, targetPath string) error {
+	realBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return err
+	}
+	cur := targetPath
+	for {
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			realCur, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return rerr
+			}
+			if !samePathPrefix(realBase, realCur) {
+				return errors.New("enlace simbólico fuera de la carpeta permitida bloqueado")
+			}
+			return nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return errors.New("ruta fuera de la carpeta permitida")
+		}
+		cur = parent
+	}
+}
+
+// safeResolveInDir guarantees relPath resolves strictly inside baseDir (no path traversal, no root '.', no symlink escape).
 func safeResolveInDir(baseDir, relPath string) (string, error) {
 	cleanBase, err := filepath.Abs(baseDir)
 	if err != nil {
 		return "", err
 	}
 	trimmed := strings.TrimSpace(relPath)
-	if trimmed == "" || filepath.IsAbs(trimmed) {
-		return "", errors.New("ruta relativa vacía o absoluta")
+	if trimmed == "" || trimmed == "." || filepath.IsAbs(trimmed) || strings.Contains(trimmed, "..") || strings.Contains(trimmed, ":") || strings.Contains(trimmed, "\x00") {
+		return "", errors.New("ruta relativa vacía, absoluta o con traversal")
 	}
 	joined := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(trimmed)))
-	sep := string(os.PathSeparator)
-	if !strings.EqualFold(joined, cleanBase) && !strings.HasPrefix(strings.ToLower(joined), strings.ToLower(cleanBase)+sep) {
+	if !samePathPrefix(cleanBase, joined) || strings.EqualFold(joined, cleanBase) {
 		return "", errors.New("la ruta escapa de la carpeta del servidor")
+	}
+	if err := verifyAncestorNotSymlinkEscape(cleanBase, joined); err != nil {
+		return "", err
 	}
 	return joined, nil
 }
@@ -486,8 +584,13 @@ func isAllowedMCJarsRemoveTarget(loc string) bool {
 	return false
 }
 
-// extractZipSafely unpacks a ZIP archive strictly inside destDir with Zip-Slip and size-bomb protection.
+// extractZipSafely unpacks a ZIP archive strictly inside destDir with Zip-Slip, symlink, and size-bomb protection.
 func extractZipSafely(ctx context.Context, zipPath, destDir string) error {
+	var totalWritten int64
+	return extractZipSafelyWithTotal(ctx, zipPath, destDir, &totalWritten)
+}
+
+func extractZipSafelyWithTotal(ctx context.Context, zipPath, destDir string, totalWritten *int64) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
@@ -502,16 +605,26 @@ func extractZipSafely(ctx context.Context, zipPath, destDir string) error {
 	if err != nil {
 		return err
 	}
-	sep := string(os.PathSeparator)
+	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
+		return err
+	}
 
-	var totalWritten int64
 	for _, f := range zr.File {
 		if ctx.Err() != nil {
 			return context.Canceled
 		}
-		target := filepath.Clean(filepath.Join(cleanDest, filepath.FromSlash(f.Name)))
-		if !strings.HasPrefix(strings.ToLower(target), strings.ToLower(cleanDest)+sep) && !strings.EqualFold(target, cleanDest) {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("enlace simbólico bloqueado en ZIP: %s", f.Name)
+		}
+		if strings.Contains(f.Name, "..") || strings.Contains(f.Name, ":") || strings.Contains(f.Name, "\x00") {
 			return fmt.Errorf("entrada ZIP insegura bloqueada: %s", f.Name)
+		}
+		target := filepath.Clean(filepath.Join(cleanDest, filepath.FromSlash(f.Name)))
+		if !samePathPrefix(cleanDest, target) {
+			return fmt.Errorf("entrada ZIP insegura bloqueada: %s", f.Name)
+		}
+		if err := verifyAncestorNotSymlinkEscape(cleanDest, target); err != nil {
+			return fmt.Errorf("entrada ZIP insegura bloqueada (%s): %w", f.Name, err)
 		}
 
 		if f.FileInfo().IsDir() {
@@ -533,7 +646,7 @@ func extractZipSafely(ctx context.Context, zipPath, destDir string) error {
 			_ = rc.Close()
 			return err
 		}
-		remaining := maxUnzipTotalBytes - totalWritten
+		remaining := maxUnzipTotalBytes - *totalWritten
 		if remaining <= 0 {
 			_ = out.Close()
 			_ = rc.Close()
@@ -548,8 +661,8 @@ func extractZipSafely(ctx context.Context, zipPath, destDir string) error {
 		if closeErr != nil {
 			return closeErr
 		}
-		totalWritten += n
-		if totalWritten > maxUnzipTotalBytes {
+		*totalWritten += n
+		if *totalWritten > maxUnzipTotalBytes {
 			return errors.New("el paquete ZIP supera el tamaño máximo permitido")
 		}
 	}

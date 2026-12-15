@@ -16,6 +16,19 @@ import { showConfirmDialog, showToast } from './toast';
 
 type AddonKind = 'mods' | 'plugins';
 
+function safeModrinthIconUrl(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'https:' && u.hostname === 'cdn.modrinth.com') {
+      return u.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return '';
+}
+
 function formatDownloads(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
@@ -409,8 +422,9 @@ export async function mountAddonsTab(
 
     const grid = el('div', { className: 'addon-grid' });
     for (const proj of catalog) {
-      const img = proj.iconUrl
-        ? el('img', { className: 'addon-icon', src: proj.iconUrl, alt: proj.title, loading: 'lazy' })
+      const safeIcon = safeModrinthIconUrl(proj.iconUrl);
+      const img = safeIcon
+        ? el('img', { className: 'addon-icon', src: safeIcon, alt: proj.title, loading: 'lazy', referrerpolicy: 'no-referrer' })
         : el('div', { className: 'addon-icon', style: 'display:flex;align-items:center;justify-content:center;' }, icon('package', 20));
 
       const installBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('download', 13), t('addons.install')) as HTMLButtonElement;

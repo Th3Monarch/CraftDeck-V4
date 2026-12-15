@@ -689,6 +689,7 @@
     "appearanceCardTitle": "Apariencia e Identidad del Servidor",
     "saveAppearanceBtn": "Guardar apariencia",
     "propsRunningWarn": "El servidor está en línea: Minecraft puede sobrescribir server.properties al cerrarse. Usa 'Detener, guardar y reiniciar' para aplicar tus cambios de forma segura.",
+    "propsLoadError": "No se pudo leer server.properties. Guardado bloqueado para evitar sobrescribir la configuración con valores predeterminados.",
     "saveAndRestartBtn": "Detener, guardar y reiniciar",
     "savingAndRestarting": "Deteniendo, guardando y reiniciando...",
     "worldSavedRestartedToast": "server.properties guardado y servidor reiniciado correctamente",

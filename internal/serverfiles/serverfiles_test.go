@@ -97,3 +97,18 @@ func TestValidatePlayerName(t *testing.T) {
 		t.Fatal("expected invalid name with spaces/semicolon to be rejected")
 	}
 }
+
+func TestResolveUUIDOnlineModeFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // force Mojang lookup failure immediately
+
+	uuid, err := ResolveUUID(ctx, "Notch", true)
+	if err == nil || uuid != "" {
+		t.Fatalf("expected ResolveUUID(onlineMode=true) to fail closed on network error, got uuid=%q err=%v", uuid, err)
+	}
+
+	offUUID, err := ResolveUUID(ctx, "Notch", false)
+	if err != nil || offUUID != OfflineUUID("Notch") {
+		t.Fatalf("expected OfflineUUID when onlineMode=false, got uuid=%q err=%v", offUUID, err)
+	}
+}

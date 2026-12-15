@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,9 +17,19 @@ import (
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 )
 
-var validPlayerNameRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,16}$`)
+var (
+	validPlayerNameRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,16}$`)
+	validMojangIDRe   = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+	mojangAllowedHost = []string{"api.mojang.com"}
+	mojangHTTPClient  = &http.Client{
+		Timeout:       6 * time.Second,
+		Transport:     safenet.NewSafeTransport(5 * time.Second),
+		CheckRedirect: safenet.CheckRedirect(mojangAllowedHost),
+	}
+)
 
 // ValidatePlayerName checks standard Minecraft username rules (1-16 chars, alphanumeric/underscore).
 func ValidatePlayerName(name string) (string, error) {
@@ -37,35 +49,45 @@ func OfflineUUID(name string) string {
 	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
 }
 
-// ResolveUUID queries Mojang's public API when online-mode is enabled, falling back to offline UUID.
-func ResolveUUID(ctx context.Context, name string, onlineMode bool) string {
+// ResolveUUID queries Mojang's public API when onlineMode is true (failing closed on lookup failure),
+// or computes the deterministic OfflineUUID when onlineMode is false.
+func ResolveUUID(ctx context.Context, name string, onlineMode bool) (string, error) {
 	if !onlineMode {
-		return OfflineUUID(name)
+		return OfflineUUID(name), nil
+	}
+	clean, err := ValidatePlayerName(name)
+	if err != nil {
+		return "", err
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://api.mojang.com/users/profiles/minecraft/"+name, nil)
+	endpoint := "https://api.mojang.com/users/profiles/minecraft/" + url.PathEscape(clean)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return OfflineUUID(name)
+		return "", fmt.Errorf("no se pudo crear consulta a Mojang API: %w", err)
 	}
-	req.Header.Set("User-Agent", "MinecraftServerManager/3.0")
-	resp, err := http.DefaultClient.Do(req)
+	req.Header.Set("User-Agent", "CraftDeck/4.0")
+	resp, err := mojangHTTPClient.Do(req)
 	if err != nil {
-		return OfflineUUID(name)
+		return "", fmt.Errorf("no se pudo consultar el UUID oficial de %s en Mojang: %w", clean, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return OfflineUUID(name)
+		return "", fmt.Errorf("Mojang API respondió HTTP %d al resolver el UUID de %s", resp.StatusCode, clean)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return "", fmt.Errorf("error leyendo respuesta de Mojang API: %w", err)
 	}
 	var payload struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || len(payload.ID) != 32 {
-		return OfflineUUID(name)
+	if err := json.Unmarshal(body, &payload); err != nil || !validMojangIDRe.MatchString(payload.ID) {
+		return "", fmt.Errorf("Mojang API devolvió un UUID inválido para %s", clean)
 	}
 	id := payload.ID
-	return fmt.Sprintf("%s-%s-%s-%s-%s", id[0:8], id[8:12], id[12:16], id[16:20], id[20:32])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", id[0:8], id[8:12], id[12:16], id[16:20], id[20:32]), nil
 }
 
 func isOnlineMode(serverDir string) bool {
@@ -127,8 +149,12 @@ func AddWhitelist(ctx context.Context, serverDir, name string) error {
 			return fmt.Errorf("%s ya está en la whitelist", clean)
 		}
 	}
+	uuid, err := ResolveUUID(ctx, clean, isOnlineMode(serverDir))
+	if err != nil {
+		return err
+	}
 	entries = append(entries, model.WhitelistEntry{
-		UUID: ResolveUUID(ctx, clean, isOnlineMode(serverDir)),
+		UUID: uuid,
 		Name: clean,
 	})
 	return writeJSONSlice(path, entries)
@@ -167,8 +193,12 @@ func AddOp(ctx context.Context, serverDir, name string, level int) error {
 			return fmt.Errorf("%s ya es operador", clean)
 		}
 	}
+	uuid, err := ResolveUUID(ctx, clean, isOnlineMode(serverDir))
+	if err != nil {
+		return err
+	}
 	entries = append(entries, model.OpEntry{
-		UUID:                ResolveUUID(ctx, clean, isOnlineMode(serverDir)),
+		UUID:                uuid,
 		Name:                clean,
 		Level:               level,
 		BypassesPlayerLimit: false,
@@ -209,8 +239,12 @@ func BanPlayer(ctx context.Context, serverDir, name, reason string) error {
 			return fmt.Errorf("%s ya está baneado", clean)
 		}
 	}
+	uuid, err := ResolveUUID(ctx, clean, isOnlineMode(serverDir))
+	if err != nil {
+		return err
+	}
 	entries = append(entries, model.BanEntry{
-		UUID:    ResolveUUID(ctx, clean, isOnlineMode(serverDir)),
+		UUID:    uuid,
 		Name:    clean,
 		Created: time.Now().Format("2006-01-02 15:04:05 -0700"),
 		Source:  "MinecraftServerManager",

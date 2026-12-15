@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -27,14 +28,25 @@ var editableExts = map[string]bool{
 	".mcmeta":     true,
 }
 
-// ResolveSafePath resolves relPath strictly inside serverDir, blocking path traversal and symlink escapes.
+func sameSubpath(root, target string) bool {
+	sep := string(os.PathSeparator)
+	if runtime.GOOS == "windows" {
+		rl := strings.ToLower(root)
+		tl := strings.ToLower(target)
+		return tl == rl || strings.HasPrefix(tl, rl+sep)
+	}
+	return target == root || strings.HasPrefix(target, root+sep)
+}
+
+// ResolveSafePath resolves relPath strictly inside serverDir, blocking path traversal and symlink escapes
+// even when intermediate or leaf paths do not exist yet.
 func ResolveSafePath(serverDir, relPath string) (string, error) {
 	absRoot, err := filepath.Abs(serverDir)
 	if err != nil {
 		return "", err
 	}
 	cleanRel := filepath.FromSlash(strings.TrimPrefix(strings.TrimSpace(relPath), "/"))
-	if strings.Contains(cleanRel, "..") {
+	if strings.Contains(cleanRel, "..") || strings.Contains(cleanRel, "\x00") {
 		return "", errors.New("ruta fuera de la carpeta del servidor bloqueada")
 	}
 
@@ -47,22 +59,35 @@ func ResolveSafePath(serverDir, relPath string) (string, error) {
 		return "", err
 	}
 
-	rootLower := strings.ToLower(absRoot)
-	targetLower := strings.ToLower(absTarget)
-	sep := string(os.PathSeparator)
-	if targetLower != rootLower && !strings.HasPrefix(targetLower, rootLower+sep) {
+	if !sameSubpath(absRoot, absTarget) {
 		return "", errors.New("acceso denegado fuera de la carpeta del servidor")
 	}
 
-	// If target exists, verify symlink resolution stays inside root
-	if realTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
-		if realRoot, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
-			rl := strings.ToLower(realRoot)
-			tl := strings.ToLower(realTarget)
-			if tl != rl && !strings.HasPrefix(tl, rl+sep) {
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("no se pudo verificar la carpeta del servidor: %w", err)
+	}
+
+	// Walk up to deepest existing ancestor and verify its resolved real path stays strictly inside realRoot.
+	cur := absTarget
+	for {
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			realCur, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", fmt.Errorf("no se pudo resolver enlace simbólico: %w", rerr)
+			}
+			if !sameSubpath(realRoot, realCur) {
 				return "", errors.New("enlace simbólico fuera de la carpeta del servidor bloqueado")
 			}
+			break
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
 		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", errors.New("acceso denegado fuera de la carpeta del servidor")
+		}
+		cur = parent
 	}
 
 	return absTarget, nil
@@ -168,12 +193,26 @@ func WriteTextFile(serverDir, relPath, content string) error {
 	if len(content) > maxEditableSize {
 		return errors.New("el contenido excede el tamaño máximo permitido (2 MB)")
 	}
-	tmp := absFile + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(absFile), ".cd-edit-*.tmp")
+	if err != nil {
 		return err
 	}
+	tmpPath := tmpFile.Name()
+	if _, werr := tmpFile.WriteString(content); werr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return werr
+	}
+	if cerr := tmpFile.Close(); cerr != nil {
+		_ = os.Remove(tmpPath)
+		return cerr
+	}
 	_ = os.Remove(absFile)
-	return os.Rename(tmp, absFile)
+	if err := os.Rename(tmpPath, absFile); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func formatSize(size int64) string {

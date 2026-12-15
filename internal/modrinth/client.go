@@ -2,6 +2,7 @@ package modrinth
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
@@ -14,22 +15,46 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 	"minecraft-server-manager/internal/version"
 )
 
 const (
-	baseURL          = "https://api.modrinth.com/v2"
-	geyserAPIBaseURL = "https://download.geysermc.org/v2"
-	userAgent        = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
-	apiCacheTTL      = 3 * time.Minute
-	minReqInterval   = 150 * time.Millisecond
+	baseURL                 = "https://api.modrinth.com/v2"
+	geyserAPIBaseURL        = "https://download.geysermc.org/v2"
+	userAgent               = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
+	apiCacheTTL             = 3 * time.Minute
+	minReqInterval          = 150 * time.Millisecond
+	maxModrinthJSONBytes    = 10 * 1024 * 1024  // 10 MB API JSON cap
+	maxModrinthCacheEntries = 128               // Bounded cache entries
+	maxAddonDownloadBytes   = 256 * 1024 * 1024 // 256 MB JAR download cap
+	maxTransitiveDeps       = 20                // Max auto-installed required dependencies per install
+	addonDownloadTimeout    = 5 * time.Minute
 )
+
+var (
+	modrinthAllowedHosts = []string{"api.modrinth.com", "cdn.modrinth.com", "download.geysermc.org"}
+	modrinthHexRe        = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+)
+
+func sanitizeModrinthIconURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := safenet.ValidateHTTPSURL(trimmed, []string{"cdn.modrinth.com"})
+	if err != nil {
+		return ""
+	}
+	return u.String()
+}
 
 type jsonCacheEntry struct {
 	data      []byte
@@ -44,11 +69,12 @@ type Service struct {
 	lastCall time.Time
 }
 
-// NewService creates a Modrinth addon service.
+// NewService creates a Modrinth addon service with HTTPS/SSRF redirect protection.
 func NewService() *Service {
 	return &Service{
 		client: &http.Client{
-			Transport: &http.Transport{ResponseHeaderTimeout: 25 * time.Second},
+			Transport:     safenet.NewSafeTransport(25 * time.Second),
+			CheckRedirect: safenet.CheckRedirect(modrinthAllowedHosts),
 		},
 		cache: make(map[string]jsonCacheEntry),
 	}
@@ -313,7 +339,7 @@ func (s *Service) SearchByKind(ctx context.Context, inst model.ServerInstance, k
 			Title:       h.Title,
 			Description: h.Description,
 			Author:      h.Author,
-			IconURL:     h.IconURL,
+			IconURL:     sanitizeModrinthIconURL(h.IconURL),
 			Downloads:   h.Downloads,
 			Categories:  h.Categories,
 			ProjectType: h.ProjectType,
@@ -428,19 +454,28 @@ func (s *Service) installRecursive(
 		}
 	}
 
-	safeName := filepath.Base(file.Filename)
-	if safeName == "" || safeName == "." || safeName == ".." {
-		return "", errors.New("nombre de archivo inválido en Modrinth")
+	safeName, err := validateInstallableJarName(file.Filename)
+	if err != nil {
+		return "", fmt.Errorf("nombre de archivo inválido en Modrinth: %w", err)
 	}
 	destPath := filepath.Join(destDir, safeName)
 
-	if err := s.downloadVerified(ctx, file.URL, destPath, "sha512", file.Hashes.SHA512); err != nil {
+	hashAlg, expectedHash := "", ""
+	if strings.TrimSpace(file.Hashes.SHA512) != "" {
+		hashAlg, expectedHash = "sha512", strings.TrimSpace(file.Hashes.SHA512)
+	} else if strings.TrimSpace(file.Hashes.SHA1) != "" {
+		hashAlg, expectedHash = "sha1", strings.TrimSpace(file.Hashes.SHA1)
+	}
+	if err := s.downloadVerified(ctx, file.URL, destPath, hashAlg, expectedHash); err != nil {
 		return "", err
 	}
 
-	// Auto-install required dependencies (max depth 2)
+	// Auto-install required dependencies (max depth 2, capped total dependency count)
 	if depth < 2 {
 		for _, dep := range chosen.Dependencies {
+			if len(*depsOut) >= maxTransitiveDeps {
+				break
+			}
 			if dep.DependencyType != "required" || dep.ProjectID == "" {
 				continue
 			}
@@ -493,9 +528,12 @@ func (s *Service) InstallGeyserCrossplay(ctx context.Context, inst model.ServerI
 		if !ok {
 			return installed, fmt.Errorf("GeyserMC no dispone de descarga Spigot/Paper para %s", proj.id)
 		}
-		fileName := filepath.Base(dlInfo.Name)
-		if fileName == "" || fileName == "." || fileName == ".." {
+		fileName, verr := validateInstallableJarName(dlInfo.Name)
+		if verr != nil {
 			fileName = proj.defaultName
+		}
+		if strings.TrimSpace(dlInfo.SHA256) == "" {
+			return installed, fmt.Errorf("GeyserMC no incluyó hash SHA-256 para %s", proj.id)
 		}
 		dlURL := fmt.Sprintf("%s/projects/%s/versions/latest/builds/latest/downloads/spigot", geyserAPIBaseURL, proj.id)
 		destPath := filepath.Join(pluginsDir, fileName)
@@ -529,6 +567,9 @@ func (s *Service) waitRateLimit(ctx context.Context) error {
 }
 
 func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) error {
+	if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	if entry, ok := s.cache[targetURL]; ok && time.Now().Before(entry.expiresAt) {
 		s.mu.Unlock()
@@ -567,9 +608,12 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) erro
 			continue
 		}
 
-		body, readErr := io.ReadAll(resp.Body)
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxModrinthJSONBytes+1))
 		_ = resp.Body.Close()
 		cancel()
+		if len(body) > maxModrinthJSONBytes {
+			return errors.New("la respuesta JSON de complementos supera el tamaño máximo permitido (10 MB)")
+		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("el servidor respondió HTTP %d", resp.StatusCode)
@@ -608,6 +652,22 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) erro
 				delete(s.cache, k)
 			}
 		}
+		for len(s.cache) >= maxModrinthCacheEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range s.cache {
+				if first || v.expiresAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.expiresAt
+					first = false
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(s.cache, oldestKey)
+		}
 		s.cache[targetURL] = jsonCacheEntry{data: body, expiresAt: now.Add(apiCacheTTL)}
 		s.mu.Unlock()
 		return nil
@@ -616,7 +676,51 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) erro
 	return lastErr
 }
 
+func validateInstallableJarName(name string) (string, error) {
+	clean, err := validateAddonFileName(name)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasSuffix(strings.ToLower(clean), ".jar") {
+		return "", errors.New("solo se permiten archivos .jar")
+	}
+	return clean, nil
+}
+
+func newAddonHasher(hashAlg, expectedHash string) (hash.Hash, string, error) {
+	alg := strings.ToLower(strings.TrimSpace(hashAlg))
+	exp := strings.TrimSpace(expectedHash)
+	if exp == "" || !modrinthHexRe.MatchString(exp) {
+		return nil, "", errors.New("se requiere un hash criptográfico válido para verificar el complemento")
+	}
+	switch alg {
+	case "sha512":
+		if len(exp) != 128 {
+			return nil, "", errors.New("hash SHA-512 debe tener 128 caracteres hexadecimales")
+		}
+		return sha512.New(), exp, nil
+	case "sha256":
+		if len(exp) != 64 {
+			return nil, "", errors.New("hash SHA-256 debe tener 64 caracteres hexadecimales")
+		}
+		return sha256.New(), exp, nil
+	case "sha1":
+		if len(exp) != 40 {
+			return nil, "", errors.New("hash SHA-1 debe tener 40 caracteres hexadecimales")
+		}
+		return sha1.New(), exp, nil
+	default:
+		return nil, "", fmt.Errorf("algoritmo de hash no soportado: %s", hashAlg)
+	}
+}
+
 func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, hashAlg, expectedHash string) error {
+	if _, _, err := newAddonHasher(hashAlg, expectedHash); err != nil {
+		return err
+	}
+	if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
+		return err
+	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -641,7 +745,18 @@ func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, has
 }
 
 func (s *Service) downloadVerifiedOnce(ctx context.Context, targetURL, destPath, hashAlg, expectedHash string) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
+		return false, err
+	}
+	hasher, expHex, err := newAddonHasher(hashAlg, expectedHash)
+	if err != nil {
+		return false, err
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, addonDownloadTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return false, err
 	}
@@ -660,27 +775,14 @@ func (s *Service) downloadVerifiedOnce(ctx context.Context, targetURL, destPath,
 		return retryable, fmt.Errorf("error HTTP %d descargando archivo", resp.StatusCode)
 	}
 
-	tmpPath := destPath + ".part"
-	out, err := os.Create(tmpPath)
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".cd-addon-*.part")
 	if err != nil {
 		return false, err
 	}
+	tmpPath := out.Name()
 
-	var hasher hash.Hash
-	var writer io.Writer = out
-	if expectedHash != "" {
-		switch strings.ToLower(hashAlg) {
-		case "sha256":
-			hasher = sha256.New()
-		case "sha512":
-			hasher = sha512.New()
-		}
-		if hasher != nil {
-			writer = io.MultiWriter(out, hasher)
-		}
-	}
-
-	_, copyErr := io.Copy(writer, resp.Body)
+	writer := io.MultiWriter(out, hasher)
+	n, copyErr := io.Copy(writer, io.LimitReader(resp.Body, maxAddonDownloadBytes+1))
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
@@ -689,15 +791,21 @@ func (s *Service) downloadVerifiedOnce(ctx context.Context, targetURL, destPath,
 		}
 		return false, closeErr
 	}
+	if n > maxAddonDownloadBytes {
+		_ = os.Remove(tmpPath)
+		return false, errors.New("el complemento descargado excede el límite máximo permitido (256 MB)")
+	}
 
-	if hasher != nil && expectedHash != "" {
-		got := hex.EncodeToString(hasher.Sum(nil))
-		if !strings.EqualFold(got, expectedHash) {
-			_ = os.Remove(tmpPath)
-			return true, fmt.Errorf("falló la verificación de integridad %s del archivo descargado", strings.ToUpper(hashAlg))
-		}
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(got, expHex) {
+		_ = os.Remove(tmpPath)
+		return true, fmt.Errorf("falló la verificación de integridad %s del archivo descargado", strings.ToUpper(hashAlg))
 	}
 
 	_ = os.Remove(destPath)
-	return false, os.Rename(tmpPath, destPath)
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	return false, nil
 }

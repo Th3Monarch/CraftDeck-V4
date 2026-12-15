@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/image/draw"
@@ -20,22 +21,72 @@ import (
 	"minecraft-server-manager/internal/serverfiles"
 )
 
+const (
+	maxIconFileBytes  = 15 * 1024 * 1024
+	maxIconImageDim   = 8192
+	maxIconImagePixel = 40_000_000
+)
+
+func validateLevelName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" || name == "." || name == ".." {
+		return "", errors.New("level-name inválido")
+	}
+	if strings.ContainsAny(name, `/\:`+"\x00") || filepath.Base(name) != name {
+		return "", errors.New("level-name contiene caracteres o separadores de ruta no permitidos")
+	}
+	return name, nil
+}
+
+func resolveContainedDir(serverDir string, segments ...string) (string, bool) {
+	absRoot, err := filepath.Abs(serverDir)
+	if err != nil {
+		return "", false
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", false
+	}
+	cand := absRoot
+	for _, s := range segments {
+		if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\:`+"\x00") {
+			return "", false
+		}
+		cand = filepath.Join(cand, s)
+	}
+	realCand, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return "", false
+	}
+	sep := string(os.PathSeparator)
+	if runtime.GOOS == "windows" {
+		if !strings.HasPrefix(strings.ToLower(realCand), strings.ToLower(realRoot)+sep) {
+			return "", false
+		}
+	} else {
+		if !strings.HasPrefix(realCand, realRoot+sep) {
+			return "", false
+		}
+	}
+	return realCand, true
+}
+
 // GetSummary computes disk sizes for world dimensions, backups, total folder, and reads server-icon.png if present.
 func GetSummary(serverDir string) model.WorldSummary {
 	props, _ := serverfiles.LoadProperties(serverDir)
-	levelName := strings.TrimSpace(props["level-name"])
-	if levelName == "" {
+	levelName, err := validateLevelName(props["level-name"])
+	if err != nil {
 		levelName = "world"
 	}
 
-	owPath := filepath.Join(serverDir, levelName)
+	owPath, _ := resolveContainedDir(serverDir, levelName)
 	netherPath := resolveDimensionPath(serverDir, levelName, "nether")
 	endPath := resolveDimensionPath(serverDir, levelName, "end")
-	bakPath := filepath.Join(serverDir, "backups")
+	bakPath, _ := resolveContainedDir(serverDir, "backups")
 
 	sum := model.WorldSummary{
 		LevelName:    levelName,
-		HasOverworld: dirExists(owPath),
+		HasOverworld: owPath != "" && dirExists(owPath),
 		HasNether:    netherPath != "" && dirExists(netherPath),
 		HasEnd:       endPath != "" && dirExists(endPath),
 		OverworldMB:  bytesToMB(dirSize(owPath)),
@@ -62,9 +113,14 @@ func ResetDimension(serverDir, dimension string, serverRunning bool) error {
 		return errors.New("dimensión no válida (usa 'nether' o 'end')")
 	}
 	props, _ := serverfiles.LoadProperties(serverDir)
-	levelName := strings.TrimSpace(props["level-name"])
-	if levelName == "" {
-		levelName = "world"
+	rawLevel := strings.TrimSpace(props["level-name"])
+	levelName := "world"
+	if rawLevel != "" {
+		valid, err := validateLevelName(rawLevel)
+		if err != nil {
+			return fmt.Errorf("configuración insegura en level-name: %w", err)
+		}
+		levelName = valid
 	}
 
 	target := resolveDimensionPath(serverDir, levelName, dim)
@@ -74,22 +130,47 @@ func ResetDimension(serverDir, dimension string, serverRunning bool) error {
 	return os.RemoveAll(target)
 }
 
-// SetServerIcon reads any PNG/JPG/GIF image, center-crops it to square, resizes to 64x64 using CatmullRom,
-// and writes server-icon.png in serverDir. Returns the base64 data URL.
+// SetServerIcon reads any PNG/JPG/GIF image (bounded by file size & pixel dimensions), center-crops it to square,
+// resizes to 64x64 using CatmullRom, and writes server-icon.png in serverDir. Returns the base64 data URL.
 func SetServerIcon(serverDir, sourceImagePath string) (string, error) {
+	info, err := os.Stat(sourceImagePath)
+	if err != nil {
+		return "", fmt.Errorf("no se pudo abrir la imagen: %w", err)
+	}
+	if info.IsDir() {
+		return "", errors.New("la ruta seleccionada es una carpeta")
+	}
+	if info.Size() > maxIconFileBytes {
+		return "", errors.New("la imagen supera el límite de 15 MB")
+	}
+
 	f, err := os.Open(sourceImagePath)
 	if err != nil {
 		return "", fmt.Errorf("no se pudo abrir la imagen: %w", err)
 	}
 	defer f.Close()
 
-	srcImg, _, err := image.Decode(f)
+	cfg, _, err := image.DecodeConfig(io.LimitReader(f, maxIconFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("formato de imagen no soportado (usa PNG o JPG): %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxIconImageDim || cfg.Height > maxIconImageDim || int64(cfg.Width)*int64(cfg.Height) > maxIconImagePixel {
+		return "", fmt.Errorf("dimensiones de imagen fuera de los límites seguros (%dx%d)", cfg.Width, cfg.Height)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("no se pudo leer la imagen: %w", err)
+	}
+
+	srcImg, _, err := image.Decode(io.LimitReader(f, maxIconFileBytes))
 	if err != nil {
 		return "", fmt.Errorf("formato de imagen no soportado (usa PNG o JPG): %w", err)
 	}
 
 	bounds := srcImg.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return "", errors.New("imagen vacía o sin píxeles válidos")
+	}
 	side := w
 	if h < side {
 		side = h
@@ -134,6 +215,13 @@ func CloneDirectory(srcDir, destDir string, includeBackups bool) error {
 		if werr != nil {
 			return nil
 		}
+		// Never dereference symlinks or copy non-regular files.
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		rel, err := filepath.Rel(absSrc, path)
 		if err != nil || rel == "." {
 			return nil
@@ -153,29 +241,31 @@ func CloneDirectory(srcDir, destDir string, includeBackups bool) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		return copyFile(path, target)
 	})
 }
 
 func resolveDimensionPath(serverDir, levelName, dim string) string {
+	if _, err := validateLevelName(levelName); err != nil {
+		return ""
+	}
 	if dim == "nether" {
 		// Paper/Purpur split into world_nether; Vanilla/Fabric/Forge store inside world/DIM-1
-		split := filepath.Join(serverDir, levelName+"_nether")
-		if dirExists(split) {
+		if split, ok := resolveContainedDir(serverDir, levelName+"_nether"); ok && dirExists(split) {
 			return split
 		}
-		nested := filepath.Join(serverDir, levelName, "DIM-1")
-		if dirExists(nested) {
+		if nested, ok := resolveContainedDir(serverDir, levelName, "DIM-1"); ok && dirExists(nested) {
 			return nested
 		}
 		return ""
 	}
-	split := filepath.Join(serverDir, levelName+"_the_end")
-	if dirExists(split) {
+	if split, ok := resolveContainedDir(serverDir, levelName+"_the_end"); ok && dirExists(split) {
 		return split
 	}
-	nested := filepath.Join(serverDir, levelName, "DIM1")
-	if dirExists(nested) {
+	if nested, ok := resolveContainedDir(serverDir, levelName, "DIM1"); ok && dirExists(nested) {
 		return nested
 	}
 	return ""

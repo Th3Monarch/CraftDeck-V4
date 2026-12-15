@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,14 +139,14 @@ func (s *Service) InstallServer(ctx context.Context, req model.CreateServerReque
 		res, err = s.installFromMCJars(ctx, req, onProgress)
 		if err == nil {
 			if req.Type == model.TypeVanilla && req.DownloadCli {
-				if detail, derr := s.getVanillaDetail(ctx, req.MCVersion); derr == nil && detail.Downloads.Client != nil && detail.Downloads.Client.URL != "" {
-					cliName := fmt.Sprintf("minecraft_client_%s.jar", req.MCVersion)
-					cliPath := filepath.Join(req.Dir, cliName)
-					var cliSum *ChecksumSpec
-					if detail.Downloads.Client.SHA1 != "" {
-						cliSum = &ChecksumSpec{Algorithm: "sha1", Expected: detail.Downloads.Client.SHA1}
+				if safeVer, verr := validateSafeIdent(req.MCVersion); verr == nil {
+					if detail, derr := s.getVanillaDetail(ctx, safeVer); derr == nil && detail.Downloads.Client != nil && detail.Downloads.Client.URL != "" && detail.Downloads.Client.SHA1 != "" {
+						cliName := fmt.Sprintf("minecraft_client_%s.jar", safeVer)
+						if cliPath, perr := safeResolveInDir(req.Dir, cliName); perr == nil {
+							cliSum := &ChecksumSpec{Algorithm: "sha1", Expected: detail.Downloads.Client.SHA1}
+							_ = s.client.DownloadFile(ctx, detail.Downloads.Client.URL, cliPath, cliName, cliSum, onProgress)
+						}
 					}
-					_ = s.client.DownloadFile(ctx, detail.Downloads.Client.URL, cliPath, cliName, cliSum, onProgress)
 				}
 			}
 		} else if !errors.Is(err, context.Canceled) {
@@ -238,6 +239,47 @@ func (s *Service) InstallServer(ctx context.Context, req model.CreateServerReque
 	}
 
 	return inst, nil
+}
+
+func (s *Service) fetchMavenChecksum(ctx context.Context, artifactURL string) (*ChecksumSpec, error) {
+	candidates := []struct {
+		alg string
+		ext string
+		len int
+	}{
+		{"sha256", ".sha256", 64},
+		{"sha1", ".sha1", 40},
+	}
+	for _, c := range candidates {
+		raw, err := s.client.FetchBytes(ctx, artifactURL+c.ext, false)
+		if err != nil {
+			continue
+		}
+		fields := strings.Fields(string(raw))
+		if len(fields) == 0 {
+			continue
+		}
+		token := strings.TrimSpace(fields[0])
+		if len(token) == c.len && hexDigestRe.MatchString(token) {
+			return &ChecksumSpec{Algorithm: c.alg, Expected: token}, nil
+		}
+	}
+	return nil, fmt.Errorf("no se pudo obtener el checksum oficial (%s.sha256/.sha1)", filepath.Base(artifactURL))
+}
+
+func (s *Service) fetchPurpurBuildMD5(ctx context.Context, mcVersion, build string) (string, error) {
+	endpoint := fmt.Sprintf("%s/%s/%s", purpurBaseURL, url.PathEscape(mcVersion), url.PathEscape(build))
+	var detail struct {
+		MD5 string `json:"md5"`
+	}
+	if err := s.client.FetchJSON(ctx, endpoint, true, &detail); err != nil {
+		return "", err
+	}
+	md5Hex := strings.TrimSpace(detail.MD5)
+	if len(md5Hex) != 32 || !hexDigestRe.MatchString(md5Hex) {
+		return "", fmt.Errorf("Purpur %s build %s no devolvió un MD5 válido", mcVersion, build)
+	}
+	return md5Hex, nil
 }
 
 func resolveJavaBinary(mcVersion, preferred string) (string, error) {

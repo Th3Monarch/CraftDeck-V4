@@ -2,6 +2,19 @@
 
 Todos los cambios notables de **CraftDeck** se documentan en este archivo.
 
+## [Unreleased] - 2026-12-15
+
+### Seguridad
+- **Validación HTTPS y anti-SSRF compartida (`internal/safenet`)**: validación estricta `https://`, allowlist de dominios oficiales, bloqueo de IPs privadas/loopback/link-local en resolución DNS y verificación de `CheckRedirect` en descargadores, Java portable, Modrinth, Mojang y playit.
+- **Backups (`internal/backup`)**: `Restore` restringido exclusivamente a carpetas de mundo válidas (bloqueo de archivos raíz, JARs/ejecutables, `BACKUPS/` case-insensitive, symlinks y zip-bombs de 50,000 entradas / 512 MB / 4 GB); `Create` y `detectWorldDirs` omiten symlinks y validan `level-name` contra path traversal.
+- **Red, túneles y Firewall (`internal/network`, `app.go`)**: firma SHA-256 oficial fijada para el host key SSH de Pinggy.io, tope de 64 conexiones simultáneas, deadline de inactividad y cierre bidireccional sin fugas; `playit.gg` fijado a `v2.1.0` con SHA-256 y verificación Authenticode en Windows (sin fallbacks sin firma); rutas absolutas bajo `%SystemRoot%\System32` para UAC (`powershell.exe`/`netsh.exe`), reglas `profile=private`, bloqueo de puertos privilegiados `< 1024`, acotación `program=` y limpieza automática de reglas al eliminar servidor.
+- **Descargador de servidores y Java portable (`internal/downloader`, `internal/java`)**: verificación criptográfica fail-closed (`SHA-256`/`SHA-1`/`MD5`, sidecars Maven en Forge/NeoForge y hash SHA-256 obligatorio en Adoptium), límites de respuesta, caché, tamaño, etapas/pasos y descompresión acumulada, archivos temporales vía `os.CreateTemp`, validación estricta de nombres/identificadores y verificación de ancestros contra symlinks en `safeResolveInDir` y ZIPs.
+- **Consola, diagnósticos y listas de jugadores (`internal/runner`, `internal/diagnostics`, `internal/serverfiles`, `app.go`)**: regexes ancladas contra spoofing desde chat en eventos de jugadores y niveles de log, límite de 256 jugadores y throttling de IPC, rechazo de saltos de línea en `SendCommand` y macros, `ResolveUUID` fail-closed en servidores `online-mode=true`, exclusión de chat en diagnósticos y lectura acotada a 6,000 bytes sin symlinks en `crash-reports/`.
+- **Personalización, archivos, media, Modrinth y mundos (`internal/store`, `internal/files`, `internal/media`, `internal/modrinth`, `internal/worlds`)**: perfiles `craftdeck-theme` estrictamente cosméticos sin importar `GlobalMacros`; verificación de ancestros symlinks y `os.CreateTemp` en el explorador de archivos; validación previa `image.DecodeConfig` (`<= 8192x8192`, `<= 40M px`) y recorte seguro en imágenes/iconos/banners; validación estricta `.jar`, tope de 20 dependencias y hashes fail-closed en Modrinth; contención de `level-name` y omisión de symlinks en `CloneDirectory`.
+- **Frontend (`addonsTab.ts`, `configTab.ts`, `main.ts`, `es.json`, `en.json`)**: validación de iconos `https://cdn.modrinth.com` con `referrerpolicy="no-referrer"`, bloqueo de guardado fail-closed en `server.properties` con defaults seguros (`online-mode`, `pvp`, `allow-nether` = `true`), y debounce de `1500 ms` en `refreshDiagnostics()`.
+
+---
+
 ## [4.0.2] - 2026-12-14
 
 ### Agregado

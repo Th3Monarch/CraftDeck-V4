@@ -9,6 +9,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,7 +19,11 @@ import (
 	"golang.org/x/image/draw"
 )
 
-const maxUploadBytes = 15 * 1024 * 1024 // 15 MB safety cap
+const (
+	maxUploadBytes = 15 * 1024 * 1024 // 15 MB safety cap
+	maxImageDim    = 8192
+	maxImagePixels = 40_000_000
+)
 
 var (
 	safeFileRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+\.(jpg|png)$`)
@@ -69,9 +74,23 @@ func decodeLocalImage(srcPath string) (image.Image, error) {
 	}
 	defer f.Close()
 
-	img, _, err := image.Decode(f)
+	cfg, _, err := image.DecodeConfig(io.LimitReader(f, maxUploadBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("formato de imagen no soportado (usa PNG, JPG o GIF): %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImageDim || cfg.Height > maxImageDim || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return nil, fmt.Errorf("dimensiones de imagen fuera de los límites seguros (%dx%d)", cfg.Width, cfg.Height)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("no se pudo leer la imagen: %w", err)
+	}
+
+	img, _, err := image.Decode(io.LimitReader(f, maxUploadBytes))
+	if err != nil {
+		return nil, fmt.Errorf("formato de imagen no soportado (usa PNG, JPG o GIF): %w", err)
+	}
+	if img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
+		return nil, errors.New("imagen vacía o sin píxeles válidos")
 	}
 	return img, nil
 }
@@ -186,10 +205,22 @@ func (s *Store) SaveServerBanner(serverID, srcPath string) (fileName string, dat
 	var cropRect image.Rectangle
 	if srcRatio > targetRatio {
 		cropW := int(float64(h) * targetRatio)
+		if cropW < 1 {
+			cropW = 1
+		}
+		if cropW > w {
+			cropW = w
+		}
 		cropX := b.Min.X + (w-cropW)/2
 		cropRect = image.Rect(cropX, b.Min.Y, cropX+cropW, b.Max.Y)
 	} else {
 		cropH := int(float64(w) / targetRatio)
+		if cropH < 1 {
+			cropH = 1
+		}
+		if cropH > h {
+			cropH = h
+		}
 		cropY := b.Min.Y + (h-cropH)/2
 		cropRect = image.Rect(b.Min.X, cropY, b.Max.X, cropY+cropH)
 	}

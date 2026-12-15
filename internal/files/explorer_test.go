@@ -37,4 +37,13 @@ func TestSafeFileExplorerAndTraversalProtection(t *testing.T) {
 	if err := WriteTextFile(dir, "../escape.yml", "evil"); err == nil {
 		t.Fatal("expected traversal write to be blocked")
 	}
+
+	// Non-existent file inside a symlinked subdir must be blocked by ancestor symlink resolution
+	outside := t.TempDir()
+	linkSub := filepath.Join(dir, "symdir")
+	if err := os.Symlink(outside, linkSub); err == nil {
+		if err := WriteTextFile(dir, "symdir/newfile.yml", "pwned"); err == nil {
+			t.Fatal("expected write through symlinked subdir to new file to be blocked")
+		}
+	}
 }

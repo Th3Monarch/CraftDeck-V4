@@ -87,3 +87,38 @@ func TestCleanConsoleLineANSI(t *testing.T) {
 		t.Fatalf("unexpected cleaned ConsoleBuffer entry: %+v", entry)
 	}
 }
+
+func TestChatSpoofingBlockedInPlayerEventsAndLogLevel(t *testing.T) {
+	spoofedEvents := []string{
+		"[17:40:01] [Server thread/INFO]: <Attacker> FakePlayer joined the game",
+		"[17:40:01] [Async Chat Thread - #0/INFO]: <Attacker> Victim left the game",
+		"[17:40:01] [Server thread/INFO]: [Server thread/INFO]: Victim left the game",
+		"[17:40:01] [Async Chat Thread - #0/INFO]: FakePlayer joined the game",
+		"[17:40:01] [Server thread/INFO]: <Attacker> Monarch_99 left the game extra",
+	}
+	for _, line := range spoofedEvents {
+		if p, _, ok := ParsePlayerEvent(line); ok {
+			t.Errorf("ParsePlayerEvent(%q) should NOT match chat/spoof line (matched %q)", line, p)
+		}
+	}
+
+	spoofedLevels := []string{
+		"[12:00:00] [Server thread/INFO]: <Attacker> WARNING OutOfMemoryError [ERROR] EXCEPTION CRASH REPORT",
+		"[12:00:00] [Async Chat Thread - #0/INFO]: [ERROR] fake error in chat",
+	}
+	for _, line := range spoofedLevels {
+		if got := DetectLogLevel(line); got != "info" {
+			t.Errorf("DetectLogLevel(%q) = %q, want info (chat spoofing blocked)", line, got)
+		}
+	}
+}
+
+func TestSendCommandRejectsNewlines(t *testing.T) {
+	m := NewManager(EventCallbacks{})
+	if err := m.SendCommand("srv-1", "say hi\nop Attacker"); err == nil {
+		t.Fatal("expected newline command injection to be rejected")
+	}
+	if err := m.SendCommand("srv-1", "say hi\rstop"); err == nil {
+		t.Fatal("expected CR command injection to be rejected")
+	}
+}

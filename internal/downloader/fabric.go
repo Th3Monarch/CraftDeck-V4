@@ -3,7 +3,7 @@ package downloader
 import (
 	"context"
 	"fmt"
-	"path/filepath"
+	"net/url"
 	"strings"
 
 	"minecraft-server-manager/internal/model"
@@ -58,9 +58,13 @@ func (s *Service) getFabricVersions(ctx context.Context) ([]model.VersionEntry, 
 }
 
 func (s *Service) getFabricBuilds(ctx context.Context, mcVersion string) ([]model.BuildEntry, error) {
+	safeVer, err := validateSafeIdent(mcVersion)
+	if err != nil {
+		return nil, err
+	}
 	var data []fabricLoaderEntry
-	url := fmt.Sprintf("%s/versions/loader/%s", fabricMetaURL, mcVersion)
-	if err := s.client.FetchJSON(ctx, url, true, &data); err != nil {
+	endpoint := fmt.Sprintf("%s/versions/loader/%s", fabricMetaURL, url.PathEscape(safeVer))
+	if err := s.client.FetchJSON(ctx, endpoint, true, &data); err != nil {
 		return nil, err
 	}
 
@@ -112,28 +116,43 @@ func (s *Service) getLatestFabricInstaller(ctx context.Context) (string, error) 
 }
 
 func (s *Service) installFabric(ctx context.Context, req model.CreateServerRequest, onProgress ProgressFn) (installResult, error) {
+	safeVer, err := validateSafeIdent(req.MCVersion)
+	if err != nil {
+		return installResult{}, err
+	}
 	loaderVer := strings.TrimSpace(req.Build)
 	if loaderVer == "" || strings.EqualFold(loaderVer, "latest") {
-		builds, err := s.getFabricBuilds(ctx, req.MCVersion)
+		builds, err := s.getFabricBuilds(ctx, safeVer)
 		if err != nil || len(builds) == 0 {
-			return installResult{}, fmt.Errorf("no se encontraron loaders de Fabric para %s", req.MCVersion)
+			return installResult{}, fmt.Errorf("no se encontraron loaders de Fabric para %s", safeVer)
 		}
 		loaderVer = builds[0].ID
 	}
+	safeLoaderVer, err := validateSafeIdent(loaderVer)
+	if err != nil {
+		return installResult{}, err
+	}
 
 	installerVer, _ := s.getLatestFabricInstaller(ctx)
-	jarName := fmt.Sprintf("fabric-server-mc.%s-loader.%s-launcher.%s.jar", req.MCVersion, loaderVer, installerVer)
-	destPath := filepath.Join(req.Dir, jarName)
+	safeInstVer, err := validateSafeIdent(installerVer)
+	if err != nil {
+		return installResult{}, err
+	}
+	jarName := fmt.Sprintf("fabric-server-mc.%s-loader.%s-launcher.%s.jar", safeVer, safeLoaderVer, safeInstVer)
+	destPath, err := safeResolveInDir(req.Dir, jarName)
+	if err != nil {
+		return installResult{}, err
+	}
 
-	// Fabric Meta API provides a direct executable server launcher JAR (downloads MC server on first launch)
-	directURL := fmt.Sprintf("%s/versions/loader/%s/%s/%s/server/jar", fabricMetaURL, req.MCVersion, loaderVer, installerVer)
-	if err := s.client.DownloadFile(ctx, directURL, destPath, jarName, nil, onProgress); err != nil {
+	// Fabric Meta API provides a direct executable server launcher JAR without a published digest
+	directURL := fmt.Sprintf("%s/versions/loader/%s/%s/%s/server/jar", fabricMetaURL, url.PathEscape(safeVer), url.PathEscape(safeLoaderVer), url.PathEscape(safeInstVer))
+	if err := s.client.DownloadFileUnverifiedSize(ctx, directURL, destPath, jarName, 0, onProgress); err != nil {
 		return installResult{}, err
 	}
 
 	return installResult{
 		LaunchMode: model.LaunchModeJar,
 		JarFile:    jarName,
-		Build:      loaderVer,
+		Build:      safeLoaderVer,
 	}, nil
 }

@@ -1,11 +1,16 @@
 package network
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 func TestSelectPlayitReleaseAsset(t *testing.T) {
@@ -34,6 +39,70 @@ func TestSelectPlayitReleaseAsset(t *testing.T) {
 	nameLin, _ := SelectPlayitReleaseAsset(assets, "linux", "amd64")
 	if nameLin != "playit-linux-amd64" {
 		t.Fatalf("expected Linux amd64 CLI binary, got %q", nameLin)
+	}
+
+	// Unsigned Windows .exe MUST be rejected when no -signed.exe is present
+	unsignedOnly := []githubReleaseAsset{
+		{Name: "playit-windows-x86_64.exe", BrowserDownloadURL: "https://example.com/unsigned.exe", Size: 7800000},
+	}
+	if uName, uURL := SelectPlayitReleaseAsset(unsignedOnly, "windows", "amd64"); uName != "" || uURL != "" {
+		t.Fatalf("expected unsigned Windows binary to be rejected, got name=%q url=%q", uName, uURL)
+	}
+}
+
+func TestVerifyPinggyHostKeyRejectsUnknownKey(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPinggyHostKey("free.pinggy.io:443", nil, pub); err == nil {
+		t.Fatal("expected random MITM host key to be rejected")
+	}
+	if err := verifyPinggyHostKey("free.pinggy.io:443", nil, nil); err == nil {
+		t.Fatal("expected nil host key to be rejected")
+	}
+}
+
+func TestPinggyForwardConnPropagatesLocalClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Accept one local connection and immediately close it without writing, simulating MC server close.
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr == nil {
+			_ = c.Close()
+		}
+	}()
+
+	remoteClient, remoteServer := net.Pipe()
+	defer remoteClient.Close()
+
+	agent := NewPinggyAgent(nil)
+	done := make(chan struct{})
+	go func() {
+		agent.forwardConn(remoteServer, ln.Addr().String())
+		close(done)
+	}()
+
+	// Even though remoteClient never sends EOF, forwardConn must unblock & close remoteServer promptly.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("forwardConn leaked goroutine / did not propagate localConn close to remoteConn")
+	}
+
+	buf := make([]byte, 8)
+	_ = remoteClient.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, rerr := remoteClient.Read(buf); rerr != io.EOF {
+		t.Logf("remoteClient read returned %v (expected close/EOF)", rerr)
 	}
 }
 

@@ -31,6 +31,10 @@ func CheckFirewallRules(javaPort, bedrockPort int, geyserDetected bool) model.Fi
 	}
 }
 
-func AllowFirewallPorts(_, _ int, _ bool) error {
+func AllowFirewallPorts(_, _ int, _ bool, _ string) error {
 	return errors.New("asistente de Windows Firewall solo disponible en Windows")
+}
+
+func RemoveFirewallPorts(_, _ int, _ bool) error {
+	return nil
 }

@@ -2,8 +2,10 @@ package downloader
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,19 +15,105 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 )
 
 const (
-	UserAgent     = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
-	cacheTTL      = 10 * time.Minute
-	maxRetries    = 3
-	baseRetryWait = 600 * time.Millisecond
+	UserAgent        = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
+	cacheTTL         = 10 * time.Minute
+	maxRetries       = 3
+	baseRetryWait    = 600 * time.Millisecond
+	maxMetadataBytes = 16 * 1024 * 1024   // 16 MB API metadata limit
+	maxCacheEntries  = 128                // Bounded metadata cache entries
+	maxDownloadBytes = 1024 * 1024 * 1024 // 1 GB download safety cap
+	downloadTimeout  = 15 * time.Minute   // Per-attempt download timeout
 )
+
+var allowedDownloaderHosts = []string{
+	"mcjars.app",
+	".mcjars.app",
+	"launchermeta.mojang.com",
+	"piston-meta.mojang.com",
+	"piston-data.mojang.com",
+	"launcher.mojang.com",
+	"fill.papermc.io",
+	"fill-data.papermc.io",
+	"api.papermc.io",
+	"api.purpurmc.org",
+	"meta.fabricmc.net",
+	"maven.fabricmc.net",
+	"files.minecraftforge.net",
+	"maven.minecraftforge.net",
+	"maven.neoforged.net",
+	"github.com",
+	".githubusercontent.com",
+}
+
+var (
+	safeIdentRe = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,128}$`)
+	hexDigestRe = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+)
+
+func validateSafeIdent(s string) (string, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || strings.Contains(trimmed, "..") || !safeIdentRe.MatchString(trimmed) {
+		return "", fmt.Errorf("identificador de versión/build inválido: %q", s)
+	}
+	return trimmed, nil
+}
+
+func validateSafeJarName(name string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || strings.ContainsAny(trimmed, `/\:`+"\x00") || strings.Contains(trimmed, "..") {
+		return "", fmt.Errorf("nombre de archivo JAR inválido: %q", name)
+	}
+	base := filepath.Base(trimmed)
+	if base != trimmed || !strings.HasSuffix(strings.ToLower(base), ".jar") {
+		return "", fmt.Errorf("nombre de archivo debe terminar en .jar: %q", name)
+	}
+	return base, nil
+}
+
+func newChecksumHasher(checksum *ChecksumSpec) (hash.Hash, string, error) {
+	if checksum == nil {
+		return nil, "", errors.New("se requiere un checksum de integridad para verificar la descarga")
+	}
+	alg := strings.ToLower(strings.TrimSpace(checksum.Algorithm))
+	exp := strings.TrimSpace(checksum.Expected)
+	if exp == "" || !hexDigestRe.MatchString(exp) {
+		return nil, "", fmt.Errorf("checksum esperado vacío o con formato hexadecimal inválido (%s)", checksum.Algorithm)
+	}
+	switch alg {
+	case "sha256":
+		if len(exp) != 64 {
+			return nil, "", errors.New("checksum SHA-256 debe tener 64 caracteres hexadecimales")
+		}
+		return sha256.New(), exp, nil
+	case "sha512":
+		if len(exp) != 128 {
+			return nil, "", errors.New("checksum SHA-512 debe tener 128 caracteres hexadecimales")
+		}
+		return sha512.New(), exp, nil
+	case "sha1":
+		if len(exp) != 40 {
+			return nil, "", errors.New("checksum SHA-1 debe tener 40 caracteres hexadecimales")
+		}
+		return sha1.New(), exp, nil
+	case "md5":
+		if len(exp) != 32 {
+			return nil, "", errors.New("checksum MD5 debe tener 32 caracteres hexadecimales")
+		}
+		return md5.New(), exp, nil
+	default:
+		return nil, "", fmt.Errorf("algoritmo de checksum no soportado: %s", checksum.Algorithm)
+	}
+}
 
 func isRetryableStatus(code int) bool {
 	return code == http.StatusTooManyRequests || code == http.StatusRequestTimeout || code >= 500
@@ -57,15 +145,13 @@ type Client struct {
 	cache      map[string]cacheEntry
 }
 
-// NewClient constructs a Downloader HTTP client.
+// NewClient constructs a Downloader HTTP client with HTTPS/SSRF redirect protection.
 func NewClient() *Client {
 	return &Client{
 		httpClient: &http.Client{
-			Timeout: 0, // Per-request timeouts handled via context for large JARs
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: 30 * time.Second,
-				IdleConnTimeout:       60 * time.Second,
-			},
+			Timeout:       0, // Per-request timeouts handled via context for large JARs
+			Transport:     safenet.NewSafeTransport(30 * time.Second),
+			CheckRedirect: safenet.CheckRedirect(allowedDownloaderHosts),
 		},
 		cache: make(map[string]cacheEntry),
 	}
@@ -101,6 +187,22 @@ func (c *Client) FetchBytes(ctx context.Context, url string, useCache bool) ([]b
 						delete(c.cache, k)
 					}
 				}
+				for len(c.cache) >= maxCacheEntries {
+					var oldestKey string
+					var oldestTime time.Time
+					first := true
+					for k, v := range c.cache {
+						if first || v.expiresAt.Before(oldestTime) {
+							oldestKey = k
+							oldestTime = v.expiresAt
+							first = false
+						}
+					}
+					if oldestKey == "" {
+						break
+					}
+					delete(c.cache, oldestKey)
+				}
 				c.cache[url] = cacheEntry{
 					data:      data,
 					expiresAt: now.Add(cacheTTL),
@@ -119,6 +221,9 @@ func (c *Client) FetchBytes(ctx context.Context, url string, useCache bool) ([]b
 }
 
 func (c *Client) fetchBytesOnce(ctx context.Context, url string) ([]byte, bool, error) {
+	if _, err := safenet.ValidateHTTPSURL(url, allowedDownloaderHosts); err != nil {
+		return nil, false, err
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -141,9 +246,12 @@ func (c *Client) fetchBytesOnce(ctx context.Context, url string) ([]byte, bool, 
 		return nil, isRetryableStatus(resp.StatusCode), fmt.Errorf("el servidor respondió HTTP %d para %s", resp.StatusCode, url)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
 	if err != nil {
 		return nil, true, fmt.Errorf("error leyendo respuesta de %s: %w", url, err)
+	}
+	if len(data) > maxMetadataBytes {
+		return nil, false, fmt.Errorf("la respuesta de %s supera el límite de 16 MB", url)
 	}
 	return data, false, nil
 }
@@ -173,13 +281,48 @@ type ChecksumSpec struct {
 	Expected  string
 }
 
-// DownloadFile streams url to destPath with progress reporting, cancellation, retries, and optional checksum verification.
+// DownloadFile streams url to destPath with progress reporting, cancellation, retries, and MANDATORY fail-closed checksum verification.
 func (c *Client) DownloadFile(
 	ctx context.Context,
 	url string,
 	destPath string,
 	label string,
 	checksum *ChecksumSpec,
+	onProgress ProgressFn,
+) error {
+	if _, _, err := newChecksumHasher(checksum); err != nil {
+		return err
+	}
+	if _, err := safenet.ValidateHTTPSURL(url, allowedDownloaderHosts); err != nil {
+		return err
+	}
+	return c.downloadFileWithMode(ctx, url, destPath, label, checksum, 0, true, onProgress)
+}
+
+// DownloadFileUnverifiedSize is used ONLY for upstream endpoints that publish no cryptographic hash (e.g. Fabric launcher/MCJars proxy),
+// still enforcing HTTPS host/redirect controls, size cap, timeout, and exact expectedSize when provided.
+func (c *Client) DownloadFileUnverifiedSize(
+	ctx context.Context,
+	url string,
+	destPath string,
+	label string,
+	expectedSize int64,
+	onProgress ProgressFn,
+) error {
+	if _, err := safenet.ValidateHTTPSURL(url, allowedDownloaderHosts); err != nil {
+		return err
+	}
+	return c.downloadFileWithMode(ctx, url, destPath, label, nil, expectedSize, false, onProgress)
+}
+
+func (c *Client) downloadFileWithMode(
+	ctx context.Context,
+	url string,
+	destPath string,
+	label string,
+	checksum *ChecksumSpec,
+	expectedSize int64,
+	requireChecksum bool,
 	onProgress ProgressFn,
 ) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
@@ -202,7 +345,7 @@ func (c *Client) DownloadFile(
 			}
 		}
 
-		retryable, err := c.downloadFileOnce(ctx, url, destPath, label, checksum, onProgress)
+		retryable, err := c.downloadFileOnce(ctx, url, destPath, label, checksum, expectedSize, requireChecksum, onProgress)
 		if err == nil {
 			return nil
 		}
@@ -220,9 +363,28 @@ func (c *Client) downloadFileOnce(
 	destPath string,
 	label string,
 	checksum *ChecksumSpec,
+	expectedSize int64,
+	requireChecksum bool,
 	onProgress ProgressFn,
 ) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if _, err := safenet.ValidateHTTPSURL(url, allowedDownloaderHosts); err != nil {
+		return false, err
+	}
+
+	var hasher hash.Hash
+	var expectedHex string
+	if requireChecksum {
+		var herr error
+		hasher, expectedHex, herr = newChecksumHasher(checksum)
+		if herr != nil {
+			return false, herr
+		}
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return false, err
 	}
@@ -241,29 +403,20 @@ func (c *Client) downloadFileOnce(
 		return isRetryableStatus(resp.StatusCode), fmt.Errorf("error HTTP %d descargando %s", resp.StatusCode, label)
 	}
 
-	tmpPath := destPath + ".part"
-	out, err := os.Create(tmpPath)
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".cd-dl-*.part")
 	if err != nil {
 		return false, fmt.Errorf("error creando archivo temporal: %w", err)
 	}
+	tmpPath := out.Name()
 
 	cleanup := func() {
 		_ = out.Close()
 		_ = os.Remove(tmpPath)
 	}
 
-	var hasher hash.Hash
 	var writer io.Writer = out
-	if checksum != nil && checksum.Expected != "" {
-		switch strings.ToLower(checksum.Algorithm) {
-		case "sha256":
-			hasher = sha256.New()
-		case "sha1":
-			hasher = sha1.New()
-		}
-		if hasher != nil {
-			writer = io.MultiWriter(out, hasher)
-		}
+	if hasher != nil {
+		writer = io.MultiWriter(out, hasher)
 	}
 
 	total := resp.ContentLength
@@ -279,6 +432,10 @@ func (c *Client) downloadFileOnce(
 		}
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			if downloaded+int64(n) > maxDownloadBytes {
+				cleanup()
+				return false, fmt.Errorf("el archivo %s excede el límite máximo permitido (1 GB)", label)
+			}
 			if _, werr := writer.Write(buf[:n]); werr != nil {
 				cleanup()
 				return false, fmt.Errorf("error escribiendo %s: %w", label, werr)
@@ -327,7 +484,12 @@ func (c *Client) downloadFileOnce(
 		return false, err
 	}
 
-	if hasher != nil && checksum != nil && checksum.Expected != "" {
+	if expectedSize > 0 && downloaded != expectedSize {
+		_ = os.Remove(tmpPath)
+		return true, fmt.Errorf("el tamaño descargado de %s no coincide (%d != %d bytes)", label, downloaded, expectedSize)
+	}
+
+	if requireChecksum {
 		if onProgress != nil {
 			onProgress(model.DownloadProgress{
 				Phase:    "verifying",
@@ -336,9 +498,9 @@ func (c *Client) downloadFileOnce(
 			})
 		}
 		got := hex.EncodeToString(hasher.Sum(nil))
-		if !strings.EqualFold(got, checksum.Expected) {
+		if !strings.EqualFold(got, expectedHex) {
 			_ = os.Remove(tmpPath)
-			return true, fmt.Errorf("falló la verificación %s de %s (esperado %s, obtenido %s)", checksum.Algorithm, label, checksum.Expected, got)
+			return true, fmt.Errorf("falló la verificación %s de %s (esperado %s, obtenido %s)", checksum.Algorithm, label, expectedHex, got)
 		}
 	}
 

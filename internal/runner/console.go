@@ -10,11 +10,12 @@ import (
 )
 
 var (
-	ansiOSCRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	ansiCSIRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-	ansiEscRe = regexp.MustCompile(`\x1b[@-Z\\-_]`)
-	joinedRe  = regexp.MustCompile(`(?:\]:?\s+|INFO\]:?\s+)([A-Za-z0-9_]{1,16}) joined the game`)
-	leftRe    = regexp.MustCompile(`(?:\]:?\s+|INFO\]:?\s+)([A-Za-z0-9_]{1,16}) left the game`)
+	ansiOSCRe   = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ansiCSIRe   = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	ansiEscRe   = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+	logHeaderRe = regexp.MustCompile(`^(\[[^\]]+\](?:\s+\[[^\]]+\]){0,2}):\s*(.*)$`)
+	joinedRe    = regexp.MustCompile(`^\[[^\]]+\](?:\s+\[[^\]]+\]){0,2}:\s+([A-Za-z0-9_]{1,16}) joined the game$`)
+	leftRe      = regexp.MustCompile(`^\[[^\]]+\](?:\s+\[[^\]]+\]){0,2}:\s+([A-Za-z0-9_]{1,16}) left the game$`)
 )
 
 // CleanConsoleLine strips ANSI/VT100 escape sequences (CSI, OSC, 2-byte ESC) and non-printable control chars
@@ -111,24 +112,42 @@ func (cb *ConsoleBuffer) Clear() {
 }
 
 // DetectLogLevel classifies a Minecraft log line into info, warn, or error across all server loaders.
+// Structured log lines classify strictly from the server log header (excluding message/chat body) to prevent chat spoofing.
 func DetectLogLevel(line string) string {
-	upper := strings.ToUpper(line)
-	switch {
-	case strings.Contains(upper, "/ERROR]") || strings.Contains(upper, "/FATAL]") ||
-		strings.Contains(upper, " ERROR]") || strings.Contains(upper, " FATAL]") ||
-		strings.Contains(upper, "[ERROR]") || strings.Contains(upper, "EXCEPTION") ||
-		strings.Contains(upper, "CRASH REPORT"):
-		return "error"
-	case strings.Contains(upper, "/WARN]") || strings.Contains(upper, " WARN]") ||
-		strings.Contains(upper, "[WARN]") || strings.Contains(upper, "WARNING"):
-		return "warn"
-	default:
-		return "info"
+	if m := logHeaderRe.FindStringSubmatch(line); m != nil {
+		hdr := strings.ToUpper(m[1])
+		switch {
+		case strings.Contains(hdr, "/ERROR]") || strings.Contains(hdr, "/FATAL]") ||
+			strings.Contains(hdr, " ERROR]") || strings.Contains(hdr, " FATAL]") ||
+			strings.Contains(hdr, "[ERROR]") || strings.Contains(hdr, "[FATAL]"):
+			return "error"
+		case strings.Contains(hdr, "/WARN]") || strings.Contains(hdr, " WARN]") ||
+			strings.Contains(hdr, "[WARN]"):
+			return "warn"
+		default:
+			return "info"
+		}
 	}
+
+	upper := strings.ToUpper(line)
+	if strings.HasPrefix(upper, "JAVA.LANG.") ||
+		strings.HasPrefix(upper, "EXCEPTION IN THREAD") ||
+		strings.HasPrefix(upper, "CAUSED BY:") ||
+		strings.Contains(upper, "---- MINECRAFT CRASH REPORT ----") ||
+		strings.Contains(upper, "UNSUPPORTEDCLASSVERSIONERROR") ||
+		strings.Contains(upper, "OUTOFMEMORYERROR") {
+		return "error"
+	}
+	return "info"
 }
 
-// ParsePlayerEvent detects player join/leave messages in Minecraft server stdout.
+// ParsePlayerEvent detects anchored server-emitted player join/leave messages in stdout (ignoring chat lines).
 func ParsePlayerEvent(line string) (player string, joined bool, ok bool) {
+	if m := logHeaderRe.FindStringSubmatch(line); m != nil {
+		if strings.Contains(strings.ToLower(m[1]), "chat thread") {
+			return "", false, false
+		}
+	}
 	if m := joinedRe.FindStringSubmatch(line); m != nil {
 		return m[1], true, true
 	}
