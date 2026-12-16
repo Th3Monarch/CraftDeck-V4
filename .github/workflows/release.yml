@@ -58,7 +58,7 @@ jobs:
       - name: Generate SHA256 checksum
         shell: pwsh
         run: |
-          $exeName = "CraftDeck V4.0.2.exe"
+          $exeName = "CraftDeck V4.0.3.exe"
           $exePath = Join-Path "build\bin" $exeName
           $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLower()
           "$hash  $exeName" | Out-File -Encoding ascii build\bin\SHA256SUMS.txt
@@ -66,9 +66,9 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CraftDeck-V4.0.2-windows-x64
+          name: CraftDeck-V4.0.3-windows-x64
           path: |
-            build/bin/CraftDeck V4.0.2.exe
+            build/bin/CraftDeck V4.0.3.exe
             build/bin/SHA256SUMS.txt
 
       - name: Remove legacy MinecraftServerManager.exe asset if present
@@ -89,5 +89,5 @@ jobs:
           body_path: RELEASE_NOTES.md
           generate_release_notes: false
           files: |
-            build/bin/CraftDeck V4.0.2.exe
+            build/bin/CraftDeck V4.0.3.exe
             build/bin/SHA256SUMS.txt

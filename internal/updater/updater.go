@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	AppVersion       = "4.0.2"
+	AppVersion       = "4.0.3"
 	githubReleaseAPI = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
 	updateCacheTTL   = 10 * time.Minute
 )

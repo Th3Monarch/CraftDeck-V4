@@ -43,11 +43,11 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 
 ## 📥 Descarga rápida (Windows 10/11)
 
-1. Descarga `CraftDeck V4.0.2.exe` desde la **[Página Oficial de Descargas](https://craftdeck-minecraft.vercel.app/)** o desde **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
+1. Descarga `CraftDeck V4.0.3.exe` desde la **[Página Oficial de Descargas](https://craftdeck-minecraft.vercel.app/)** o desde **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
 2. Ejecútalo directamente (es **100% portable**, no requiere instalador ni Python).
 3. *(Opcional)* Verifica su integridad en PowerShell comparándolo con `SHA256SUMS.txt`:
    ```powershell
-   Get-FileHash ".\CraftDeck V4.0.2.exe" -Algorithm SHA256
+   Get-FileHash ".\CraftDeck V4.0.3.exe" -Algorithm SHA256
    ```
 
 ---
@@ -83,7 +83,7 @@ go test ./...
 # 4. Modo desarrollo (hot reload)
 wails dev
 
-# 5. Compilar ejecutable final (.exe portable en build/bin/CraftDeck V4.0.2.exe)
+# 5. Compilar ejecutable final (.exe portable en build/bin/CraftDeck V4.0.3.exe)
 wails build -clean
 ```
 
@@ -91,7 +91,7 @@ wails build -clean
 
 ## 📦 Publicar una nueva Release (CI/CD automático)
 
-El repositorio incluye un workflow de GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) que corre pruebas, compila `CraftDeck V4.0.2.exe`, genera `SHA256SUMS.txt` y publica la Release automáticamente cuando creas un tag `v*`:
+El repositorio incluye un workflow de GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) que corre pruebas, compila `CraftDeck V4.0.3.exe`, genera `SHA256SUMS.txt` y publica la Release automáticamente cuando creas un tag `v*`:
 
 ```powershell
 git tag v4.0.0

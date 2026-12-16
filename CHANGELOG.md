@@ -2,7 +2,7 @@
 
 Todos los cambios notables de **CraftDeck** se documentan en este archivo.
 
-## [Unreleased] - 2026-12-15
+## [4.0.3] - 2026-12-15
 
 ### Agregado y Mejorado
 - **Diagnósticos de consola y crashes (`internal/diagnostics`)**:
