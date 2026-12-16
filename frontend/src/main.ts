@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Manuel Guia (Th3Monarch) <craftdeckv4@gmail.com>
+//
+// CraftDeck is free software: you can redistribute it and/or modify it under
+// the terms of the GNU General Public License as published by the Free Software
+// Foundation, either version 3 of the License, or (at your option) any later
+// version. See LICENSE and TRADEMARK.md for terms and reserved brand assets.
+
 import './styles/app.css';
 
 import {

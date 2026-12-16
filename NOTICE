@@ -1,0 +1,63 @@
+CraftDeck
+Copyright (C) 2026 Manuel Guia (Th3Monarch) <craftdeckv4@gmail.com>
+Repository: https://github.com/Th3Monarch/CraftDeck-V4
+
+================================================================================
+1. LICENCIA DEL CÓDIGO FUENTE / SOURCE CODE LICENSE (GNU GPLv3)
+================================================================================
+
+El código fuente de CraftDeck está licenciado bajo la Licencia Pública General
+de GNU v3.0 o posterior (GNU GPL-3.0-or-later), cuyo texto íntegro se
+encuentra en el archivo `LICENSE` en la raíz de este repositorio.
+
+De conformidad con las Secciones 7(b) y 7(e) de la GNU GPLv3, se establecen los
+siguientes términos adicionales obligatorios:
+
+  - Toda redistribución, bifurcación (fork) o integración del código fuente o
+    binarios de CraftDeck en otro proyecto, aplicación o launcher DEBE:
+    1. Distribuir la obra derivada o combinada íntegra bajo GNU GPLv3 y ofrecer
+       su código fuente completo correspondiente.
+    2. Conservar intactos este archivo `NOTICE`, el archivo `LICENSE`, los avisos
+       de copyright originales y los créditos visibles a Manuel Guia (Th3Monarch).
+    3. Marcar claramente cualquier modificación realizada y la fecha del cambio.
+
+CraftDeck's source code is licensed under the GNU General Public License v3.0
+or later (GPL-3.0-or-later). See `LICENSE` for the full license text. Pursuant
+to GNU GPLv3 Sections 7(b) and 7(e), any redistribution, fork, or integration
+must keep this `NOTICE` file and all original copyright/author attributions
+intact and distribute the complete derived work under GNU GPLv3.
+
+================================================================================
+2. MARCA Y RECURSOS VISUALES RESERVADOS / RESERVED BRAND & ASSETS
+================================================================================
+
+TODOS LOS DERECHOS RESERVADOS / ALL RIGHTS RESERVED.
+
+La licencia GNU GPLv3 NO cubre ni otorga permisos sobre la marca ni sobre los
+recursos gráficos, audiovisuales o promocionales de CraftDeck. Quedan
+EXPRESAMENTE EXCLUIDOS de GNU GPLv3 y reservados exclusivamente por Manuel Guia:
+
+  - El nombre y marca comercial "CraftDeck" y sus logotipos asociados.
+  - Iconos de aplicación y compilación:
+      * build/appicon.png
+      * build/windows/icon.ico
+  - Iconos personalizados de estilos y motores:
+      * frontend/public/icons/
+  - Fondos de pantalla personalizados (wallpapers):
+      * frontend/public/wallpapers/
+  - Material promocional oficial (flyers, miniaturas, portadas, trailers,
+    locuciones y diseño de marca del sitio web oficial).
+
+El uso, copia o redistribución de estos elementos en proyectos externos sin
+autorización previa por escrito está prohibido. Consulta `TRADEMARK.md` para más
+detalles o escribe a: craftdeckv4@gmail.com
+
+================================================================================
+3. AVISO DE TERCEROS / THIRD-PARTY DISCLAIMER
+================================================================================
+
+CraftDeck NO es un producto oficial de Minecraft, ni está aprobado o asociado
+con Mojang AB o Microsoft. Minecraft, PaperMC, Purpur, Folia, Spigot, Fabric,
+Quilt, Forge, NeoForge, Arclight, Mohist, Modrinth, MCJars, GeyserMC, Floodgate,
+Adoptium, Pinggy, Tailscale, Radmin VPN y Discord pertenecen a sus respectivos
+propietarios.

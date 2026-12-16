@@ -11,8 +11,9 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-Vite%206-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Windows x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Th3Monarch/CraftDeck-V4/releases)
 [![Release](https://img.shields.io/github/v/release/Th3Monarch/CraftDeck-V4?style=flat-square&color=22c55e)](https://github.com/Th3Monarch/CraftDeck-V4/releases)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-[⬇ Descargar desde la Web Oficial](https://craftdeck-minecraft.vercel.app/) · [📦 GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/CraftDeck-V4/issues)
+[⬇ Descargar desde la Web Oficial](https://craftdeck-minecraft.vercel.app/) · [💬 Discord Oficial](https://discord.gg/Mw46Dmacma) · [📦 GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/CraftDeck-V4/issues)
 
 </div>
 
@@ -136,6 +137,8 @@ CraftDeck-V4/
 
 ---
 
-## 📄 Licencia
+## 📄 Licencia y Marca
 
-Proyecto open source mantenido por **[Th3Monarch](https://github.com/Th3Monarch)**.
+- **Código fuente (`GNU GPLv3`):** El código fuente de CraftDeck está licenciado bajo **[GNU General Public License v3.0 o posterior (`GPL-3.0-or-later`)](LICENSE)**. Cualquier *fork*, redistribución o integración dentro de otra aplicación o launcher **debe** conservar los avisos de copyright originales (`Copyright (C) 2026 Manuel Guia — Th3Monarch`) y liberar el código fuente completo de la obra derivada también bajo **GNU GPLv3**.
+- **Marca y recursos visuales (*Todos los derechos reservados*):** El nombre **"CraftDeck"**, sus logotipos (`build/appicon.png`, `build/windows/icon.ico`), iconos personalizados (`frontend/public/icons/`), wallpapers (`frontend/public/wallpapers/`) y material promocional están **excluidos de GPLv3** y protegidos con todos los derechos reservados (consulta [`TRADEMARK.md`](TRADEMARK.md) y [`NOTICE`](NOTICE)).
+- **Permisos o licencias personalizadas:** Si deseas integrar CraftDeck en un proyecto no compatible con GPLv3 o solicitar uso de marca/assets, escribe a **[craftdeckv4@gmail.com](mailto:craftdeckv4@gmail.com)**.
