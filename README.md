@@ -21,7 +21,11 @@
 
 ## ✨ ¿Qué es CraftDeck?
 
-**CraftDeck** es una aplicación de escritorio 100% nativa para Windows escrita en **Go + Wails v2 + TypeScript** que compila en un único binario portable (`~12.8 MB`, sin Python ni dependencias externas).
+**CraftDeck** es una aplicación de escritorio 100% nativa para Windows escrita en **Go + Wails v2 + TypeScript** que compila en un único binario portable (`~15 MB`, sin Python, Node ni Electron pesado).
+
+> [!WARNING]
+> **Estado del proyecto (Fase de pruebas / Beta activa):**
+> CraftDeck todavía se encuentra en **fase de pruebas** y recibe mejoras constantes, por lo que puede presentar errores puntuales o casos borde. Si encuentras algún fallo, repórtalo en nuestro **[Discord oficial](https://discord.gg/Mw46Dmacma)** o abre un **[Issue en GitHub](https://github.com/Th3Monarch/CraftDeck-V4/issues)** para corregirlo rápidamente.
 
 Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de Java o abrir puertos manualmente en el router. Todo se controla desde una interfaz moderna inspirada en **Modrinth App**, **Pterodactyl** y **Crafty Controller**.
 
@@ -38,6 +42,29 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 | **Red sin abrir puertos** | Detección de IP LAN/pública, mapeo automático **UPnP** e integración con túneles **playit.gg** para compartir tu mundo al instante. |
 | **Mundos, Backups y Archivos** | Respaldos ZIP seguros con restauración, icono `server-icon.png` (redimensionado automático a 64×64), reinicio rápido de Nether/End, clonado de instancias y editor integrado de `server.properties`, whitelist, ops y banlists. |
 | **Automatización y Personalización** | Tareas programadas (auto-backup / reinicio), **Webhooks de Discord**, **Bandeja de sistema (System Tray)** nativa de Windows, actualizador en 1 clic, **4 temas visuales** (*Esmeralda*, *Amatista*, *Redstone*, *Claro*) e internacionalización completa **i18n (`ES` / `EN`)**. |
+
+---
+
+## 💻 Plataformas, Consumo Estándar y Requisitos de PC
+
+### Sistemas operativos
+- **Windows 10 / 11 (x64):** **Disponible ahora** en un único ejecutable `.exe` portable (WebView2 nativo).
+- **Linux:** **En desarrollo activo** *(base Go multiplataforma en progreso; aún no hay binario oficial publicado)*.
+
+### Consumo estándar de la app vs. el servidor Minecraft
+| Componente | Peso / Consumo típico | Notas técnicas |
+| :--- | :--- | :--- |
+| **CraftDeck (App)** | **~15 MB** en disco · **~80–180 MB RAM** en reposo · **< 2% CPU** | Binario nativo en **Go + Wails v2 + WebView2** (sin Electron pesado). |
+| **Servidor Minecraft (Java)** | **2 GB – 10 GB+ RAM** *(configurable, mínimo `2048 MB` por defecto)* | La carga real de CPU/RAM depende de tus mundos, chunks, jugadores, plugins y mods, usando Java JRE + preset **Aikar's Flags**. |
+
+### Requisitos recomendados de PC
+> Ten en cuenta si **hosteas y juegas en la misma PC** al elegir tu configuración:
+
+| Escenario | RAM total del PC | RAM asignada al servidor | CPU y almacenamiento recomendados |
+| :--- | :--- | :--- | :--- |
+| **Básico** *(Vanilla / Paper · 2–5 amigos)* | **8 GB RAM** | `2 – 3 GB` | CPU de 4 núcleos · SSD recomendado |
+| **Recomendado** *(Host + Jugar en la misma PC / Plugins / Crossplay Bedrock)* | **16 GB RAM** | `4 – 6 GB` | CPU de 6+ núcleos · SSD |
+| **Pesado** *(Modpacks / Híbridos Arclight o Mohist · 10+ jugadores)* | **32 GB RAM** | `6 – 10 GB` *(Aikar's Flags)* | Buena CPU **mononúcleo (single-core)** · SSD + cable **Ethernet** |
 
 ---
 
