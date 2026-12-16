@@ -96,6 +96,7 @@ export async function mountAddonsTab(
   let installed: model.InstalledAddon[] = [];
   let modsCount = 0;
   let pluginsCount = 0;
+  let hasGeyserInstalled = false;
   let catalog: model.AddonProject[] = [];
   let loadingCatalog = false;
 
@@ -236,6 +237,7 @@ export async function mountAddonsTab(
         ]);
         modsCount = (modsList || []).length;
         pluginsCount = (pluginsList || []).length;
+        hasGeyserInstalled = (pluginsList || []).some((a) => /geyser|floodgate/i.test(a.fileName));
         if (!initialSearch && modsCount === 0 && pluginsCount > 0) {
           activeKind = 'plugins';
         }
@@ -243,6 +245,9 @@ export async function mountAddonsTab(
         updateHybridBar();
       } else {
         installed = (await ListInstalledAddons(inst.id, activeKind)) || [];
+        if (activeKind === 'plugins') {
+          hasGeyserInstalled = installed.some((a) => /geyser|floodgate/i.test(a.fileName));
+        }
         if (caps.isHybrid) {
           if (activeKind === 'plugins') {
             pluginsCount = installed.length;
@@ -293,6 +298,16 @@ export async function mountAddonsTab(
 
     const kindLabel = getKindLabel();
     const targetLoader = getTargetLoaderDisplay();
+    const hasGeyserVisible = hasGeyserInstalled || installed.some((a) => /geyser|floodgate/i.test(a.fileName));
+    if (caps.supportsGeyser && hasGeyserVisible) {
+      bodyWrap.appendChild(
+        el(
+          'div',
+          { className: 'alert alert-warn' },
+          el('span', {}, t('addons.geyserNotice', { version: inst.mcVersion || 'Minecraft' })),
+        ),
+      );
+    }
 
     if (subView === 'installed') {
       const box = el('div', { className: 'list-box' });

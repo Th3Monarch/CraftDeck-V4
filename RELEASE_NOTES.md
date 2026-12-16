@@ -65,6 +65,19 @@ Se corrigieron las **30 vulnerabilidades confirmadas** y las **6 primitivas rela
 
 ---
 
+## 🔔 Avisos de Compatibilidad, Bedrock VPN y Licencia GNU GPLv3 (Patch Log — 2026-12-15)
+
+- **Diagnóstico inteligente en consola (`internal/diagnostics`)**:
+  - Detección automática de incompatibilidad de **GeyserMC / Floodgate** (`geyser_floodgate_incompatible`) en versiones alfa o recién salidas (ej. Paper `26.4-alpha`), indicando la recomendación de usar una versión estable compatible (`26.3` o `1.21.x`).
+  - Detección de fallos de API/carga en **plugins de terceros** (`plugin_version_incompatible`, sin duplicar Geyser/Floodgate), errores de **mods / Mixin** (`mod_incompatible`) y aviso específico al ejecutar un **build alfa / experimental** (`alpha_server_build`).
+- **Avisos preventivos en UI y guía Bedrock VPN**:
+  - Etiqueta `(Experimental)` y alerta en el asistente de creación (`wizard.ts`) al seleccionar versiones snapshot o builds experimentales.
+  - Aviso de **Bedrock Crossplay** en Mods/Plugins (`addonsTab.ts`) recordando el puerto UDP `19132`, Firewall y compatibilidad de versiones estables.
+  - Chip copiable `Bedrock: <ip> · Puerto 19132` en **Tailscale** y **Radmin VPN** (`networkAutoTab.ts`) que copia la IP limpia para Bedrock y muestra sugerencia contextual de Geyser, con **768 claves i18n (`ES` / `EN`)** sincronizadas.
+- **Licencia GNU GPLv3 y Marca Reservada (`LICENSE`, `NOTICE`, `TRADEMARK.md`)**: código fuente licenciado bajo **GNU GPLv3** con reserva expresa del nombre CraftDeck, logotipos, iconos, wallpapers y material promocional.
+
+---
+
 ## 📦 Descarga y Verificación
 
 1. Descarga **`CraftDeck V4.0.2.exe`** desde los *Assets* de este release.

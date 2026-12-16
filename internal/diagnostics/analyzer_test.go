@@ -59,3 +59,65 @@ func TestAnalyzeIgnoresPlayerChatAndBoundsCrashReport(t *testing.T) {
 		t.Fatalf("expected crash report truncated at 6000 bytes, got %d", len(txt))
 	}
 }
+
+func TestAnalyzeDetectsGeyserFloodgateAndAlphaIncompatibility(t *testing.T) {
+	lines := []model.ConsoleLine{
+		{Level: "error", Text: "[21:14:07 ERROR]: Error occurred while enabling floodgate v2.2.5-SNAPSHOT (b141-81b65cc) (Is it up to date?)"},
+		{Level: "error", Text: "\tat org.bukkit.plugin.java.JavaPlugin.setEnabled(JavaPlugin.java:280) ~[paper-api-26.4.build.70-alpha.jar:?]"},
+		{Level: "error", Text: "Caused by: java.lang.NullPointerException: startClientVerification cannot be null"},
+		{Level: "error", Text: "[21:14:08 ERROR]: Error occurred while enabling Geyser-Spigot v2.12.2-SNAPSHOT (Is it up to date?)"},
+		{Level: "error", Text: "Caused by: java.lang.ClassNotFoundException: net.minecraft.commands.synchronization.ArgumentTypeInfos"},
+	}
+
+	issues := Analyze(lines, "26.4", "")
+	found := make(map[string]model.DiagnosticIssue, len(issues))
+	for _, is := range issues {
+		found[is.ID] = is
+	}
+
+	if _, ok := found["geyser_floodgate_incompatible"]; !ok {
+		t.Fatalf("expected geyser_floodgate_incompatible issue, got %+v", issues)
+	}
+	if !strings.Contains(found["geyser_floodgate_incompatible"].Title, "26.4") {
+		t.Fatalf("expected MC version in geyser_floodgate_incompatible title, got %q", found["geyser_floodgate_incompatible"].Title)
+	}
+	if _, ok := found["alpha_server_build"]; !ok {
+		t.Fatalf("expected alpha_server_build warning, got %+v", issues)
+	}
+	if _, dup := found["plugin_version_incompatible"]; dup {
+		t.Fatalf("did not expect duplicate plugin_version_incompatible for geyser/floodgate, got %+v", issues)
+	}
+}
+
+func TestAnalyzeDetectsThirdPartyPluginAndModIncompatibility(t *testing.T) {
+	lines := []model.ConsoleLine{
+		{Level: "error", Text: "[18:00:01 ERROR]: Error occurred while enabling WorldEdit v7.3.0 (Is it up to date?)"},
+		{Level: "error", Text: "[18:00:02 ERROR]: Incompatible mods found! Mod loading has failed due to MixinApplyError"},
+	}
+
+	issues := Analyze(lines, "1.21.4", "")
+	found := make(map[string]model.DiagnosticIssue, len(issues))
+	for _, is := range issues {
+		found[is.ID] = is
+	}
+
+	plug, ok := found["plugin_version_incompatible"]
+	if !ok {
+		t.Fatalf("expected plugin_version_incompatible issue, got %+v", issues)
+	}
+	if !strings.Contains(plug.Title, "WorldEdit") {
+		t.Fatalf("expected WorldEdit in plugin title, got %q", plug.Title)
+	}
+	if _, ok := found["mod_incompatible"]; !ok {
+		t.Fatalf("expected mod_incompatible issue, got %+v", issues)
+	}
+
+	// Verify player chat lines cannot spoof Geyser or plugin compatibility diagnostics
+	spoof := []model.ConsoleLine{
+		{Level: "info", Text: "[18:00:03] [Server thread/INFO]: <Evil> Error occurred while enabling floodgate v2.2.5 -alpha.jar"},
+		{Level: "info", Text: "[18:00:04] [Async Chat Thread - #0/INFO]: <Evil> Incompatible mods found! MixinApplyError"},
+	}
+	if got := Analyze(spoof, "26.4", ""); len(got) != 0 {
+		t.Fatalf("expected 0 issues from spoofed chat lines, got %+v", got)
+	}
+}

@@ -4,6 +4,17 @@ Todos los cambios notables de **CraftDeck** se documentan en este archivo.
 
 ## [Unreleased] - 2026-12-15
 
+### Agregado y Mejorado
+- **Diagnósticos de consola y crashes (`internal/diagnostics`)**:
+  - `geyser_floodgate_incompatible`: detecta fallos al inicializar GeyserMC / Floodgate (`startClientVerification cannot be null`, `ClassNotFoundException` / `NoSuchMethodError` / `NoSuchFieldError` en `org.geysermc.`) y recomienda usar una versión estable compatible (ej. `26.3` o `1.21.x`) o gestionar plugins.
+  - `plugin_version_incompatible` y `mod_incompatible`: detecta errores de versión/API en plugins de terceros (sin duplicar Geyser/Floodgate) y conflictos de mods/Mixin.
+  - `alpha_server_build`: advierte cuando el servidor corre un build alfa o experimental (`-alpha.jar`, `experimental build`).
+- **Avisos en asistente, Mods/Plugins y Red VPN**:
+  - Etiqueta `(Experimental)` en builds de canal no estable y alerta en el asistente de creación (`wizard.ts`) al elegir versiones `snapshot` o builds experimentales.
+  - Banner preventivo en `addonsTab.ts` sobre el puerto UDP `19132`, Firewall en la pestaña Red y compatibilidad de GeyserMC/Floodgate con versiones estables.
+  - Chip mejorado `Bedrock: <ip> · Puerto 19132` en tarjetas de **Tailscale** y **Radmin VPN** (`networkAutoTab.ts`) que copia la IP limpia e indica el campo de puerto, más sugerencia contextual para instalar Geyser cuando aplica; traducciones ES/EN actualizadas (`768` claves i18n sincronizadas).
+- **Licencia y Reserva de Marca**: adopción de **GNU GPLv3** (`LICENSE`), atribuciones bajo Secciones 7(b)/7(e) (`NOTICE`) y política de reserva de marca, logotipos, iconos, wallpapers y material promocional (`TRADEMARK.md`).
+
 ### Seguridad
 - **Validación HTTPS y anti-SSRF compartida (`internal/safenet`)**: validación estricta `https://`, allowlist de dominios oficiales, bloqueo de IPs privadas/loopback/link-local en resolución DNS y verificación de `CheckRedirect` en descargadores, Java portable, Modrinth, Mojang y playit.
 - **Backups (`internal/backup`)**: `Restore` restringido exclusivamente a carpetas de mundo válidas (bloqueo de archivos raíz, JARs/ejecutables, `BACKUPS/` case-insensitive, symlinks y zip-bombs de 50,000 entradas / 512 MB / 4 GB); `Create` y `detectWorldDirs` omiten symlinks y validan `level-name` contra path traversal.

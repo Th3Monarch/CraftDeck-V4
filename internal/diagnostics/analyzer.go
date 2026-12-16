@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	classFileVerRe   = regexp.MustCompile(`class file version (\d+)\.0`)
-	missingModRe     = regexp.MustCompile(`(?i)(?:requires|missing(?: or unsupported)?(?: mandatory)? dependenc(?:y|ies)?:?\s*)([a-z0-9_-]{2,32})`)
-	playerChatLineRe = regexp.MustCompile(`(?i)^\[[^\]]+\](?:\s+\[[^\]]+\]){0,2}:\s+(?:\[Not Secure\]\s+)?<[^>]+>\s+`)
+	classFileVerRe    = regexp.MustCompile(`class file version (\d+)\.0`)
+	missingModRe      = regexp.MustCompile(`(?i)(?:requires|missing(?: or unsupported)?(?: mandatory)? dependenc(?:y|ies)?:?\s*)([a-z0-9_-]{2,32})`)
+	playerChatLineRe  = regexp.MustCompile(`(?i)^\[[^\]]+\](?:\s+\[[^\]]+\]){0,2}:\s+(?:\[Not Secure\]\s+)?<[^>]+>\s+`)
+	pluginEnableErrRe = regexp.MustCompile(`(?i)error occurred while enabling ([a-z0-9_.-]+)`)
 )
 
 type diagCandidate struct {
@@ -68,6 +69,18 @@ func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.Dia
 			}
 		}
 	}
+
+	var (
+		hasAlphaServer     bool
+		alphaSourceLine    string
+		hasGeyserErr       bool
+		geyserSourceLine   string
+		hasOtherPluginErr  bool
+		otherPluginName    string
+		otherPluginSrcLine string
+		hasModErr          bool
+		modSourceLine      string
+	)
 
 	for _, cand := range candidates {
 		text := cand.text
@@ -152,6 +165,113 @@ func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.Dia
 				SourceLine:  trimLine(text),
 			})
 		}
+
+		if strings.Contains(lower, "-alpha.jar") ||
+			strings.Contains(lower, "experimental build") ||
+			strings.Contains(lower, "you are running an experimental") {
+			if !hasAlphaServer {
+				hasAlphaServer = true
+				alphaSourceLine = trimLine(text)
+			}
+		}
+
+		isGeyserLine := strings.Contains(lower, "error occurred while enabling floodgate") ||
+			strings.Contains(lower, "error occurred while enabling geyser") ||
+			strings.Contains(lower, "startclientverification cannot be null") ||
+			(strings.Contains(lower, "org.geysermc.") &&
+				(strings.Contains(lower, "classnotfoundexception") ||
+					strings.Contains(lower, "nosuchmethoderror") ||
+					strings.Contains(lower, "nosuchfielderror") ||
+					strings.Contains(lower, "exceptionininitializererror")))
+		if isGeyserLine {
+			if !hasGeyserErr {
+				hasGeyserErr = true
+				geyserSourceLine = trimLine(text)
+			}
+		} else {
+			if m := pluginEnableErrRe.FindStringSubmatch(text); m != nil {
+				plugName := strings.TrimSpace(m[1])
+				plugLower := strings.ToLower(plugName)
+				if !strings.HasPrefix(plugLower, "geyser") && !strings.HasPrefix(plugLower, "floodgate") {
+					if !hasOtherPluginErr {
+						hasOtherPluginErr = true
+						otherPluginName = plugName
+						otherPluginSrcLine = trimLine(text)
+					}
+				}
+			} else if strings.Contains(lower, "unsupported api version") || strings.Contains(lower, "could not load 'plugins/") {
+				if !hasOtherPluginErr {
+					hasOtherPluginErr = true
+					otherPluginSrcLine = trimLine(text)
+				}
+			}
+		}
+
+		if strings.Contains(lower, "incompatible mods found") ||
+			strings.Contains(lower, "mod loading has failed") ||
+			strings.Contains(lower, "fml.modloading.modloadingexception") ||
+			strings.Contains(lower, "mixinapplyerror") ||
+			strings.Contains(lower, "mixin.transformer.throwables") {
+			if !hasModErr {
+				hasModErr = true
+				modSourceLine = trimLine(text)
+			}
+		}
+	}
+
+	if hasGeyserErr {
+		title := "GeyserMC / Floodgate incompatible con esta versión"
+		if strings.TrimSpace(mcVersion) != "" {
+			title = fmt.Sprintf("GeyserMC / Floodgate incompatible con Minecraft %s", strings.TrimSpace(mcVersion))
+		}
+		add(model.DiagnosticIssue{
+			ID:          "geyser_floodgate_incompatible",
+			Severity:    "error",
+			Title:       title,
+			Explanation: "La versión actual de GeyserMC / Floodgate aún no soporta esta versión de Minecraft o Paper (algo común en builds alfa o recién lanzados), por lo que el Crossplay Bedrock (puerto UDP 19132) quedó desactivado. Usa la versión estable anterior (ej. Paper 26.3 o 1.21.x), o actualiza/desactiva Geyser y Floodgate hasta que publiquen soporte.",
+			ActionType:  "open_addons",
+			ActionLabel: "Gestionar plugins",
+			SourceLine:  geyserSourceLine,
+		})
+	}
+
+	if hasOtherPluginErr {
+		title := "Un plugin falló al iniciar por incompatibilidad"
+		if otherPluginName != "" {
+			title = fmt.Sprintf("Plugin incompatible con esta versión (%s)", otherPluginName)
+		}
+		add(model.DiagnosticIssue{
+			ID:          "plugin_version_incompatible",
+			Severity:    "error",
+			Title:       title,
+			Explanation: "Este plugin falló al inicializarse en la versión actual del servidor (probablemente fue compilado para otra API de Minecraft/Paper o no funciona en un build alfa). Actualízalo o desactívalo en Mods / Plugins, o cambia el servidor a una versión estable.",
+			ActionType:  "open_addons",
+			ActionLabel: "Abrir Mods / Plugins",
+			SourceLine:  otherPluginSrcLine,
+		})
+	}
+
+	if hasModErr {
+		add(model.DiagnosticIssue{
+			ID:          "mod_incompatible",
+			Severity:    "error",
+			Title:       "Error de compatibilidad entre mods",
+			Explanation: "Uno o más mods tienen conflicto con la versión de Minecraft/loader o entre sí (error de Mixin o carga de mod). Revisa o desactiva los mods agregados recientemente en Mods / Plugins.",
+			ActionType:  "open_addons",
+			ActionLabel: "Abrir Mods / Plugins",
+			SourceLine:  modSourceLine,
+		})
+	}
+
+	if hasAlphaServer {
+		add(model.DiagnosticIssue{
+			ID:          "alpha_server_build",
+			Severity:    "warn",
+			Title:       "Servidor en build alfa / experimental",
+			Explanation: "Los builds alfa o experimentales modifican clases internas del servidor y suelen romper plugins como GeyserMC, Floodgate u otros complementos dependientes de NMS. Usa la versión estable anterior para compatibilidad completa.",
+			ActionType:  "none",
+			SourceLine:  alphaSourceLine,
+		})
 	}
 
 	return issues

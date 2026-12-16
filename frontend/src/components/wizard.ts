@@ -505,8 +505,14 @@ export function openCreateWizard(
     renderVersionItems(verList);
     nodes.push(el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.versionLabel')), verList));
 
+    const isExperimentalChannel = (ch?: string): boolean => {
+      const low = (ch || '').trim().toLowerCase();
+      return low !== '' && low !== 'stable' && low !== 'default' && low !== 'latest';
+    };
+
+    const visibleBuilds = state.type !== 'vanilla' ? getVisibleBuilds() : [];
+
     if (state.type !== 'vanilla') {
-      const visibleBuilds = getVisibleBuilds();
       const buildSelect = el('select', { className: 'select', disabled: state.loadingBuilds || visibleBuilds.length === 0 }) as HTMLSelectElement;
       if (state.loadingBuilds) {
         buildSelect.appendChild(el('option', { value: '' }, t('wizard.loadingBuilds')));
@@ -518,20 +524,37 @@ export function openCreateWizard(
         buildSelect.appendChild(el('option', { value: '' }, emptyText));
       } else {
         for (const b of visibleBuilds) {
+          const baseLbl = isExperimentalChannel(b.channel) ? `${b.label}${t('wizard.experimentalSuffix')}` : b.label;
           buildSelect.appendChild(
             el(
               'option',
               { value: b.id, selected: b.id === state.selectedBuild },
-              b.recommended ? t('wizard.recommendedSuffix', { label: b.label }) : b.label,
+              b.recommended ? t('wizard.recommendedSuffix', { label: baseLbl }) : baseLbl,
             ),
           );
         }
       }
       buildSelect.addEventListener('change', () => {
         state.selectedBuild = buildSelect.value;
+        render();
       });
       const labelTitle = state.type === 'fabric' ? t('wizard.fabricLoaderLabel') : t('wizard.buildLabel');
       nodes.push(el('div', { className: 'field' }, el('label', { className: 'field-label' }, labelTitle), buildSelect));
+    }
+
+    const selectedVerObj = state.versions.find((v) => v.id === state.selectedVersion);
+    const selectedBuildObj = visibleBuilds.find((b) => b.id === state.selectedBuild);
+    if (
+      (selectedVerObj && selectedVerObj.type !== 'release') ||
+      (selectedBuildObj && isExperimentalChannel(selectedBuildObj.channel))
+    ) {
+      nodes.push(
+        el(
+          'div',
+          { className: 'alert alert-warn' },
+          el('span', {}, t('wizard.experimentalBuildWarn', { version: state.selectedVersion })),
+        ),
+      );
     }
 
     if (state.javaCheck) {

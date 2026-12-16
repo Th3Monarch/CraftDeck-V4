@@ -21,7 +21,7 @@ import {
 } from '../../wailsjs/go/main/App';
 import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
-import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta } from '../utils/dom';
+import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta, supportsGeyserCrossplay } from '../utils/dom';
 import { icon } from '../utils/icons';
 import { createColorPicker } from './colorPicker';
 import { showToast } from './toast';
@@ -249,10 +249,21 @@ export async function mountNetworkAutoTab(
     const { tailscale: ts, radmin: rv, firewall: fw, wingetAvailable } = vpnOverview;
     const grid = el('div', { className: 'vpn-grid' });
 
+    const makeBedrockChip = (ip: string, port: number) => {
+      const chip = el('button', { type: 'button', className: 'addr-chip' }, icon('copy', 12), t('network.bedrockChipLabel', { ip, port }));
+      chip.addEventListener('click', async () => {
+        await copyToClipboard(ip);
+        showToast(t('network.bedrockCopiedToast', { ip, port }), 'success', 2600);
+      });
+      return chip;
+    };
+
     // ── Tailscale Card ──
     const tsBadge = vpnStateBadge(ts);
     const tsActions = el('div', { className: 'vpn-actions-row' });
     const tsAddrs = el('div', { className: 'vpn-addr-list' });
+    const geyserEligible = supportsGeyserCrossplay(inst.type);
+    const bedrockPortNum = netInfo.bedrockPort || 19132;
 
     if (ts.connected && ts.ip) {
       tsAddrs.appendChild(makeSmallCopyChip('Java: ', ts.javaAddress));
@@ -260,7 +271,7 @@ export async function mountNetworkAutoTab(
         tsAddrs.appendChild(makeSmallCopyChip('MagicDNS: ', ts.magicDnsAddress));
       }
       if (ts.bedrockAddress) {
-        tsAddrs.appendChild(makeSmallCopyChip('Bedrock UDP: ', ts.bedrockAddress));
+        tsAddrs.appendChild(makeBedrockChip(ts.ip, bedrockPortNum));
       }
       tsAddrs.appendChild(
         el(
@@ -405,6 +416,9 @@ export async function mountNetworkAutoTab(
       el('span', { className: 'badge badge-neutral vpn-card-tag' }, t('network.tsTag')),
       el('p', { className: 'vpn-card-desc' }, t('network.tsDesc')),
       ts.connected ? tsAddrs : null,
+      ts.connected && ts.ip && !ts.bedrockAddress && geyserEligible
+        ? el('p', { className: 'field-hint', style: 'margin:0;' }, t('network.bedrockHintInstallGeyser', { ip: ts.ip, port: bedrockPortNum }))
+        : null,
       tsActions,
       peersBox,
     );
@@ -417,7 +431,7 @@ export async function mountNetworkAutoTab(
     if (rv.connected && rv.ip) {
       rvAddrs.appendChild(makeSmallCopyChip('Java: ', rv.javaAddress));
       if (rv.bedrockAddress) {
-        rvAddrs.appendChild(makeSmallCopyChip('Bedrock UDP: ', rv.bedrockAddress));
+        rvAddrs.appendChild(makeBedrockChip(rv.ip, bedrockPortNum));
       }
       rvAddrs.appendChild(
         el(
@@ -498,6 +512,9 @@ export async function mountNetworkAutoTab(
       el('span', { className: 'badge badge-neutral vpn-card-tag' }, t('network.radminTag')),
       el('p', { className: 'vpn-card-desc' }, t('network.radminDesc')),
       rv.connected ? rvAddrs : null,
+      rv.connected && rv.ip && !rv.bedrockAddress && geyserEligible
+        ? el('p', { className: 'field-hint', style: 'margin:0;' }, t('network.bedrockHintInstallGeyser', { ip: rv.ip, port: bedrockPortNum }))
+        : null,
       rvActions,
     );
 
