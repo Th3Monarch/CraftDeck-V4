@@ -216,3 +216,127 @@ export function errorMessage(err: unknown): string {
   }
   return t('common.unexpectedError');
 }
+
+export function safeRemoteIconUrl(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' ? u.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+export function safeExternalUrl(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+export interface LiveSearchOptions {
+  value: string;
+  placeholder: string;
+  clearTitle: string;
+  searchLabel: string;
+  searchIcon: Node;
+  debounceMs?: number;
+  onValueChange: (val: string) => void;
+  onSearch: (trimmedQuery: string) => void;
+}
+
+export interface LiveSearchControls {
+  row: HTMLElement;
+  input: HTMLInputElement;
+  clearBtn: HTMLButtonElement;
+  searchBtn: HTMLButtonElement;
+  setBusy: (busy: boolean) => void;
+  cancelDebounce: () => void;
+}
+
+export function createLiveSearchControls(opts: LiveSearchOptions): LiveSearchControls {
+  let timer: number | null = null;
+  const delay = opts.debounceMs ?? 350;
+
+  const cancelDebounce = () => {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const input = el('input', {
+    type: 'text',
+    className: 'input',
+    value: opts.value,
+    placeholder: opts.placeholder,
+  }) as HTMLInputElement;
+
+  const clearBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-ghost btn-sm',
+      title: opts.clearTitle,
+      hidden: !opts.value.trim(),
+    },
+    '×',
+  ) as HTMLButtonElement;
+
+  const searchBtn = el(
+    'button',
+    { type: 'button', className: 'btn btn-primary btn-sm' },
+    opts.searchIcon,
+    opts.searchLabel,
+  ) as HTMLButtonElement;
+
+  const triggerImmediate = () => {
+    cancelDebounce();
+    opts.onSearch(input.value.trim());
+  };
+
+  input.addEventListener('input', () => {
+    const val = input.value;
+    opts.onValueChange(val);
+    clearBtn.hidden = !val.trim();
+    cancelDebounce();
+    timer = window.setTimeout(() => {
+      timer = null;
+      opts.onSearch(input.value.trim());
+    }, delay);
+  });
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      triggerImmediate();
+    }
+  });
+
+  clearBtn.addEventListener('click', () => {
+    cancelDebounce();
+    input.value = '';
+    opts.onValueChange('');
+    clearBtn.hidden = true;
+    input.focus();
+    opts.onSearch('');
+  });
+
+  searchBtn.addEventListener('click', triggerImmediate);
+
+  const row = el('div', { className: 'input-row' }, input, clearBtn, searchBtn);
+
+  return {
+    row,
+    input,
+    clearBtn,
+    searchBtn,
+    setBusy: (busy: boolean) => {
+      searchBtn.disabled = busy;
+    },
+    cancelDebounce,
+  };
+}

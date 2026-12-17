@@ -26,12 +26,14 @@ import (
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"minecraft-server-manager/internal/backup"
+	"minecraft-server-manager/internal/curseforge"
 	"minecraft-server-manager/internal/diagnostics"
 	"minecraft-server-manager/internal/downloader"
 	"minecraft-server-manager/internal/files"
 	"minecraft-server-manager/internal/java"
 	"minecraft-server-manager/internal/media"
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/modpacks"
 	"minecraft-server-manager/internal/modrinth"
 	"minecraft-server-manager/internal/network"
 	"minecraft-server-manager/internal/runner"
@@ -51,6 +53,8 @@ type App struct {
 	media      *media.Store
 	downloader *downloader.Service
 	modrinth   *modrinth.Service
+	curseforge *curseforge.Service
+	modpacks   *modpacks.Service
 	network    *network.Manager
 	runner     *runner.Manager
 	scheduler  *scheduler.Service
@@ -106,12 +110,17 @@ func NewApp() *App {
 	}
 	mediaStore := media.NewStore(mediaDir)
 
+	cfSvc := curseforge.NewService(func() string { return settingsStore.Get().CurseForgeAPIKey })
+	mrSvc := modrinth.NewService()
+	dlSvc := downloader.NewService()
 	a := &App{
 		store:      st,
 		settings:   settingsStore,
 		media:      mediaStore,
-		downloader: downloader.NewService(),
-		modrinth:   modrinth.NewService(),
+		downloader: dlSvc,
+		modrinth:   mrSvc,
+		curseforge: cfSvc,
+		modpacks:   modpacks.NewService(mrSvc, cfSvc, dlSvc),
 	}
 
 	a.network = network.NewManager(func(ts model.TunnelStatus) {
@@ -378,6 +387,49 @@ func (a *App) ImportThemeProfile() (model.AppSettings, error) {
 // CheckAppUpdate checks GitHub Releases for a newer version of CraftDeck.
 func (a *App) CheckAppUpdate() model.AppUpdateInfo {
 	return updater.CheckAppUpdate(a.ctx)
+}
+
+// InstallAppUpdate verifies SHA-256 and launches the NSIS updater silently, then exits CraftDeck cleanly.
+func (a *App) InstallAppUpdate() error {
+	done, err := a.beginOp("app:update", "ya hay una actualización de CraftDeck en curso")
+	if err != nil {
+		return err
+	}
+	defer done()
+
+	if a.runner.HasRunningServers() {
+		return errors.New("detén tus servidores activos antes de actualizar CraftDeck")
+	}
+
+	info := updater.CheckAppUpdate(a.ctx)
+	if !info.HasUpdate {
+		return errors.New("CraftDeck ya está en la versión más reciente")
+	}
+	if !info.CanAutoUpdate {
+		return errors.New("actualización automática disponible solo cuando instalas CraftDeck con el instalador NSIS")
+	}
+
+	emit := func(p model.DownloadProgress) {
+		if a.ctx != nil {
+			wailsRuntime.EventsEmit(a.ctx, "app:update-progress", p)
+		}
+	}
+	installerPath, err := updater.DownloadVerifiedAppInstaller(a.ctx, info, emit)
+	if err != nil {
+		return err
+	}
+	if err := updater.LaunchNSISUpdate(installerPath); err != nil {
+		return fmt.Errorf("no se pudo iniciar el instalador: %w", err)
+	}
+
+	a.forceQuit.Store(true)
+	go func() {
+		time.Sleep(350 * time.Millisecond)
+		if a.ctx != nil {
+			wailsRuntime.Quit(a.ctx)
+		}
+	}()
+	return nil
 }
 
 // OpenExternalURL opens an HTTPS URL in the user's default browser.
@@ -791,7 +843,7 @@ func (a *App) AnalyzeServerDiagnostics(serverID string) []model.DiagnosticIssue 
 	return diagnostics.Analyze(lines, inst.MCVersion, inst.Dir)
 }
 
-// ── Modrinth Mods & Plugins ───────────────────────────────
+// ── Modrinth & CurseForge Mods / Plugins ──────────────────
 
 func (a *App) GetAddonCapabilities(serverID string) (model.AddonCapabilities, error) {
 	inst, ok := a.store.Get(serverID)
@@ -802,9 +854,16 @@ func (a *App) GetAddonCapabilities(serverID string) (model.AddonCapabilities, er
 }
 
 func (a *App) SearchAddons(serverID, kind, query string) ([]model.AddonProject, error) {
+	return a.SearchAddonsFrom(serverID, "modrinth", kind, query)
+}
+
+func (a *App) SearchAddonsFrom(serverID, source, kind, query string) ([]model.AddonProject, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return nil, errors.New("servidor no encontrado")
+	}
+	if strings.EqualFold(strings.TrimSpace(source), "curseforge") {
+		return a.curseforge.SearchByKind(a.ctx, inst, kind, query, 24)
 	}
 	return a.modrinth.SearchByKind(a.ctx, inst, kind, query, 24)
 }
@@ -818,7 +877,15 @@ func (a *App) ListInstalledAddons(serverID, kind string) ([]model.InstalledAddon
 }
 
 func (a *App) InstallAddon(serverID, kind, projectID string) (model.AddonInstallResult, error) {
-	done, err := a.beginOp("addon:"+serverID+":"+kind+":"+projectID, "este mod/plugin ya se está instalando")
+	return a.InstallAddonFrom(serverID, "modrinth", kind, projectID)
+}
+
+func (a *App) InstallAddonFrom(serverID, source, kind, projectID string) (model.AddonInstallResult, error) {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "modrinth"
+	}
+	done, err := a.beginOp("addon:"+serverID+":"+src+":"+kind+":"+projectID, "este mod/plugin ya se está instalando")
 	if err != nil {
 		return model.AddonInstallResult{}, err
 	}
@@ -827,6 +894,9 @@ func (a *App) InstallAddon(serverID, kind, projectID string) (model.AddonInstall
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return model.AddonInstallResult{}, errors.New("servidor no encontrado")
+	}
+	if src == "curseforge" {
+		return a.curseforge.InstallByKind(a.ctx, inst, kind, projectID)
 	}
 	return a.modrinth.InstallByKind(a.ctx, inst, kind, projectID)
 }
@@ -871,6 +941,164 @@ func (a *App) ImportLocalAddon(serverID, kind string) (string, error) {
 		return "", err
 	}
 	return modrinth.ImportLocalAddonByKind(inst, kind, picked)
+}
+
+// ── DataPacks & Modpacks ──────────────────────────────────
+
+func (a *App) ListDataPacks(serverID string) ([]model.InstalledAddon, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return nil, errors.New("servidor no encontrado")
+	}
+	return worlds.ListDataPacks(inst.Dir)
+}
+
+func (a *App) ToggleDataPack(serverID, fileName string) (string, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return "", errors.New("servidor no encontrado")
+	}
+	return worlds.ToggleDataPack(inst.Dir, fileName)
+}
+
+func (a *App) DeleteDataPack(serverID, fileName string) error {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return errors.New("servidor no encontrado")
+	}
+	return worlds.DeleteDataPack(inst.Dir, fileName)
+}
+
+func (a *App) ImportLocalDataPack(serverID string) (string, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return "", errors.New("servidor no encontrado")
+	}
+	picked, err := a.BrowseFile("Seleccionar DataPack (.zip)", "Archivos ZIP (*.zip)", "*.zip")
+	if err != nil || picked == "" {
+		return "", err
+	}
+	return worlds.ImportLocalDataPack(inst.Dir, picked)
+}
+
+func (a *App) SearchDataPacksFrom(serverID, source, query string) ([]model.AddonProject, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return nil, errors.New("servidor no encontrado")
+	}
+	if strings.EqualFold(strings.TrimSpace(source), "curseforge") {
+		return a.curseforge.SearchDataPacks(a.ctx, inst.MCVersion, query, 24)
+	}
+	return a.modrinth.SearchDataPacks(a.ctx, inst.MCVersion, query, 24)
+}
+
+func (a *App) InstallDataPackFrom(serverID, source, projectID string) (model.AddonInstallResult, error) {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "modrinth"
+	}
+	done, err := a.beginOp("datapack:"+serverID+":"+src+":"+projectID, "este DataPack ya se está instalando")
+	if err != nil {
+		return model.AddonInstallResult{}, err
+	}
+	defer done()
+
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.AddonInstallResult{}, errors.New("servidor no encontrado")
+	}
+	if src == "curseforge" {
+		return a.curseforge.InstallDataPack(a.ctx, inst, projectID)
+	}
+	return a.modrinth.InstallDataPack(a.ctx, inst, projectID)
+}
+
+func (a *App) PickLocalModpackFile() (string, error) {
+	return a.BrowseFile("Seleccionar Modpack (.mrpack o .zip)", "Modpacks (*.mrpack, *.zip)", "*.mrpack;*.zip")
+}
+
+func (a *App) SearchModpacks(source, query, loader, mcVersion string) ([]model.AddonProject, error) {
+	return a.modpacks.SearchModpacks(a.ctx, source, query, loader, mcVersion, 24)
+}
+
+func (a *App) SearchModpacksPage(source, query, loader, mcVersion string, offset int) (model.ModpackSearchPage, error) {
+	return a.modpacks.SearchModpacksPage(a.ctx, source, query, loader, mcVersion, 24, offset)
+}
+
+func (a *App) InspectLocalModpack(filePath string) (model.ModpackMeta, error) {
+	return a.modpacks.InspectLocal(filePath)
+}
+
+func (a *App) InspectRemoteModpack(source, projectID string) (model.ModpackMeta, error) {
+	return a.modpacks.InspectRemote(a.ctx, source, projectID)
+}
+
+func (a *App) InspectRemoteModpackFor(source, projectID, loader, mcVersion string) (model.ModpackMeta, error) {
+	return a.modpacks.InspectRemoteFor(a.ctx, source, projectID, loader, mcVersion)
+}
+
+func (a *App) CreateServerFromModpack(req model.CreateFromModpackRequest) (model.ModpackInstallResult, error) {
+	a.dlMu.Lock()
+	if a.dlActive {
+		a.dlMu.Unlock()
+		return model.ModpackInstallResult{}, errors.New("ya hay una instalación en curso")
+	}
+	dlCtx, cancel := context.WithCancel(a.ctx)
+	a.dlCancel = cancel
+	a.dlActive = true
+	a.dlMu.Unlock()
+
+	defer func() {
+		cancel()
+		a.dlMu.Lock()
+		a.dlActive = false
+		a.dlCancel = nil
+		a.dlMu.Unlock()
+	}()
+
+	emit := func(p model.DownloadProgress) {
+		if a.ctx != nil {
+			wailsRuntime.EventsEmit(a.ctx, "download:progress", p)
+		}
+	}
+
+	res, err := a.modpacks.CreateServerFromModpack(dlCtx, req, emit)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			emit(model.DownloadProgress{Phase: "canceled", Message: "Instalación cancelada por el usuario.", Progress: 0})
+			return model.ModpackInstallResult{}, errors.New("instalación cancelada")
+		}
+		emit(model.DownloadProgress{Phase: "error", Message: err.Error(), Progress: 0})
+		return model.ModpackInstallResult{}, err
+	}
+
+	if res.Instance != nil {
+		saved, addErr := a.store.Add(*res.Instance)
+		if addErr != nil {
+			return model.ModpackInstallResult{}, addErr
+		}
+		res.Instance = &saved
+	}
+	return res, nil
+}
+
+func (a *App) ApplyModpackToServer(serverID, source, projectID, localPath string) (model.ModpackInstallResult, error) {
+	done, err := a.beginOp("modpack:"+serverID, "ya hay un Modpack instalándose en este servidor")
+	if err != nil {
+		return model.ModpackInstallResult{}, err
+	}
+	defer done()
+
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.ModpackInstallResult{}, errors.New("servidor no encontrado")
+	}
+	emit := func(p model.DownloadProgress) {
+		if a.ctx != nil {
+			wailsRuntime.EventsEmit(a.ctx, "modpack:progress", p)
+		}
+	}
+	return a.modpacks.ApplyToExistingServer(a.ctx, inst, source, projectID, localPath, a.runner.IsRunning(serverID), emit)
 }
 
 // ── Worlds & File Explorer ────────────────────────────────

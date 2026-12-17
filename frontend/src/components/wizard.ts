@@ -3,17 +3,23 @@ import {
   CancelInstall,
   CheckJavaForVersion,
   CreateServer,
+  CreateServerFromModpack,
   DetectJavaInstallations,
   GetBuilds,
   GetVersions,
+  InspectLocalModpack,
+  InspectRemoteModpackFor,
   InstallPortableJava,
+  PickLocalModpackFile,
   RefreshVersionCache,
+  SearchModpacksPage,
 } from '../../wailsjs/go/main/App';
 import { model } from '../../wailsjs/go/models';
 import { EventsOff, EventsOn } from '../../wailsjs/runtime/runtime';
 import { t } from '../i18n';
 import {
   clearChildren,
+  createLiveSearchControls,
   el,
   errorMessage,
   formatBytes,
@@ -21,8 +27,10 @@ import {
   formatSpeed,
   getServerTypeMeta,
   isPluginServerType,
+  safeRemoteIconUrl,
 } from '../utils/dom';
 import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
+import { buildManualModsNotice, buildModpackMetaCard, mergePageProjects } from './modpackModal';
 import { showToast } from './toast';
 
 const LOADER_ORDER = [
@@ -77,9 +85,16 @@ function arclightSubLoaderLabel(sub: ArclightSubLoader): string {
   return 'Forge';
 }
 
+export interface CreateWizardOptions {
+  initialMode?: 'standard' | 'modpack';
+  initialModpackSource?: 'modrinth' | 'curseforge' | 'local';
+  initialModpackQuery?: string;
+}
+
 export function openCreateWizard(
   sysInfo: model.SystemInfo,
   onCreated: (inst: model.ServerInstance) => void,
+  opts?: CreateWizardOptions,
 ): void {
   const backdrop = el('div', { className: 'modal-backdrop' });
 
@@ -110,7 +125,30 @@ export function openCreateWizard(
     loadingBuilds: false,
     installing: false,
     progress: null as DownloadProgressEvent | null,
+    mode: (opts?.initialMode || 'standard') as 'standard' | 'modpack',
+    modpackSource: (opts?.initialModpackSource || 'modrinth') as 'modrinth' | 'curseforge' | 'local',
+    modpackQuery: opts?.initialModpackQuery || '',
+    modpackActiveQuery: '',
+    modpackFilterLoader: '',
+    modpackFilterVersion: '',
+    modpackCatalog: [] as model.AddonProject[],
+    modpackTotal: 0,
+    modpackOffset: 0,
+    modpackHasMore: false,
+    modpackLoadingMore: false,
+    modpackCatalogLoading: false,
+    modpackCatalogError: '',
+    modpackCatalogSeq: 0,
+    modpackInspecting: false,
+    modpackProjectId: '',
+    modpackLocalPath: '',
+    modpackMeta: null as model.ModpackMeta | null,
+    modpackResult: null as model.ModpackInstallResult | null,
   };
+
+  let modpackResultsEl: HTMLElement | null = null;
+  let setModpackSearchBusy: ((busy: boolean) => void) | null = null;
+  let cancelModpackDebounce: (() => void) | null = null;
 
   const modal = el('div', { className: 'modal' });
   const headerTitle = el('h3', {}, t('wizard.title'));
@@ -119,6 +157,8 @@ export function openCreateWizard(
   const footer = el('div', { className: 'modal-footer' });
 
   const cleanup = () => {
+    cancelModpackDebounce?.();
+    cancelModpackDebounce = null;
     EventsOff('download:progress');
     backdrop.remove();
   };
@@ -242,6 +282,217 @@ export function openCreateWizard(
     render();
   }
 
+  async function searchModpackCatalog(query: string, append = false) {
+    if (state.modpackSource === 'local') return;
+    const trimmed = query.trim();
+    const reqOffset = append ? state.modpackOffset : 0;
+    const seq = ++state.modpackCatalogSeq;
+    if (append) {
+      state.modpackLoadingMore = true;
+    } else {
+      state.modpackCatalogLoading = true;
+      state.modpackTotal = 0;
+      state.modpackOffset = 0;
+      state.modpackHasMore = false;
+    }
+    state.modpackCatalogError = '';
+    setModpackSearchBusy?.(true);
+    if (modpackResultsEl && modpackResultsEl.isConnected) {
+      renderModpackResults(modpackResultsEl);
+    } else {
+      render();
+    }
+    try {
+      const page = await SearchModpacksPage(
+        state.modpackSource,
+        trimmed,
+        state.modpackFilterLoader,
+        state.modpackFilterVersion,
+        reqOffset,
+      );
+      if (seq !== state.modpackCatalogSeq) return;
+      const pageItems = page.items || [];
+      state.modpackCatalog = mergePageProjects(state.modpackCatalog, pageItems, append);
+      state.modpackOffset = reqOffset + pageItems.length;
+      state.modpackTotal = Math.max(page.total || 0, state.modpackCatalog.length);
+      state.modpackHasMore = Boolean(page.hasMore);
+      state.modpackActiveQuery = trimmed;
+    } catch (err) {
+      if (seq !== state.modpackCatalogSeq) return;
+      if (!append) {
+        state.modpackCatalog = [];
+        state.modpackTotal = 0;
+        state.modpackHasMore = false;
+        state.modpackCatalogError = errorMessage(err);
+      } else {
+        showToast(errorMessage(err), 'error');
+      }
+      state.modpackActiveQuery = trimmed;
+    } finally {
+      if (seq === state.modpackCatalogSeq) {
+        state.modpackCatalogLoading = false;
+        state.modpackLoadingMore = false;
+        setModpackSearchBusy?.(false);
+        if (modpackResultsEl && modpackResultsEl.isConnected) {
+          renderModpackResults(modpackResultsEl);
+        } else {
+          render();
+        }
+      }
+    }
+  }
+
+  function renderModpackResults(container: HTMLElement) {
+    clearChildren(container);
+    if (state.modpackCatalogLoading) {
+      container.appendChild(el('div', { className: 'empty-box' }, t('modpacks.searching')));
+      return;
+    }
+    if (state.modpackCatalogError) {
+      const retryBtn = el(
+        'button',
+        { type: 'button', className: 'btn btn-primary btn-sm' },
+        icon('refresh', 14),
+        t('common.retry'),
+      );
+      retryBtn.addEventListener('click', () => void searchModpackCatalog(state.modpackQuery));
+      container.appendChild(
+        el(
+          'div',
+          { className: 'empty-box' },
+          el('div', { style: 'margin-bottom:8px;' }, t('modpacks.searchError', { error: state.modpackCatalogError })),
+          retryBtn,
+        ),
+      );
+      return;
+    }
+    if (state.modpackCatalog.length === 0) {
+      container.appendChild(el('div', { className: 'empty-box' }, t('modpacks.noResults')));
+      return;
+    }
+
+    container.appendChild(
+      el(
+        'div',
+        { className: 'modpack-results-status' },
+        state.modpackActiveQuery
+          ? t('modpacks.resultsForCount', {
+              shown: state.modpackCatalog.length,
+              total: state.modpackTotal || state.modpackCatalog.length,
+              query: state.modpackActiveQuery,
+            })
+          : t('modpacks.popularResultsCount', {
+              shown: state.modpackCatalog.length,
+              total: state.modpackTotal || state.modpackCatalog.length,
+            }),
+      ),
+    );
+
+    const list = el('div', { className: 'addon-grid' });
+    for (const proj of state.modpackCatalog) {
+      const safeIcon = safeRemoteIconUrl(proj.iconUrl);
+      const pickBtn = el(
+        'button',
+        { type: 'button', className: 'btn btn-primary btn-sm' },
+        icon('sparkles', 13),
+        t('modpacks.selectPackBtn'),
+      );
+      pickBtn.addEventListener('click', () => void inspectRemoteModpackItem(proj.id));
+      list.appendChild(
+        el(
+          'div',
+          { className: 'addon-card' },
+          safeIcon
+            ? el('img', { className: 'addon-icon', src: safeIcon, alt: proj.title, loading: 'lazy' })
+            : el('div', { className: 'addon-icon', style: 'display:flex;align-items:center;justify-content:center;' }, icon('package', 20)),
+          el(
+            'div',
+            { className: 'addon-body' },
+            el('div', { className: 'addon-title' }, proj.title),
+            el('div', { className: 'addon-card-author' }, `${proj.author || state.modpackSource} · ${formatModpackDownloads(proj.downloads)}`),
+            el('div', { className: 'addon-desc' }, proj.description || ''),
+            el('div', { className: 'addon-foot' }, pickBtn),
+          ),
+        ),
+      );
+    }
+    container.appendChild(list);
+
+    if (state.modpackHasMore) {
+      const moreBtn = el(
+        'button',
+        { type: 'button', className: 'btn btn-ghost btn-sm', disabled: state.modpackLoadingMore },
+        icon('download', 13),
+        state.modpackLoadingMore ? t('modpacks.loadingMoreBtn') : t('modpacks.loadMoreBtn'),
+      );
+      moreBtn.addEventListener('click', () => void searchModpackCatalog(state.modpackActiveQuery, true));
+      container.appendChild(el('div', { className: 'modpack-load-more' }, moreBtn));
+    }
+  }
+
+  async function applyInspectedModpack(meta: model.ModpackMeta) {
+    state.modpackMeta = meta;
+    state.type = meta.serverType || 'fabric';
+    state.selectedVersion = meta.mcVersion || '';
+    state.icon = defaultIconForType(state.type);
+    state.name = meta.name || '';
+    state.dirCustom = false;
+    state.memoryMB = Math.min(6144, sysInfo.recommendedMaxMB || 4096);
+    state.javaCheck = null;
+    if (state.selectedVersion) {
+      try {
+        state.javaCheck = await CheckJavaForVersion(state.selectedVersion, state.javaPath);
+      } catch {
+        state.javaCheck = null;
+      }
+    }
+  }
+
+  async function inspectRemoteModpackItem(projectId: string) {
+    if (state.modpackSource === 'local') return;
+    state.modpackInspecting = true;
+    state.modpackProjectId = projectId;
+    state.modpackLocalPath = '';
+    state.modpackMeta = null;
+    render();
+    try {
+      const meta = await InspectRemoteModpackFor(
+        state.modpackSource,
+        projectId,
+        state.modpackFilterLoader,
+        state.modpackFilterVersion,
+      );
+      await applyInspectedModpack(meta);
+    } catch (err) {
+      showToast(errorMessage(err), 'error', 5000);
+      state.modpackProjectId = '';
+    } finally {
+      state.modpackInspecting = false;
+      render();
+    }
+  }
+
+  async function pickAndInspectLocalModpack() {
+    try {
+      const filePath = await PickLocalModpackFile();
+      if (!filePath) return;
+      state.modpackInspecting = true;
+      state.modpackProjectId = '';
+      state.modpackLocalPath = filePath;
+      state.modpackMeta = null;
+      render();
+      const meta = await InspectLocalModpack(filePath);
+      await applyInspectedModpack(meta);
+    } catch (err) {
+      showToast(errorMessage(err), 'error', 5000);
+      state.modpackLocalPath = '';
+      state.modpackMeta = null;
+    } finally {
+      state.modpackInspecting = false;
+      render();
+    }
+  }
+
   async function startInstallation() {
     if (!state.name.trim()) {
       showToast(t('wizard.errNoName'), 'warn');
@@ -268,6 +519,37 @@ export function openCreateWizard(
     render();
 
     try {
+      if (state.mode === 'modpack') {
+        const req = new model.CreateFromModpackRequest({
+          name: state.name.trim(),
+          dir: state.dir.trim(),
+          icon: state.icon,
+          source: state.modpackSource,
+          projectId: state.modpackProjectId,
+          localFilePath: state.modpackLocalPath,
+          memoryMB: state.memoryMB,
+          port: state.port,
+          onlineMode: state.onlineMode,
+          acceptEula: state.acceptEula,
+          javaPath: state.javaPath,
+        });
+        const res = await CreateServerFromModpack(req);
+        const created = res.instance;
+        if (created) {
+          onCreated(created);
+        }
+        if (res.manualMods && res.manualMods.length > 0) {
+          state.modpackResult = res;
+          state.installing = false;
+          showToast(t('wizard.modpackReadyWithManual', { count: res.manualMods.length }), 'warn', 6000);
+          render();
+          return;
+        }
+        showToast(t('wizard.readyToast', { name: created?.name || state.name.trim() }), 'success');
+        cleanup();
+        return;
+      }
+
       const req = new model.CreateServerRequest({
         name: state.name.trim(),
         icon: state.icon,
@@ -295,12 +577,58 @@ export function openCreateWizard(
     }
   }
 
+  function formatModpackDownloads(n: number): string {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+    return String(n);
+  }
+
+  function renderJavaAlert(): HTMLElement | null {
+    if (!state.javaCheck) return null;
+    const jc = state.javaCheck;
+    const cls = jc.compatible ? 'alert-ok' : jc.selectedPath ? 'alert-warn' : 'alert-err';
+    let installJavaBtn: HTMLElement | null = null;
+    if (!jc.compatible) {
+      const targetMajor = jc.recJava >= 25 ? 25 : jc.recJava >= 21 ? 21 : jc.recJava >= 17 ? 17 : 8;
+      const b = el(
+        'button',
+        { className: 'btn btn-primary btn-sm' },
+        icon('download', 13),
+        t('wizard.installJavaNow', { major: targetMajor }),
+      ) as HTMLButtonElement;
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        b.textContent = t('wizard.installingJava', { major: targetMajor });
+        try {
+          const installed = await InstallPortableJava(targetMajor);
+          await DetectJavaInstallations();
+          state.javaPath = installed.path;
+          state.javaCheck = await CheckJavaForVersion(state.selectedVersion, state.javaPath);
+          showToast(t('wizard.javaInstalledToast', { major: installed.majorVersion }), 'success');
+          render();
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 5000);
+          b.disabled = false;
+          b.textContent = t('wizard.installJavaNow', { major: targetMajor });
+        }
+      });
+      installJavaBtn = b;
+    }
+    return el('div', { className: `alert ${cls}` }, el('span', {}, jc.message), installJavaBtn);
+  }
+
   function renderStepper(): HTMLElement {
-    const steps = [
-      { n: 1, label: t('wizard.step1') },
-      { n: 2, label: t('wizard.step2') },
-      { n: 3, label: t('wizard.step3') },
-    ];
+    const steps =
+      state.mode === 'modpack'
+        ? [
+            { n: 1, label: t('wizard.modeModpack') },
+            { n: 3, label: t('wizard.step3') },
+          ]
+        : [
+            { n: 1, label: t('wizard.step1') },
+            { n: 2, label: t('wizard.step2') },
+            { n: 3, label: t('wizard.step3') },
+          ];
     return el(
       'div',
       { className: 'stepper' },
@@ -347,6 +675,183 @@ export function openCreateWizard(
   }
 
   function renderStep1(): Node[] {
+    const modeBar = el('div', { className: 'filter-group', style: 'margin-bottom:12px;' });
+    const modeOpts: Array<{ id: 'standard' | 'modpack'; label: string }> = [
+      { id: 'standard', label: t('wizard.modeStandard') },
+      { id: 'modpack', label: t('wizard.modeModpack') },
+    ];
+    for (const m of modeOpts) {
+      const btn = el(
+        'button',
+        { type: 'button', className: `filter-pill${state.mode === m.id ? ' active' : ''}` },
+        m.label,
+      );
+      btn.addEventListener('click', () => {
+        if (state.mode === m.id) return;
+        state.mode = m.id;
+        state.javaCheck = null;
+        if (
+          m.id === 'modpack' &&
+          state.modpackSource !== 'local' &&
+          state.modpackCatalog.length === 0 &&
+          !state.modpackCatalogLoading &&
+          !state.modpackCatalogError
+        ) {
+          void searchModpackCatalog(state.modpackQuery);
+          return;
+        }
+        render();
+      });
+      modeBar.appendChild(btn);
+    }
+
+    if (state.mode === 'modpack') {
+      const out: Node[] = [modeBar, el('p', { className: 'modal-text' }, t('wizard.modpackStep1Intro'))];
+
+      const srcBar = el('div', { className: 'filter-group', style: 'margin-bottom:12px;' });
+      const sources: Array<{ id: 'modrinth' | 'curseforge' | 'local'; label: string }> = [
+        { id: 'modrinth', label: 'Modrinth' },
+        { id: 'curseforge', label: 'CurseForge' },
+        { id: 'local', label: t('modpacks.localTab') },
+      ];
+      for (const s of sources) {
+        const b = el(
+          'button',
+          {
+            type: 'button',
+            className: `filter-pill${state.modpackSource === s.id ? ' active' : ''}`,
+            disabled: state.modpackInspecting,
+          },
+          s.label,
+        );
+        b.addEventListener('click', () => {
+          if (state.modpackSource === s.id) return;
+          state.modpackSource = s.id;
+          state.modpackMeta = null;
+          state.modpackProjectId = '';
+          state.modpackLocalPath = '';
+          state.modpackCatalog = [];
+          state.modpackCatalogError = '';
+          render();
+          if (s.id !== 'local') {
+            void searchModpackCatalog(state.modpackQuery);
+          }
+        });
+        srcBar.appendChild(b);
+      }
+      out.push(srcBar);
+
+      if (state.modpackMeta) {
+        const changeBtn = el(
+          'button',
+          { type: 'button', className: 'btn btn-ghost btn-sm' },
+          t('modpacks.changeSelection'),
+        );
+        changeBtn.addEventListener('click', () => {
+          state.modpackMeta = null;
+          state.modpackProjectId = '';
+          state.modpackLocalPath = '';
+          state.javaCheck = null;
+          render();
+        });
+        out.push(
+          el(
+            'div',
+            { className: 'card-header', style: 'margin-bottom:8px;' },
+            el('strong', {}, t('modpacks.selectedLabel')),
+            changeBtn,
+          ),
+          buildModpackMetaCard(state.modpackMeta),
+        );
+        return out;
+      }
+
+      if (state.modpackInspecting) {
+        out.push(el('div', { className: 'empty-box' }, t('modpacks.inspecting')));
+        return out;
+      }
+
+      if (state.modpackSource === 'local') {
+        const pickBtn = el(
+          'button',
+          { type: 'button', className: 'btn btn-primary' },
+          icon('folder', 15),
+          t('modpacks.pickLocalBtn'),
+        );
+        pickBtn.addEventListener('click', () => void pickAndInspectLocalModpack());
+        out.push(
+          el(
+            'div',
+            { className: 'empty-box' },
+            el('p', { style: 'margin-bottom:10px;' }, t('modpacks.localHint')),
+            pickBtn,
+          ),
+        );
+        return out;
+      }
+
+      const loaderSelect = el('select', { className: 'select input-sm' }) as HTMLSelectElement;
+      const loaderOpts: Array<{ id: string; label: string }> = [
+        { id: '', label: t('modpacks.allLoaders') },
+        { id: 'fabric', label: 'Fabric' },
+        { id: 'neoforge', label: 'NeoForge' },
+        { id: 'forge', label: 'Forge' },
+        { id: 'quilt', label: 'Quilt' },
+      ];
+      for (const opt of loaderOpts) {
+        loaderSelect.appendChild(
+          el('option', { value: opt.id, selected: state.modpackFilterLoader === opt.id }, opt.label),
+        );
+      }
+      loaderSelect.addEventListener('change', () => {
+        state.modpackFilterLoader = loaderSelect.value;
+        void searchModpackCatalog(state.modpackQuery, false);
+      });
+
+      const versionSelect = el('select', { className: 'select input-sm' }) as HTMLSelectElement;
+      const mcVerChoices = ['26.4', '26.3', '1.21.11', '1.21.5', '1.21.4', '1.21.1', '1.20.4', '1.20.1', '1.19.2', '1.18.2', '1.16.5', '1.12.2'];
+      versionSelect.appendChild(el('option', { value: '', selected: state.modpackFilterVersion === '' }, t('modpacks.allVersions')));
+      for (const v of mcVerChoices) {
+        versionSelect.appendChild(
+          el('option', { value: v, selected: state.modpackFilterVersion === v }, `MC ${v}`),
+        );
+      }
+      versionSelect.addEventListener('change', () => {
+        state.modpackFilterVersion = versionSelect.value;
+        void searchModpackCatalog(state.modpackQuery, false);
+      });
+
+      const controls = createLiveSearchControls({
+        value: state.modpackQuery,
+        placeholder: t('modpacks.searchPlaceholder', {
+          source: state.modpackSource === 'curseforge' ? 'CurseForge' : 'Modrinth',
+        }),
+        clearTitle: t('modpacks.clearSearch'),
+        searchLabel: t('common.search'),
+        searchIcon: icon('search', 14),
+        onValueChange: (val) => {
+          state.modpackQuery = val;
+        },
+        onSearch: (q) => {
+          void searchModpackCatalog(q, false);
+        },
+      });
+      cancelModpackDebounce = controls.cancelDebounce;
+      setModpackSearchBusy = controls.setBusy;
+      controls.setBusy(state.modpackCatalogLoading || state.modpackLoadingMore);
+      controls.row.style.marginBottom = '10px';
+
+      modpackResultsEl = el('div', { className: 'modpack-results-wrap' });
+      renderModpackResults(modpackResultsEl);
+
+      out.push(
+        el('div', { className: 'modpack-filter-row', style: 'margin-bottom:10px;' }, loaderSelect, versionSelect),
+        controls.row,
+        modpackResultsEl,
+      );
+      return out;
+    }
+
     const grid = el('div', { className: 'loader-grid' });
     for (const key of LOADER_ORDER) {
       const isArclightFabric = key === 'arclight-fabric';
@@ -393,7 +898,7 @@ export function openCreateWizard(
       });
       grid.appendChild(card);
     }
-    const out: Node[] = [el('p', { className: 'modal-text' }, t('wizard.step1Intro'))];
+    const out: Node[] = [modeBar, el('p', { className: 'modal-text' }, t('wizard.step1Intro'))];
     if (state.type === 'arclight') {
       out.push(
         renderArclightVariantBar(() => {
@@ -557,32 +1062,9 @@ export function openCreateWizard(
       );
     }
 
-    if (state.javaCheck) {
-      const jc = state.javaCheck;
-      const cls = jc.compatible ? 'alert-ok' : jc.selectedPath ? 'alert-warn' : 'alert-err';
-      let installJavaBtn: HTMLElement | null = null;
-      if (!jc.compatible) {
-        const targetMajor = jc.recJava >= 25 ? 25 : jc.recJava >= 21 ? 21 : jc.recJava >= 17 ? 17 : 8;
-        const b = el('button', { className: 'btn btn-primary btn-sm' }, icon('download', 13), t('wizard.installJavaNow', { major: targetMajor })) as HTMLButtonElement;
-        b.addEventListener('click', async () => {
-          b.disabled = true;
-          b.textContent = t('wizard.installingJava', { major: targetMajor });
-          try {
-            const installed = await InstallPortableJava(targetMajor);
-            await DetectJavaInstallations();
-            state.javaPath = installed.path;
-            state.javaCheck = await CheckJavaForVersion(state.selectedVersion, state.javaPath);
-            showToast(t('wizard.javaInstalledToast', { major: installed.majorVersion }), 'success');
-            render();
-          } catch (err) {
-            showToast(errorMessage(err), 'error', 5000);
-            b.disabled = false;
-            b.textContent = t('wizard.installJavaNow', { major: targetMajor });
-          }
-        });
-        installJavaBtn = b;
-      }
-      nodes.push(el('div', { className: `alert ${cls}` }, el('span', {}, jc.message), installJavaBtn));
+    const javaAlert = renderJavaAlert();
+    if (javaAlert) {
+      nodes.push(javaAlert);
     }
 
     return nodes;
@@ -591,6 +1073,14 @@ export function openCreateWizard(
   function renderStep3(): Node[] {
     suggestNameAndDir();
     const nodes: Node[] = [];
+
+    if (state.mode === 'modpack' && state.modpackMeta) {
+      nodes.push(buildModpackMetaCard(state.modpackMeta));
+      const javaAlert = renderJavaAlert();
+      if (javaAlert) {
+        nodes.push(javaAlert);
+      }
+    }
 
     const nameInput = el('input', {
       type: 'text',
@@ -766,6 +1256,11 @@ export function openCreateWizard(
   }
 
   function render() {
+    cancelModpackDebounce?.();
+    cancelModpackDebounce = null;
+    modpackResultsEl = null;
+    setModpackSearchBusy = null;
+
     const sameStep = state.lastRenderedStep === state.step;
     const prevScroll = sameStep ? body.scrollTop : 0;
     state.lastRenderedStep = state.step;
@@ -774,21 +1269,56 @@ export function openCreateWizard(
     clearChildren(footer);
     closeBtn.disabled = state.installing;
 
+    if (state.modpackResult) {
+      const summaryText = t('modpacks.applySummaryFiles', {
+        files: state.modpackResult.installedFiles,
+        overrides: state.modpackResult.overridesApplied,
+      });
+      body.appendChild(el('div', { className: 'alert alert-ok' }, el('span', {}, summaryText)));
+      const manualBox = buildManualModsNotice(state.modpackResult.manualMods);
+      if (manualBox) {
+        body.appendChild(manualBox);
+      }
+      const doneBtn = el('button', { className: 'btn btn-primary' }, t('wizard.modpackDoneBtn'));
+      doneBtn.addEventListener('click', cleanup);
+      footer.appendChild(doneBtn);
+      body.scrollTop = 0;
+      return;
+    }
+
     body.appendChild(renderStepper());
     if (state.step === 1) {
       body.append(...renderStep1());
       const cancelBtn = el('button', { className: 'btn btn-ghost' }, t('common.cancel'));
       cancelBtn.addEventListener('click', cleanup);
-      const nextBtn = el('button', { className: 'btn btn-primary' }, t('common.next'));
-      nextBtn.addEventListener('click', () => {
-        state.step = 2;
-        if (state.versions.length === 0) {
-          loadVersions(false);
-        } else {
+
+      if (state.mode === 'modpack') {
+        const meta = state.modpackMeta;
+        const isManualBlocked = Boolean(
+          meta && meta.source === 'curseforge' && meta.manualWarning && !meta.hasServerPack,
+        );
+        const nextBtn = el(
+          'button',
+          { className: 'btn btn-primary', disabled: !meta || isManualBlocked },
+          t('common.next'),
+        );
+        nextBtn.addEventListener('click', () => {
+          state.step = 3;
           render();
-        }
-      });
-      footer.append(cancelBtn, nextBtn);
+        });
+        footer.append(cancelBtn, nextBtn);
+      } else {
+        const nextBtn = el('button', { className: 'btn btn-primary' }, t('common.next'));
+        nextBtn.addEventListener('click', () => {
+          state.step = 2;
+          if (state.versions.length === 0) {
+            loadVersions(false);
+          } else {
+            render();
+          }
+        });
+        footer.append(cancelBtn, nextBtn);
+      }
     } else if (state.step === 2) {
       body.append(...renderStep2());
       const backBtn = el('button', { className: 'btn btn-ghost' }, t('common.back'));
@@ -816,7 +1346,7 @@ export function openCreateWizard(
       } else {
         const backBtn = el('button', { className: 'btn btn-ghost' }, t('common.back'));
         backBtn.addEventListener('click', () => {
-          state.step = 2;
+          state.step = state.mode === 'modpack' ? 1 : 2;
           render();
         });
         const installBtn = el('button', { className: 'btn btn-primary' }, icon('sparkles', 14), t('wizard.installBtn'));
@@ -836,4 +1366,7 @@ export function openCreateWizard(
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
   render();
+  if (state.mode === 'modpack' && state.modpackSource !== 'local') {
+    void searchModpackCatalog(state.modpackQuery);
+  }
 }

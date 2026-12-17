@@ -1,9 +1,11 @@
+import { InstallAppUpdate } from '../../wailsjs/go/main/App';
 import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import {
   clearChildren,
   copyToClipboard,
   el,
+  errorMessage,
   formatMemoryMB,
   getServerTypeMeta,
 } from '../utils/dom';
@@ -94,19 +96,54 @@ export function renderHomeView(
 
   const scrollWrap = el('div', { className: 'home-scroll' });
   if (appUpdate && appUpdate.hasUpdate) {
-    const dlUpdBtn = el(
-      'button',
-      { className: 'btn btn-primary btn-sm' },
-      icon('download', 13),
-      t('home.downloadVersion', { version: appUpdate.latestVersion }),
-    );
-    dlUpdBtn.addEventListener('click', () => onOpenRelease(appUpdate.releaseUrl));
+    const updActions = el('div', { className: 'input-row' });
+    if (appUpdate.canAutoUpdate) {
+      const autoBtn = el(
+        'button',
+        { className: 'btn btn-primary btn-sm' },
+        icon('download', 13),
+        t('home.autoUpdateBtn', { version: appUpdate.latestVersion }),
+      ) as HTMLButtonElement;
+      autoBtn.addEventListener('click', async () => {
+        autoBtn.disabled = true;
+        autoBtn.textContent = t('home.updatingBtn');
+        showToast(t('home.updateStartedToast'), 'info', 4500);
+        try {
+          await InstallAppUpdate();
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 6000);
+          autoBtn.disabled = false;
+          clearChildren(autoBtn);
+          autoBtn.append(
+            icon('download', 13),
+            document.createTextNode(t('home.autoUpdateBtn', { version: appUpdate.latestVersion })),
+          );
+        }
+      });
+      const notesBtn = el(
+        'button',
+        { className: 'btn btn-ghost btn-sm' },
+        icon('globe', 13),
+        t('home.downloadVersion', { version: appUpdate.latestVersion }),
+      );
+      notesBtn.addEventListener('click', () => onOpenRelease(appUpdate.releaseUrl));
+      updActions.append(autoBtn, notesBtn);
+    } else {
+      const dlUpdBtn = el(
+        'button',
+        { className: 'btn btn-primary btn-sm' },
+        icon('download', 13),
+        t('home.downloadVersion', { version: appUpdate.latestVersion }),
+      );
+      dlUpdBtn.addEventListener('click', () => onOpenRelease(appUpdate.releaseUrl));
+      updActions.append(dlUpdBtn);
+    }
     scrollWrap.appendChild(
       el(
         'div',
         { className: 'update-banner' },
         el('span', {}, t('home.updateBanner', { latest: appUpdate.latestVersion, current: appUpdate.currentVersion })),
-        dlUpdBtn,
+        updActions,
       ),
     );
   }

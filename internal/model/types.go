@@ -78,6 +78,7 @@ type AppSettings struct {
 	NotifyOnStart      bool           `json:"notifyOnStart"`
 	NotifyOnPlayerJoin bool           `json:"notifyOnPlayerJoin"`
 	NotifyOnCrash      bool           `json:"notifyOnCrash"`
+	CurseForgeAPIKey   string         `json:"curseForgeApiKey,omitempty"`
 	GlobalMacros       []QuickCommand `json:"globalMacros,omitempty"`
 }
 
@@ -253,17 +254,21 @@ type SystemInfo struct {
 
 // ── v4.0 Modrinth Addons ──────────────────────────────────
 
-// AddonProject represents a Modrinth search result (mod or plugin).
+// AddonProject represents a Modrinth or CurseForge search result (mod or plugin).
 type AddonProject struct {
-	ID          string   `json:"id"`
-	Slug        string   `json:"slug"`
-	Title       string   `json:"title"`
-	Description string   `json:"description"`
-	Author      string   `json:"author"`
-	IconURL     string   `json:"iconUrl"`
-	Downloads   int64    `json:"downloads"`
-	Categories  []string `json:"categories"`
-	ProjectType string   `json:"projectType"` // "mod" | "plugin"
+	ID                 string   `json:"id"`
+	Slug               string   `json:"slug"`
+	Title              string   `json:"title"`
+	Description        string   `json:"description"`
+	Author             string   `json:"author"`
+	IconURL            string   `json:"iconUrl"`
+	Downloads          int64    `json:"downloads"`
+	Categories         []string `json:"categories"`
+	ProjectType        string   `json:"projectType"` // "mod" | "plugin"
+	Source             string   `json:"source"`      // "modrinth" | "curseforge"
+	WebsiteURL         string   `json:"websiteUrl,omitempty"`
+	ManualDownloadOnly bool     `json:"manualDownloadOnly,omitempty"`
+	GameVersionHint    string   `json:"gameVersionHint,omitempty"`
 }
 
 // InstalledAddon represents a local .jar (or .jar.disabled) inside mods/ or plugins/.
@@ -287,10 +292,17 @@ type AddonCapabilities struct {
 	SupportsGeyser  bool     `json:"supportsGeyser"`
 }
 
+// ManualDependency reports a required dependency whose author disabled automated downloads.
+type ManualDependency struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
 // AddonInstallResult reports the installed file and any auto-installed required dependencies.
 type AddonInstallResult struct {
-	FileName     string   `json:"fileName"`
-	Dependencies []string `json:"dependencies"`
+	FileName           string             `json:"fileName"`
+	Dependencies       []string           `json:"dependencies"`
+	ManualDependencies []ManualDependency `json:"manualDependencies,omitempty"`
 }
 
 // ── v4.0 Networking & Tunnels ─────────────────────────────
@@ -422,6 +434,10 @@ type AppUpdateInfo struct {
 	HasUpdate      bool   `json:"hasUpdate"`
 	ReleaseURL     string `json:"releaseUrl"`
 	ReleaseNotes   string `json:"releaseNotes"`
+	InstallerURL   string `json:"installerUrl,omitempty"`
+	InstallerName  string `json:"installerName,omitempty"`
+	ChecksumsURL   string `json:"checksumsUrl,omitempty"`
+	CanAutoUpdate  bool   `json:"canAutoUpdate"`
 }
 
 // ── v4.0 Diagnostics & File Explorer ──────────────────────
@@ -447,4 +463,55 @@ type FileEntry struct {
 	SizeDisplay string `json:"sizeDisplay"`
 	ModifiedAt  string `json:"modifiedAt"`
 	Editable    bool   `json:"editable"`
+}
+
+// ── v4.0 Modpacks ─────────────────────────────────────────
+
+// ModpackMeta summarizes an inspected local (.mrpack/.zip) or remote Modrinth/CurseForge modpack.
+type ModpackMeta struct {
+	Name          string     `json:"name"`
+	Version       string     `json:"version"`
+	MCVersion     string     `json:"mcVersion"`
+	ServerType    ServerType `json:"serverType"`
+	LoaderVersion string     `json:"loaderVersion"`
+	ModCount      int        `json:"modCount"`
+	Source        string     `json:"source"` // "modrinth" | "curseforge" | "local"
+	Format        string     `json:"format"` // "mrpack" | "cf-manifest" | "cf-serverpack"
+	HasServerPack bool       `json:"hasServerPack"`
+	Summary       string     `json:"summary"`
+	IconURL       string     `json:"iconUrl"`
+	WebsiteURL    string     `json:"websiteUrl"`
+	ManualWarning string     `json:"manualWarning,omitempty"`
+}
+
+// CreateFromModpackRequest configures creating a brand new server instance from a modpack.
+type CreateFromModpackRequest struct {
+	Name          string `json:"name"`
+	Dir           string `json:"dir"`
+	Icon          string `json:"icon"`
+	Source        string `json:"source"` // "modrinth" | "curseforge" | "local"
+	ProjectID     string `json:"projectId"`
+	LocalFilePath string `json:"localFilePath"`
+	MemoryMB      int    `json:"memoryMB"`
+	Port          int    `json:"port"`
+	OnlineMode    bool   `json:"onlineMode"`
+	AcceptEULA    bool   `json:"acceptEula"`
+	JavaPath      string `json:"javaPath"`
+}
+
+// ModpackInstallResult reports the result of creating or applying a modpack.
+type ModpackInstallResult struct {
+	Instance         *ServerInstance    `json:"instance,omitempty"`
+	InstalledFiles   int                `json:"installedFiles"`
+	OverridesApplied int                `json:"overridesApplied"`
+	BackupFile       string             `json:"backupFile,omitempty"`
+	ManualMods       []ManualDependency `json:"manualMods,omitempty"`
+}
+
+// ModpackSearchPage returns a paginated slice of remote Modpacks along with total hit counts.
+type ModpackSearchPage struct {
+	Items   []AddonProject `json:"items"`
+	Total   int            `json:"total"`
+	Offset  int            `json:"offset"`
+	HasMore bool           `json:"hasMore"`
 }

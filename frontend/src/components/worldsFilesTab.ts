@@ -13,6 +13,7 @@ import { t } from '../i18n';
 import { clearChildren, el, errorMessage } from '../utils/dom';
 import { icon } from '../utils/icons';
 import { mountBackupsTab } from './backupsTab';
+import { mountDataPacksSection } from './datapacksSection';
 import { showConfirmDialog, showPromptDialog, showToast } from './toast';
 
 export async function mountWorldsFilesTab(
@@ -268,6 +269,11 @@ export async function mountWorldsFilesTab(
     ),
   );
 
-  container.append(worldCard, backupsHost, filesCard);
-  await loadDir('');
+  const datapacksHost = el('div', { id: 'world-datapacks-section', style: 'display:contents;' });
+
+  container.append(worldCard, datapacksHost, backupsHost, filesCard);
+  await Promise.all([
+    mountDataPacksSection(datapacksHost, inst, summary?.levelName || 'world', isRunning),
+    loadDir(''),
+  ]);
 }

@@ -4,6 +4,7 @@ import {
   DetectJavaInstallations,
   ExportThemeProfile,
   ImportThemeProfile,
+  InstallAppUpdate,
   InstallPortableJava,
   OpenExternalURL,
   RemovePortableJava,
@@ -18,7 +19,7 @@ import { createPlayerAvatar, icon } from '../utils/icons';
 import { playEventSound } from '../utils/sounds';
 import { ACCENT_SWATCHES, applyAppearance, getResolvedAccentPreviewHex, resolveWallpaperUrl, THEME_PRESETS, WALLPAPER_PRESETS } from '../utils/theme';
 import { closeActiveColorPicker, createColorPicker } from './colorPicker';
-import { showToast } from './toast';
+import { showConfirmDialog, showToast } from './toast';
 
 interface ProgressPayload {
   phase: string;
@@ -242,8 +243,21 @@ export function openSettingsModal(
       try {
         const res = await CheckAppUpdate();
         if (res.hasUpdate) {
-          showToast(t('settings.newVersionToast', { version: res.latestVersion }), 'success', 5000);
-          await OpenExternalURL(res.releaseUrl);
+          if (res.canAutoUpdate) {
+            const { confirmed } = await showConfirmDialog({
+              title: t('settings.autoUpdateTitle'),
+              message: t('settings.autoUpdateConfirm', { version: res.latestVersion }),
+              confirmText: t('settings.autoUpdateNowBtn'),
+              cancelText: t('common.cancel'),
+            });
+            if (confirmed) {
+              showToast(t('home.updateStartedToast'), 'info', 4500);
+              await InstallAppUpdate();
+            }
+          } else {
+            showToast(t('settings.newVersionToast', { version: res.latestVersion }), 'success', 5000);
+            await OpenExternalURL(res.releaseUrl);
+          }
         } else {
           showToast(t('settings.upToDateToast', { version: res.currentVersion }), 'info');
         }
@@ -254,9 +268,34 @@ export function openSettingsModal(
       }
     });
 
+    const cfKeyInput = el('input', {
+      type: 'password',
+      className: 'input',
+      maxlength: '256',
+      autocomplete: 'off',
+      value: settings.curseForgeApiKey || '',
+      placeholder: t('settings.curseForgePlaceholder'),
+    }) as HTMLInputElement;
+    cfKeyInput.addEventListener('input', () => {
+      settings.curseForgeApiKey = cfKeyInput.value;
+      void persist(false);
+    });
+
+    const cfConsoleBtn = el('button', { type: 'button', className: 'btn btn-sm' }, icon('globe', 13), t('settings.curseForgeGetKeyBtn'));
+    cfConsoleBtn.addEventListener('click', () => {
+      void OpenExternalURL('https://console.curseforge.com/');
+    });
+
     body.append(
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.langLabel')), langGrid),
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.profileTitle')), profileBox),
+      el(
+        'div',
+        { className: 'field' },
+        el('div', { className: 'card-header' }, el('label', { className: 'field-label' }, t('settings.curseForgeTitle')), cfConsoleBtn),
+        cfKeyInput,
+        el('span', { className: 'field-hint' }, t('settings.curseForgeDesc')),
+      ),
       el(
         'div',
         { className: 'field' },

@@ -1,0 +1,256 @@
+; CraftDeck Windows Per-User NSIS Installer (MUI2 Unicode, Spanish/English)
+Unicode True
+ManifestDPIAware true
+
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+
+!ifndef PRODUCT_VERSION
+  !define PRODUCT_VERSION "4.0.3"
+!endif
+!ifndef PRODUCT_VERSION_FOUR
+  !define PRODUCT_VERSION_FOUR "${PRODUCT_VERSION}.0"
+!endif
+!ifndef SOURCE_EXE
+  !define SOURCE_EXE "..\..\bin\CraftDeck.exe"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "..\..\bin\CraftDeck-Setup-v${PRODUCT_VERSION}.exe"
+!endif
+!ifndef ICON_FILE
+  !define ICON_FILE "..\icon.ico"
+!endif
+!ifndef LICENSE_FILE
+  !define LICENSE_FILE "..\..\..\LICENSE"
+!endif
+
+!define PRODUCT_NAME "CraftDeck"
+!define PRODUCT_PUBLISHER "Manuel Guia (Th3Monarch)"
+!define PRODUCT_WEB_SITE "https://craftdeck-minecraft.vercel.app"
+!define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\CraftDeck"
+!define APP_REG_KEY "Software\CraftDeck"
+!define WEBVIEW2_REG_PATH "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!define WEBVIEW2_WOW64_PATH "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!define WEBVIEW2_DL_URL "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+
+Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\Programs\CraftDeck"
+InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+ShowInstDetails show
+ShowUnInstDetails show
+
+; File Version Information
+VIProductVersion "${PRODUCT_VERSION_FOUR}"
+VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
+VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
+VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 ${PRODUCT_PUBLISHER}"
+VIAddVersionKey "FileDescription" "CraftDeck Installer (${PRODUCT_VERSION})"
+VIAddVersionKey "FileVersion" "${PRODUCT_VERSION_FOUR}"
+VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
+
+; Modern UI Settings
+!define MUI_ABORTWARNING
+!define MUI_ICON "${ICON_FILE}"
+!define MUI_UNICON "${ICON_FILE}"
+!define MUI_LANGDLL_ALWAYSSHOW
+!define MUI_LANGDLL_REGISTRY_ROOT "HKCU"
+!define MUI_LANGDLL_REGISTRY_KEY "${APP_REG_KEY}"
+!define MUI_LANGDLL_REGISTRY_VALUENAME "InstallerLanguage"
+
+; Finish Page Settings
+!define MUI_FINISHPAGE_RUN "$INSTDIR\CraftDeck.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "$(LAUNCH_APP_TEXT)"
+!define MUI_FINISHPAGE_LINK "${PRODUCT_WEB_SITE}"
+!define MUI_FINISHPAGE_LINK_LOCATION "${PRODUCT_WEB_SITE}"
+
+; Installer Pages
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${LICENSE_FILE}"
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+; Uninstaller Pages
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+; Supported Languages
+!insertmacro MUI_LANGUAGE "Spanish"
+!insertmacro MUI_LANGUAGE "English"
+
+LangString SEC_CORE_NAME ${LANG_SPANISH} "Aplicación principal de CraftDeck"
+LangString SEC_CORE_NAME ${LANG_ENGLISH} "CraftDeck Core Application"
+LangString SEC_SHORTCUTS_NAME ${LANG_SPANISH} "Accesos directos (Menú Inicio y Escritorio)"
+LangString SEC_SHORTCUTS_NAME ${LANG_ENGLISH} "Shortcuts (Start Menu & Desktop)"
+LangString LAUNCH_APP_TEXT ${LANG_SPANISH} "Iniciar CraftDeck ahora"
+LangString LAUNCH_APP_TEXT ${LANG_ENGLISH} "Launch CraftDeck now"
+LangString UNINSTALL_SHORTCUT_NAME ${LANG_SPANISH} "Desinstalar CraftDeck"
+LangString UNINSTALL_SHORTCUT_NAME ${LANG_ENGLISH} "Uninstall CraftDeck"
+LangString WV2_MISSING_MSG ${LANG_SPANISH} "CraftDeck requiere Microsoft Edge WebView2 Runtime para mostrar la interfaz.$\r$\nNo se detectó en el sistema.$\r$\n$\r$\n¿Deseas abrir la página oficial de descarga de Microsoft ahora?"
+LangString WV2_MISSING_MSG ${LANG_ENGLISH} "CraftDeck requires Microsoft Edge WebView2 Runtime to display its UI.$\r$\nIt was not detected on this PC.$\r$\n$\r$\nDo you want to open Microsoft's official download page now?"
+LangString APP_RUNNING_MSG ${LANG_SPANISH} "CraftDeck sigue abierto en segundo plano y bloquea la actualización del archivo.$\r$\nCierra CraftDeck desde la bandeja del sistema y haz clic en Reintentar."
+LangString APP_RUNNING_MSG ${LANG_ENGLISH} "CraftDeck is still running in the background and locks the executable.$\r$\nClose CraftDeck from the system tray and click Retry."
+
+Var ShouldRelaunch
+
+Function CheckWebView2Runtime
+  Push $0
+  Push $1
+  StrCpy $1 ""
+
+  SetRegView 64
+  ReadRegStr $0 HKLM "${WEBVIEW2_REG_PATH}" "pv"
+  ${If} $0 != ""
+    StrCpy $1 $0
+    Goto done_wv2
+  ${EndIf}
+  ReadRegStr $0 HKCU "${WEBVIEW2_REG_PATH}" "pv"
+  ${If} $0 != ""
+    StrCpy $1 $0
+    Goto done_wv2
+  ${EndIf}
+
+  SetRegView 32
+  ReadRegStr $0 HKLM "${WEBVIEW2_WOW64_PATH}" "pv"
+  ${If} $0 != ""
+    StrCpy $1 $0
+    Goto done_wv2
+  ${EndIf}
+  ReadRegStr $0 HKLM "${WEBVIEW2_REG_PATH}" "pv"
+  ${If} $0 != ""
+    StrCpy $1 $0
+    Goto done_wv2
+  ${EndIf}
+  ReadRegStr $0 HKCU "${WEBVIEW2_REG_PATH}" "pv"
+  ${If} $0 != ""
+    StrCpy $1 $0
+  ${EndIf}
+
+done_wv2:
+  SetRegView lastused
+  ${If} $1 == ""
+    ${IfNot} ${Silent}
+      MessageBox MB_YESNO|MB_ICONINFORMATION "$(WV2_MISSING_MSG)" IDYES open_wv2
+      Goto end_wv2
+open_wv2:
+      ExecShell "open" "${WEBVIEW2_DL_URL}"
+    ${EndIf}
+  ${EndIf}
+end_wv2:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+Function .onInit
+  SetShellVarContext current
+  StrCpy $ShouldRelaunch "0"
+
+  Push $0
+  Push $1
+  ${GetParameters} $0
+  ${GetOptions} $0 "/RELAUNCH" $1
+  IfErrors +2 0
+  StrCpy $ShouldRelaunch "1"
+  Pop $1
+  Pop $0
+
+  ${IfNot} ${Silent}
+    !insertmacro MUI_LANGDLL_DISPLAY
+  ${EndIf}
+
+  Call CheckWebView2Runtime
+FunctionEnd
+
+Function un.onInit
+  SetShellVarContext current
+  ${IfNot} ${Silent}
+    !insertmacro MUI_UNGETLANGUAGE
+  ${EndIf}
+FunctionEnd
+
+Section "$(SEC_CORE_NAME)" SecCore
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+
+  ; Wait up to ~10s for a closing CraftDeck.exe instance to release its lock
+  ${If} ${FileExists} "$INSTDIR\CraftDeck.exe"
+    StrCpy $R0 0
+    retry_delete:
+      ClearErrors
+      Delete "$INSTDIR\CraftDeck.exe"
+      ${IfNot} ${FileExists} "$INSTDIR\CraftDeck.exe"
+        Goto ready_copy
+      ${EndIf}
+      IntOp $R0 $R0 + 1
+      ${If} $R0 < 20
+        Sleep 500
+        Goto retry_delete
+      ${EndIf}
+      ${IfNot} ${Silent}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(APP_RUNNING_MSG)" IDRETRY retry_delete_reset
+        Abort
+retry_delete_reset:
+        StrCpy $R0 0
+        Goto retry_delete
+      ${Else}
+        SetErrorLevel 1
+        Abort
+      ${EndIf}
+  ${EndIf}
+
+ready_copy:
+  File "/oname=CraftDeck.exe" "${SOURCE_EXE}"
+
+  ; Persist install metadata & register Add/Remove Programs in HKCU (zero UAC)
+  WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${APP_REG_KEY}" "Version" "${PRODUCT_VERSION}"
+
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayName" "${PRODUCT_NAME}"
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "URLInfoAbout" "${PRODUCT_WEB_SITE}"
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\CraftDeck.exe,0"
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoRepair" 1
+
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  IntFmt $0 "0x%08X" $0
+  WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
+SectionEnd
+
+Section "$(SEC_SHORTCUTS_NAME)" SecShortcuts
+  CreateDirectory "$SMPROGRAMS\CraftDeck"
+  CreateShortCut "$SMPROGRAMS\CraftDeck\CraftDeck.lnk" "$INSTDIR\CraftDeck.exe" "" "$INSTDIR\CraftDeck.exe" 0
+  CreateShortCut "$SMPROGRAMS\CraftDeck\$(UNINSTALL_SHORTCUT_NAME).lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
+  CreateShortCut "$DESKTOP\CraftDeck.lnk" "$INSTDIR\CraftDeck.exe" "" "$INSTDIR\CraftDeck.exe" 0
+SectionEnd
+
+Function .onInstSuccess
+  ${If} $ShouldRelaunch == "1"
+    Exec '"$INSTDIR\CraftDeck.exe"'
+  ${EndIf}
+FunctionEnd
+
+Section "Uninstall"
+  ; Note: User Minecraft servers and %APPDATA%\MinecraftServerManager data are strictly preserved.
+  Delete "$SMPROGRAMS\CraftDeck\CraftDeck.lnk"
+  Delete "$SMPROGRAMS\CraftDeck\Desinstalar CraftDeck.lnk"
+  Delete "$SMPROGRAMS\CraftDeck\Uninstall CraftDeck.lnk"
+  RMDir "$SMPROGRAMS\CraftDeck"
+  Delete "$DESKTOP\CraftDeck.lnk"
+
+  Delete "$INSTDIR\CraftDeck.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
+  DeleteRegKey HKCU "${APP_REG_KEY}"
+SectionEnd

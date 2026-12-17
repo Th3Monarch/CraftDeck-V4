@@ -195,6 +195,11 @@ func sanitizeSettings(s *model.AppSettings) {
 	if len(s.DashboardTitle) > 64 {
 		s.DashboardTitle = s.DashboardTitle[:64]
 	}
+	ctrlReplacer := strings.NewReplacer("\r", "", "\n", "", "\x00", "")
+	s.CurseForgeAPIKey = strings.TrimSpace(ctrlReplacer.Replace(s.CurseForgeAPIKey))
+	if len(s.CurseForgeAPIKey) > 256 {
+		s.CurseForgeAPIKey = s.CurseForgeAPIKey[:256]
+	}
 	s.GlobalMacros = SanitizeQuickCommands(s.GlobalMacros)
 }
 

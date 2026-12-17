@@ -2,12 +2,17 @@ package updater
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -15,13 +20,28 @@ import (
 	"minecraft-server-manager/internal/backup"
 	"minecraft-server-manager/internal/downloader"
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safenet"
 	"minecraft-server-manager/internal/version"
 )
 
+// AppVersion holds the running CraftDeck build version (overridden via -ldflags in release builds).
+var AppVersion = "4.0.4"
+
 const (
-	AppVersion       = "4.0.3"
-	githubReleaseAPI = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
-	updateCacheTTL   = 10 * time.Minute
+	githubReleaseAPI  = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
+	updateCacheTTL    = 10 * time.Minute
+	maxChecksumsBytes = 256 * 1024
+	maxInstallerBytes = 150 * 1024 * 1024
+)
+
+var (
+	updateAllowedHosts = []string{
+		"api.github.com",
+		"github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+	}
+	sha256HexRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
 var (
@@ -169,6 +189,54 @@ func ApplyServerUpdate(
 	return inst, nil
 }
 
+// IsNSISInstalled returns true when CraftDeck is running from an NSIS installation (Uninstall.exe beside executable).
+func IsNSISInstalled() bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	exePath, err := os.Executable()
+	if err != nil || exePath == "" {
+		return false
+	}
+	uninstaller := filepath.Join(filepath.Dir(exePath), "Uninstall.exe")
+	info, err := os.Stat(uninstaller)
+	return err == nil && !info.IsDir()
+}
+
+// ParseSHA256Sums extracts the expected lowercase SHA-256 hex digest for targetFile from a SHA256SUMS.txt payload.
+func ParseSHA256Sums(body, targetFile string) (string, bool) {
+	want := strings.ToLower(strings.TrimSpace(filepath.Base(targetFile)))
+	if want == "" {
+		return "", false
+	}
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(strings.TrimPrefix(rawLine, "\xef\xbb\xbf"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.TrimSpace(fields[0])
+		if !sha256HexRe.MatchString(hash) {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
+		if strings.EqualFold(filepath.Base(name), want) {
+			return strings.ToLower(hash), true
+		}
+	}
+	return "", false
+}
+
+func newUpdateHTTPClient() *http.Client {
+	return &http.Client{
+		Transport:     safenet.NewSafeTransport(30 * time.Second),
+		CheckRedirect: safenet.CheckRedirect(updateAllowedHosts),
+	}
+}
+
 // CheckAppUpdate queries GitHub Releases (with a 10-minute TTL cache) to check whether a newer CraftDeck release exists.
 func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 	updateCacheMu.Lock()
@@ -193,7 +261,8 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 	}
 	req.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
 
-	resp, err := http.DefaultClient.Do(req)
+	client := newUpdateHTTPClient()
+	resp, err := client.Do(req)
 	if err != nil {
 		return res
 	}
@@ -206,8 +275,12 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 		TagName string `json:"tag_name"`
 		HTMLURL string `json:"html_url"`
 		Body    string `json:"body"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil || rel.TagName == "" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&rel); err != nil || rel.TagName == "" {
 		return res
 	}
 
@@ -221,9 +294,170 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 		res.HasUpdate = true
 	}
 
+	for _, a := range rel.Assets {
+		low := strings.ToLower(strings.TrimSpace(a.Name))
+		dlURL := strings.TrimSpace(a.BrowserDownloadURL)
+		if dlURL == "" {
+			continue
+		}
+		if strings.Contains(low, "setup") && strings.HasSuffix(low, ".exe") && res.InstallerURL == "" {
+			res.InstallerName = strings.TrimSpace(a.Name)
+			res.InstallerURL = dlURL
+		}
+		if low == "sha256sums.txt" {
+			res.ChecksumsURL = dlURL
+		}
+	}
+	res.CanAutoUpdate = res.HasUpdate && res.InstallerURL != "" && res.ChecksumsURL != "" && IsNSISInstalled()
+
 	updateCacheMu.Lock()
 	updateCacheVal = res
 	updateCacheTill = time.Now().Add(updateCacheTTL)
 	updateCacheMu.Unlock()
 	return res
+}
+
+// DownloadVerifiedAppInstaller downloads the NSIS update installer and enforces SHA-256 verification against SHA256SUMS.txt.
+func DownloadVerifiedAppInstaller(ctx context.Context, info model.AppUpdateInfo, onProgress downloader.ProgressFn) (string, error) {
+	return downloadVerifiedAppInstallerWithClient(ctx, newUpdateHTTPClient(), false, info, onProgress)
+}
+
+func downloadVerifiedAppInstallerWithClient(
+	ctx context.Context,
+	client *http.Client,
+	skipHostCheck bool,
+	info model.AppUpdateInfo,
+	onProgress downloader.ProgressFn,
+) (string, error) {
+	if strings.TrimSpace(info.InstallerURL) == "" || strings.TrimSpace(info.InstallerName) == "" {
+		return "", errors.New("este release no incluye instalador NSIS automático")
+	}
+	if strings.TrimSpace(info.ChecksumsURL) == "" {
+		return "", errors.New("este release no incluye archivo SHA256SUMS.txt")
+	}
+	if !skipHostCheck {
+		if _, err := safenet.ValidateHTTPSURL(info.ChecksumsURL, updateAllowedHosts); err != nil {
+			return "", fmt.Errorf("URL de checksums no permitida: %w", err)
+		}
+		if _, err := safenet.ValidateHTTPSURL(info.InstallerURL, updateAllowedHosts); err != nil {
+			return "", fmt.Errorf("URL de instalador no permitida: %w", err)
+		}
+	}
+
+	if onProgress != nil {
+		onProgress(model.DownloadProgress{Phase: "downloading", Message: "Verificando SHA256SUMS.txt...", Progress: 0.05})
+	}
+
+	sumReqCtx, sumCancel := context.WithTimeout(ctx, 20*time.Second)
+	sumReq, err := http.NewRequestWithContext(sumReqCtx, http.MethodGet, info.ChecksumsURL, nil)
+	if err != nil {
+		sumCancel()
+		return "", err
+	}
+	sumReq.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+	sumResp, err := client.Do(sumReq)
+	if err != nil {
+		sumCancel()
+		return "", fmt.Errorf("no se pudo descargar SHA256SUMS.txt: %w", err)
+	}
+	sumBytes, readErr := io.ReadAll(io.LimitReader(sumResp.Body, maxChecksumsBytes+1))
+	_ = sumResp.Body.Close()
+	sumCancel()
+	if sumResp.StatusCode != http.StatusOK || readErr != nil || len(sumBytes) > maxChecksumsBytes {
+		return "", fmt.Errorf("SHA256SUMS.txt inválido (HTTP %d)", sumResp.StatusCode)
+	}
+
+	expectedHash, ok := ParseSHA256Sums(string(sumBytes), info.InstallerName)
+	if !ok {
+		return "", fmt.Errorf("SHA256SUMS.txt no contiene hash para %s", info.InstallerName)
+	}
+
+	dlReqCtx, dlCancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer dlCancel()
+	dlReq, err := http.NewRequestWithContext(dlReqCtx, http.MethodGet, info.InstallerURL, nil)
+	if err != nil {
+		return "", err
+	}
+	dlReq.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+	dlResp, err := client.Do(dlReq)
+	if err != nil {
+		return "", fmt.Errorf("error descargando instalador: %w", err)
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("error descargando instalador (HTTP %d)", dlResp.StatusCode)
+	}
+
+	safeName := filepath.Base(strings.TrimSpace(info.InstallerName))
+	if safeName == "" || safeName == "." || safeName == ".." {
+		safeName = "CraftDeck-Setup.exe"
+	}
+	tmpPath := filepath.Join(os.TempDir(), "CraftDeck-Update-"+safeName)
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return "", err
+	}
+
+	h := sha256.New()
+	total := dlResp.ContentLength
+	var downloaded int64
+	buf := make([]byte, 32*1024)
+	lastEmit := time.Now()
+	var writeErr error
+
+	for {
+		n, rerr := dlResp.Body.Read(buf)
+		if n > 0 {
+			downloaded += int64(n)
+			if downloaded > maxInstallerBytes {
+				writeErr = errors.New("el instalador supera el límite máximo permitido (150 MB)")
+				break
+			}
+			if _, werr := h.Write(buf[:n]); werr != nil {
+				writeErr = werr
+				break
+			}
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				writeErr = werr
+				break
+			}
+			if onProgress != nil && time.Since(lastEmit) > 150*time.Millisecond {
+				prog := 0.5
+				if total > 0 {
+					prog = 0.1 + 0.85*(float64(downloaded)/float64(total))
+				}
+				onProgress(model.DownloadProgress{
+					Phase:      "downloading",
+					Message:    fmt.Sprintf("Descargando %s...", safeName),
+					Progress:   prog,
+					Downloaded: downloaded,
+					Total:      total,
+				})
+				lastEmit = time.Now()
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			writeErr = rerr
+			break
+		}
+	}
+	_ = f.Close()
+	if writeErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", writeErr
+	}
+
+	actualHash := strings.ToLower(hex.EncodeToString(h.Sum(nil)))
+	if !strings.EqualFold(actualHash, expectedHash) {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("verificación SHA-256 fallida para %s (esperado %s, recibido %s)", safeName, expectedHash, actualHash)
+	}
+
+	if onProgress != nil {
+		onProgress(model.DownloadProgress{Phase: "done", Message: "Actualización verificada. Iniciando instalador...", Progress: 1.0})
+	}
+	return tmpPath, nil
 }

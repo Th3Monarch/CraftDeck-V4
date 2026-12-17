@@ -19,15 +19,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/safenet"
 	"minecraft-server-manager/internal/version"
+	"minecraft-server-manager/internal/worlds"
 )
 
 const (
-	baseURL                 = "https://api.modrinth.com/v2"
+	defaultBaseURL          = "https://api.modrinth.com/v2"
 	geyserAPIBaseURL        = "https://download.geysermc.org/v2"
 	userAgent               = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
 	apiCacheTTL             = 3 * time.Minute
@@ -63,21 +65,45 @@ type jsonCacheEntry struct {
 
 // Service interacts with Modrinth API v2 and manages local mods/plugins folders.
 type Service struct {
-	client   *http.Client
-	mu       sync.Mutex
-	cache    map[string]jsonCacheEntry
-	lastCall time.Time
+	baseURL       string
+	client        *http.Client
+	testSkipHosts bool
+	mu            sync.Mutex
+	cache         map[string]jsonCacheEntry
+	lastCall      time.Time
 }
 
 // NewService creates a Modrinth addon service with HTTPS/SSRF redirect protection.
 func NewService() *Service {
 	return &Service{
+		baseURL: defaultBaseURL,
 		client: &http.Client{
 			Transport:     safenet.NewSafeTransport(25 * time.Second),
 			CheckRedirect: safenet.CheckRedirect(modrinthAllowedHosts),
 		},
 		cache: make(map[string]jsonCacheEntry),
 	}
+}
+
+// NewTestService creates a Modrinth service pointed at a local httptest.Server during tests.
+func NewTestService(baseURL string, client *http.Client) *Service {
+	if !testing.Testing() {
+		panic("NewTestService is restricted to tests")
+	}
+	return &Service{
+		baseURL:       baseURL,
+		client:        client,
+		testSkipHosts: true,
+		cache:         make(map[string]jsonCacheEntry),
+	}
+}
+
+func (s *Service) apiBase() string {
+	b := strings.TrimRight(strings.TrimSpace(s.baseURL), "/")
+	if b == "" {
+		return defaultBaseURL
+	}
+	return b
 }
 
 // IsHybrid returns true for server engines that run both mods and Bukkit/Spigot plugins.
@@ -262,6 +288,7 @@ func BuildSearchFacetsForKind(inst model.ServerInstance, kind string) string {
 	if strings.TrimSpace(inst.MCVersion) != "" {
 		facets = append(facets, []string{"versions:" + strings.TrimSpace(inst.MCVersion)})
 	}
+	facets = append(facets, []string{"server_side:required", "server_side:optional"})
 	raw, _ := json.Marshal(facets)
 	return string(raw)
 }
@@ -278,6 +305,7 @@ type searchResponse struct {
 		Categories  []string `json:"categories"`
 		ProjectType string   `json:"project_type"`
 	} `json:"hits"`
+	TotalHits int `json:"total_hits"`
 }
 
 type versionResponse struct {
@@ -290,16 +318,37 @@ type versionResponse struct {
 		VersionID      string `json:"version_id"`
 		DependencyType string `json:"dependency_type"`
 	} `json:"dependencies"`
-	Files []struct {
-		Hashes struct {
-			SHA512 string `json:"sha512"`
-			SHA1   string `json:"sha1"`
-		} `json:"hashes"`
-		URL      string `json:"url"`
-		Filename string `json:"filename"`
-		Primary  bool   `json:"primary"`
-		Size     int64  `json:"size"`
-	} `json:"files"`
+	Files []VersionFile `json:"files"`
+}
+
+// VersionFile describes a downloadable artifact attached to a Modrinth version.
+type VersionFile struct {
+	Hashes struct {
+		SHA512 string `json:"sha512"`
+		SHA1   string `json:"sha1"`
+	} `json:"hashes"`
+	URL      string `json:"url"`
+	Filename string `json:"filename"`
+	Primary  bool   `json:"primary"`
+	Size     int64  `json:"size"`
+}
+
+// ProjectVersion exposes Modrinth version metadata for modpacks and datapacks.
+type ProjectVersion struct {
+	ID            string        `json:"id"`
+	VersionNumber string        `json:"version_number"`
+	GameVersions  []string      `json:"game_versions"`
+	Loaders       []string      `json:"loaders"`
+	Files         []VersionFile `json:"files"`
+}
+
+// ProjectMeta exposes basic Modrinth project info for modpack inspection.
+type ProjectMeta struct {
+	ID          string `json:"id"`
+	Slug        string `json:"slug"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	IconURL     string `json:"icon_url"`
 }
 
 // Search queries Modrinth for compatible mods or plugins (legacy signature).
@@ -309,7 +358,8 @@ func (s *Service) Search(ctx context.Context, serverType model.ServerType, mcVer
 
 // SearchByKind queries Modrinth strictly filtered to the server's exact sub-loader and addon kind ("mods" | "plugins").
 func (s *Service) SearchByKind(ctx context.Context, inst model.ServerInstance, kind, query string, limit int) ([]model.AddonProject, error) {
-	if ResolveFolder(inst, kind) == "" {
+	folder := ResolveFolder(inst, kind)
+	if folder == "" {
 		return nil, errors.New("este tipo de servidor no soporta esta categoría de complementos")
 	}
 	if limit <= 0 || limit > 40 {
@@ -317,22 +367,50 @@ func (s *Service) SearchByKind(ctx context.Context, inst model.ServerInstance, k
 	}
 
 	params := url.Values{}
-	if strings.TrimSpace(query) != "" {
-		params.Set("query", strings.TrimSpace(query))
+	qTrim := strings.TrimSpace(query)
+	if qTrim != "" {
+		params.Set("query", qTrim)
 	}
 	params.Set("facets", BuildSearchFacetsForKind(inst, kind))
 	params.Set("limit", fmt.Sprintf("%d", limit))
-	if strings.TrimSpace(query) == "" {
+	if qTrim == "" {
 		params.Set("index", "downloads")
 	}
 
 	var parsed searchResponse
-	if err := s.fetchJSON(ctx, baseURL+"/search?"+params.Encode(), &parsed); err != nil {
+	if err := s.fetchJSON(ctx, s.apiBase()+"/search?"+params.Encode(), &parsed); err != nil {
 		return nil, err
+	}
+	if folder == "plugins" && len(parsed.Hits) == 0 && strings.TrimSpace(inst.MCVersion) != "" {
+		fbParams := url.Values{}
+		if qTrim != "" {
+			fbParams.Set("query", qTrim)
+		}
+		fbParams.Set("facets", BuildSearchFacetsForKind(model.ServerInstance{Type: inst.Type}, kind))
+		fbParams.Set("limit", fmt.Sprintf("%d", limit))
+		if qTrim == "" {
+			fbParams.Set("index", "downloads")
+		}
+		var fbParsed searchResponse
+		if fbErr := s.fetchJSON(ctx, s.apiBase()+"/search?"+fbParams.Encode(), &fbParsed); fbErr == nil {
+			parsed = fbParsed
+		}
 	}
 
 	out := make([]model.AddonProject, 0, len(parsed.Hits))
 	for _, h := range parsed.Hits {
+		pathKind := "mod"
+		if strings.EqualFold(h.ProjectType, "plugin") {
+			pathKind = "plugin"
+		}
+		websiteURL := ""
+		if slug := strings.TrimSpace(h.Slug); slug != "" {
+			websiteURL = "https://modrinth.com/" + pathKind + "/" + url.PathEscape(slug)
+		}
+		projType := h.ProjectType
+		if folder == "plugins" {
+			projType = "plugin"
+		}
 		out = append(out, model.AddonProject{
 			ID:          h.ProjectID,
 			Slug:        h.Slug,
@@ -342,10 +420,282 @@ func (s *Service) SearchByKind(ctx context.Context, inst model.ServerInstance, k
 			IconURL:     sanitizeModrinthIconURL(h.IconURL),
 			Downloads:   h.Downloads,
 			Categories:  h.Categories,
-			ProjectType: h.ProjectType,
+			ProjectType: projType,
+			Source:      "modrinth",
+			WebsiteURL:  websiteURL,
 		})
 	}
 	return out, nil
+}
+
+// SearchDataPacks searches Modrinth for Minecraft DataPacks matching mcVersion (with general datapack fallback).
+func (s *Service) SearchDataPacks(ctx context.Context, mcVersion, query string, limit int) ([]model.AddonProject, error) {
+	if limit <= 0 || limit > 40 {
+		limit = 24
+	}
+	qTrim := strings.TrimSpace(query)
+	mcVer := strings.TrimSpace(mcVersion)
+
+	runSearch := func(ver string) (searchResponse, error) {
+		facets := [][]string{
+			{"project_type:datapack"},
+			{"categories:datapack"},
+		}
+		if ver != "" {
+			facets = append(facets, []string{"versions:" + ver})
+		}
+		rawFacets, _ := json.Marshal(facets)
+		params := url.Values{}
+		if qTrim != "" {
+			params.Set("query", qTrim)
+		}
+		params.Set("facets", string(rawFacets))
+		params.Set("limit", fmt.Sprintf("%d", limit))
+		if qTrim == "" {
+			params.Set("index", "downloads")
+		}
+		var parsed searchResponse
+		err := s.fetchJSON(ctx, s.apiBase()+"/search?"+params.Encode(), &parsed)
+		return parsed, err
+	}
+
+	parsed, err := runSearch(mcVer)
+	if err != nil {
+		return nil, err
+	}
+	if len(parsed.Hits) == 0 && mcVer != "" {
+		if fb, fbErr := runSearch(""); fbErr == nil {
+			parsed = fb
+		}
+	}
+
+	out := make([]model.AddonProject, 0, len(parsed.Hits))
+	for _, h := range parsed.Hits {
+		websiteURL := ""
+		if slug := strings.TrimSpace(h.Slug); slug != "" {
+			websiteURL = "https://modrinth.com/datapack/" + url.PathEscape(slug)
+		}
+		out = append(out, model.AddonProject{
+			ID:          h.ProjectID,
+			Slug:        h.Slug,
+			Title:       h.Title,
+			Description: h.Description,
+			Author:      h.Author,
+			IconURL:     sanitizeModrinthIconURL(h.IconURL),
+			Downloads:   h.Downloads,
+			Categories:  h.Categories,
+			ProjectType: "datapack",
+			Source:      "modrinth",
+			WebsiteURL:  websiteURL,
+		})
+	}
+	return out, nil
+}
+
+// InstallDataPack downloads and validates a Modrinth datapack .zip into <level-name>/datapacks/.
+func (s *Service) InstallDataPack(ctx context.Context, inst model.ServerInstance, projectID string) (model.AddonInstallResult, error) {
+	dpDir, _, err := worlds.ResolveDataPacksDir(inst.Dir)
+	if err != nil {
+		return model.AddonInstallResult{}, err
+	}
+	if err := os.MkdirAll(dpDir, 0o755); err != nil {
+		return model.AddonInstallResult{}, err
+	}
+
+	loadersJSON, _ := json.Marshal([]string{"datapack"})
+	fetchVers := func(mcVer string) ([]ProjectVersion, error) {
+		params := url.Values{}
+		params.Set("loaders", string(loadersJSON))
+		if mcVer != "" {
+			gvJSON, _ := json.Marshal([]string{mcVer})
+			params.Set("game_versions", string(gvJSON))
+		}
+		var vers []ProjectVersion
+		err := s.fetchJSON(ctx, fmt.Sprintf("%s/project/%s/version?%s", s.apiBase(), url.PathEscape(projectID), params.Encode()), &vers)
+		return vers, err
+	}
+
+	mcVer := strings.TrimSpace(inst.MCVersion)
+	versions, err := fetchVers(mcVer)
+	if err != nil {
+		return model.AddonInstallResult{}, err
+	}
+	if len(versions) == 0 && mcVer != "" {
+		if fb, fbErr := fetchVers(""); fbErr == nil {
+			versions = fb
+		}
+	}
+
+	var chosenFile *VersionFile
+	for _, v := range versions {
+		var candidate *VersionFile
+		for i := range v.Files {
+			f := &v.Files[i]
+			if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.Filename)), ".zip") {
+				continue
+			}
+			if f.Primary {
+				candidate = f
+				break
+			}
+			if candidate == nil {
+				candidate = f
+			}
+		}
+		if candidate != nil {
+			chosenFile = candidate
+			break
+		}
+	}
+	if chosenFile == nil {
+		return model.AddonInstallResult{}, fmt.Errorf("no hay versión .zip de DataPack disponible en Modrinth para %s", projectID)
+	}
+
+	safeName, err := worlds.ValidateDataPackFileName(chosenFile.Filename)
+	if err != nil {
+		return model.AddonInstallResult{}, fmt.Errorf("nombre de archivo inválido para DataPack: %w", err)
+	}
+	hashAlg, expectedHash := "", ""
+	if strings.TrimSpace(chosenFile.Hashes.SHA512) != "" {
+		hashAlg, expectedHash = "sha512", strings.TrimSpace(chosenFile.Hashes.SHA512)
+	} else if strings.TrimSpace(chosenFile.Hashes.SHA1) != "" {
+		hashAlg, expectedHash = "sha1", strings.TrimSpace(chosenFile.Hashes.SHA1)
+	}
+
+	destPath := filepath.Join(dpDir, safeName)
+	if err := s.downloadVerified(ctx, chosenFile.URL, destPath, hashAlg, expectedHash); err != nil {
+		return model.AddonInstallResult{}, err
+	}
+	if err := worlds.ValidateDataPackZip(destPath); err != nil {
+		_ = os.Remove(destPath)
+		return model.AddonInstallResult{}, err
+	}
+	return model.AddonInstallResult{
+		FileName:     safeName,
+		Dependencies: []string{},
+	}, nil
+}
+
+func normalizeModrinthModpackLoader(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "fabric", "forge", "neoforge", "quilt":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+// SearchModpacks queries Modrinth for modpacks optionally filtered by loader and Minecraft version.
+func (s *Service) SearchModpacks(ctx context.Context, mcVersion, loader, query string, limit int) ([]model.AddonProject, error) {
+	page, err := s.SearchModpacksPage(ctx, mcVersion, loader, query, limit, 0)
+	if err != nil {
+		return nil, err
+	}
+	return page.Items, nil
+}
+
+// SearchModpacksPage queries a paginated slice of Modrinth modpacks optionally filtered by loader and Minecraft version.
+func (s *Service) SearchModpacksPage(ctx context.Context, mcVersion, loader, query string, limit, offset int) (model.ModpackSearchPage, error) {
+	if limit <= 0 || limit > 40 {
+		limit = 24
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	qTrim := strings.TrimSpace(query)
+	facets := [][]string{
+		{"project_type:modpack"},
+	}
+	if l := normalizeModrinthModpackLoader(loader); l != "" {
+		facets = append(facets, []string{"categories:" + l})
+	}
+	if mv := strings.TrimSpace(mcVersion); mv != "" {
+		facets = append(facets, []string{"versions:" + mv})
+	}
+	rawFacets, _ := json.Marshal(facets)
+	params := url.Values{}
+	if qTrim != "" {
+		params.Set("query", qTrim)
+	}
+	params.Set("facets", string(rawFacets))
+	params.Set("limit", fmt.Sprintf("%d", limit))
+	if offset > 0 {
+		params.Set("offset", fmt.Sprintf("%d", offset))
+	}
+	if qTrim == "" {
+		params.Set("index", "downloads")
+	}
+
+	var parsed searchResponse
+	if err := s.fetchJSON(ctx, s.apiBase()+"/search?"+params.Encode(), &parsed); err != nil {
+		return model.ModpackSearchPage{}, err
+	}
+	out := make([]model.AddonProject, 0, len(parsed.Hits))
+	for _, h := range parsed.Hits {
+		websiteURL := ""
+		if slug := strings.TrimSpace(h.Slug); slug != "" {
+			websiteURL = "https://modrinth.com/modpack/" + url.PathEscape(slug)
+		}
+		out = append(out, model.AddonProject{
+			ID:          h.ProjectID,
+			Slug:        h.Slug,
+			Title:       h.Title,
+			Description: h.Description,
+			Author:      h.Author,
+			IconURL:     sanitizeModrinthIconURL(h.IconURL),
+			Downloads:   h.Downloads,
+			Categories:  h.Categories,
+			ProjectType: "modpack",
+			Source:      "modrinth",
+			WebsiteURL:  websiteURL,
+		})
+	}
+	total := parsed.TotalHits
+	if total <= 0 {
+		total = offset + len(out)
+	}
+	hasMore := len(out) > 0 && offset+len(out) < total
+	return model.ModpackSearchPage{
+		Items:   out,
+		Total:   total,
+		Offset:  offset,
+		HasMore: hasMore,
+	}, nil
+}
+
+// FetchProjectMeta fetches basic Modrinth project metadata.
+func (s *Service) FetchProjectMeta(ctx context.Context, projectID string) (ProjectMeta, error) {
+	var meta ProjectMeta
+	err := s.fetchJSON(ctx, fmt.Sprintf("%s/project/%s", s.apiBase(), url.PathEscape(strings.TrimSpace(projectID))), &meta)
+	meta.IconURL = sanitizeModrinthIconURL(meta.IconURL)
+	return meta, err
+}
+
+// FetchProjectVersions fetches published versions for a Modrinth project.
+func (s *Service) FetchProjectVersions(ctx context.Context, projectID string, loaders, gameVersions []string) ([]ProjectVersion, error) {
+	params := url.Values{}
+	if len(loaders) > 0 {
+		raw, _ := json.Marshal(loaders)
+		params.Set("loaders", string(raw))
+	}
+	if len(gameVersions) > 0 {
+		raw, _ := json.Marshal(gameVersions)
+		params.Set("game_versions", string(raw))
+	}
+	endpoint := fmt.Sprintf("%s/project/%s/version", s.apiBase(), url.PathEscape(strings.TrimSpace(projectID)))
+	if encoded := params.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	var vers []ProjectVersion
+	if err := s.fetchJSON(ctx, endpoint, &vers); err != nil {
+		return nil, err
+	}
+	return vers, nil
+}
+
+// DownloadVerified downloads targetURL to destPath verifying cryptographic checksum against Modrinth's CDN allowlist.
+func (s *Service) DownloadVerified(ctx context.Context, targetURL, destPath, hashAlg, expectedHash string) error {
+	return s.downloadVerified(ctx, targetURL, destPath, hashAlg, expectedHash)
 }
 
 // Install downloads the latest compatible version of projectID into the server's default addon folder.
@@ -419,7 +769,7 @@ func (s *Service) installRecursive(
 	}
 
 	var versions []versionResponse
-	endpoint := fmt.Sprintf("%s/project/%s/versions?%s", baseURL, url.PathEscape(projectID), params.Encode())
+	endpoint := fmt.Sprintf("%s/project/%s/version?%s", s.apiBase(), url.PathEscape(projectID), params.Encode())
 	if err := s.fetchJSON(ctx, endpoint, &versions); err != nil {
 		return "", err
 	}
@@ -427,8 +777,10 @@ func (s *Service) installRecursive(
 	if len(versions) == 0 && folder == "plugins" && inst.MCVersion != "" {
 		fallbackParams := url.Values{}
 		fallbackParams.Set("loaders", string(loadersJSON))
-		fallbackURL := fmt.Sprintf("%s/project/%s/versions?%s", baseURL, url.PathEscape(projectID), fallbackParams.Encode())
-		_ = s.fetchJSON(ctx, fallbackURL, &versions)
+		fallbackURL := fmt.Sprintf("%s/project/%s/version?%s", s.apiBase(), url.PathEscape(projectID), fallbackParams.Encode())
+		if fbErr := s.fetchJSON(ctx, fallbackURL, &versions); fbErr != nil && len(versions) == 0 {
+			return "", fbErr
+		}
 	}
 
 	// Strictly pick a version whose declared loaders match our exact target loader(s)
@@ -447,10 +799,17 @@ func (s *Service) installRecursive(
 		return "", fmt.Errorf("la versión %s no contiene archivos descargables", chosen.VersionNumber)
 	}
 	file := chosen.Files[0]
+	foundJar := false
 	for _, f := range chosen.Files {
-		if f.Primary {
+		isJar := strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.Filename)), ".jar")
+		if isJar && f.Primary {
 			file = f
+			foundJar = true
 			break
+		}
+		if isJar && !foundJar {
+			file = f
+			foundJar = true
 		}
 	}
 
@@ -567,8 +926,10 @@ func (s *Service) waitRateLimit(ctx context.Context) error {
 }
 
 func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) error {
-	if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
-		return err
+	if !s.testSkipHosts {
+		if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	if entry, ok := s.cache[targetURL]; ok && time.Now().Before(entry.expiresAt) {
@@ -597,7 +958,7 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) erro
 			if errors.Is(err, context.Canceled) {
 				return context.Canceled
 			}
-			lastErr = fmt.Errorf("error de red al consultar %s: %w", targetURL, err)
+			lastErr = fmt.Errorf("error de red al consultar Modrinth: %w", err)
 			t := time.NewTimer(time.Duration(attempt+1) * 600 * time.Millisecond)
 			select {
 			case <-ctx.Done():
@@ -616,7 +977,7 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) erro
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("el servidor respondió HTTP %d", resp.StatusCode)
+			lastErr = fmt.Errorf("Modrinth respondió HTTP %d", resp.StatusCode)
 			wait := time.Duration(attempt+1) * 800 * time.Millisecond
 			if ra := resp.Header.Get("Retry-After"); ra != "" {
 				if secs, perr := strconv.Atoi(strings.TrimSpace(ra)); perr == nil && secs > 0 && secs <= 10 {
@@ -634,7 +995,7 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL string, out any) erro
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("el servidor respondió HTTP %d", resp.StatusCode)
+			return fmt.Errorf("Modrinth respondió HTTP %d", resp.StatusCode)
 		}
 		if readErr != nil {
 			lastErr = readErr
@@ -718,8 +1079,10 @@ func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, has
 	if _, _, err := newAddonHasher(hashAlg, expectedHash); err != nil {
 		return err
 	}
-	if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
-		return err
+	if !s.testSkipHosts {
+		if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
+			return err
+		}
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -745,8 +1108,10 @@ func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, has
 }
 
 func (s *Service) downloadVerifiedOnce(ctx context.Context, targetURL, destPath, hashAlg, expectedHash string) (bool, error) {
-	if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
-		return false, err
+	if !s.testSkipHosts {
+		if _, err := safenet.ValidateHTTPSURL(targetURL, modrinthAllowedHosts); err != nil {
+			return false, err
+		}
 	}
 	hasher, expHex, err := newAddonHasher(hashAlg, expectedHash)
 	if err != nil {

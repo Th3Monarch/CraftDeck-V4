@@ -119,7 +119,15 @@ func NewSafeTransport(responseHeaderTimeout time.Duration) *http.Transport {
 				if IsForbiddenIP(ipAddr.IP) {
 					continue
 				}
-				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				dialCtx := ctx
+				var cancel context.CancelFunc
+				if len(ips) > 1 {
+					dialCtx, cancel = context.WithTimeout(ctx, 6*time.Second)
+				}
+				conn, derr := dialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if cancel != nil {
+					cancel()
+				}
 				if derr == nil {
 					return conn, nil
 				}

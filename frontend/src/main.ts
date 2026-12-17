@@ -40,7 +40,7 @@ import { mountPlayersTab } from './components/playersTab';
 import { openSettingsModal } from './components/settingsModal';
 import { renderSidebar } from './components/sidebar';
 import { showConfirmDialog, showPromptDialog, showToast, ToastType } from './components/toast';
-import { openCreateWizard } from './components/wizard';
+import { CreateWizardOptions, openCreateWizard } from './components/wizard';
 import { mountWorldsFilesTab } from './components/worldsFilesTab';
 import { setLanguage, t } from './i18n';
 import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta, isPluginServerType } from './utils/dom';
@@ -65,11 +65,12 @@ const state = {
   javaList: [] as model.JavaInstallation[],
   media: {} as Record<string, string>,
   settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
-  sysInfo: new model.SystemInfo({ appVersion: '4.0.2', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.0.4', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
   appUpdate: null as model.AppUpdateInfo | null,
   selectedId: null as string | null,
   activeTab: 'console' as ActiveTab,
   pendingAddonSearch: '',
+  pendingScrollToDataPacks: false,
   consoleHandle: null as ConsoleTabHandle | null,
   networkHandle: null as NetworkTabHandle | null,
   tunnel: null as model.TunnelStatus | null,
@@ -150,14 +151,14 @@ function redrawSidebar() {
         redrawSidebar();
         renderWorkspace();
       },
-      onNewServer: handleNewServer,
+      onNewServer: () => handleNewServer(),
       onImportServer: handleImportServer,
       onOpenSettings: (initialTab = 'general') => {
         openSettingsModal(
           state.settings,
           state.media,
           state.javaList,
-          state.sysInfo.appVersion || '4.0.2',
+          state.sysInfo.appVersion || '4.0.4',
           (next) => {
             state.settings = next;
             applyAppearance(state.settings, state.media);
@@ -181,15 +182,19 @@ function redrawSidebar() {
   );
 }
 
-function handleNewServer() {
-  openCreateWizard(state.sysInfo, async (created) => {
-    state.servers.push(created);
-    state.javaList = (await DetectJavaInstallations().catch(() => state.javaList)) || state.javaList;
-    state.selectedId = created.id;
-    state.activeTab = 'console';
-    redrawSidebar();
-    renderWorkspace();
-  });
+function handleNewServer(opts?: CreateWizardOptions) {
+  openCreateWizard(
+    state.sysInfo,
+    async (created) => {
+      state.servers.push(created);
+      state.javaList = (await DetectJavaInstallations().catch(() => state.javaList)) || state.javaList;
+      state.selectedId = created.id;
+      state.activeTab = 'console';
+      redrawSidebar();
+      renderWorkspace();
+    },
+    opts,
+  );
 }
 
 async function handleImportServer() {
@@ -416,7 +421,23 @@ async function renderActiveTab(inst: model.ServerInstance) {
   } else if (state.activeTab === 'addons') {
     const q = state.pendingAddonSearch;
     state.pendingAddonSearch = '';
-    await mountAddonsTab(mountHost, inst, q);
+    await mountAddonsTab(
+      mountHost,
+      inst,
+      q,
+      () => {
+        state.activeTab = 'worlds';
+        state.pendingScrollToDataPacks = true;
+        renderWorkspace();
+      },
+      (mpOpts) => {
+        handleNewServer({
+          initialMode: 'modpack',
+          initialModpackSource: mpOpts.source,
+          initialModpackQuery: mpOpts.query,
+        });
+      },
+    );
   } else if (state.activeTab === 'worlds') {
     await mountWorldsFilesTab(
       mountHost,
@@ -431,6 +452,12 @@ async function renderActiveTab(inst: model.ServerInstance) {
         renderWorkspace();
       },
     );
+    if (state.pendingScrollToDataPacks && seq === tabMountSeq && state.activeTab === 'worlds') {
+      state.pendingScrollToDataPacks = false;
+      requestAnimationFrame(() => {
+        document.getElementById('world-datapacks-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
   } else if (state.activeTab === 'players') {
     await mountPlayersTab(mountHost, inst, st);
   } else if (state.activeTab === 'network') {
@@ -555,7 +582,7 @@ function renderWorkspace() {
             showToast(errorMessage(err), 'error');
           }
         },
-        onNewServer: handleNewServer,
+        onNewServer: () => handleNewServer(),
         onImportServer: handleImportServer,
       },
     );

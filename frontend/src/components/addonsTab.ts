@@ -2,25 +2,44 @@ import {
   DeleteAddon,
   GetAddonCapabilities,
   ImportLocalAddon,
-  InstallAddon,
+  InstallAddonFrom,
   InstallGeyserCrossplay,
   ListInstalledAddons,
-  SearchAddons,
+  OpenExternalURL,
+  SearchAddonsFrom,
   ToggleAddon,
 } from '../../wailsjs/go/main/App';
 import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import { clearChildren, el, errorMessage, isPluginServerType, supportsGeyserCrossplay } from '../utils/dom';
 import { icon } from '../utils/icons';
+import { openApplyModpackModal } from './modpackModal';
 import { showConfirmDialog, showToast } from './toast';
 
 type AddonKind = 'mods' | 'plugins';
+type AddonSource = 'modrinth' | 'curseforge';
 
-function safeModrinthIconUrl(raw?: string): string {
+function safeAddonIconUrl(raw?: string): string {
   if (!raw) return '';
   try {
     const u = new URL(raw);
-    if (u.protocol === 'https:' && u.hostname === 'cdn.modrinth.com') {
+    if (u.protocol === 'https:' && (u.hostname === 'cdn.modrinth.com' || u.hostname === 'media.forgecdn.net')) {
+      return u.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return '';
+}
+
+function safeExternalAddonUrl(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    if (
+      u.protocol === 'https:' &&
+      (u.hostname === 'modrinth.com' || u.hostname === 'www.curseforge.com' || u.hostname === 'curseforge.com')
+    ) {
       return u.toString();
     }
   } catch {
@@ -64,6 +83,8 @@ export async function mountAddonsTab(
   container: HTMLElement,
   inst: model.ServerInstance,
   initialSearch = '',
+  onOpenDataPacks?: () => void,
+  onCreateFromModpack?: (opts: { source: 'modrinth' | 'curseforge' | 'local'; query: string }) => void,
 ): Promise<void> {
   clearChildren(container);
 
@@ -84,13 +105,34 @@ export async function mountAddonsTab(
   }
 
   if (!caps.supportsMods && !caps.supportsPlugins) {
+    const dpBtn = onOpenDataPacks
+      ? el(
+          'button',
+          { className: 'btn btn-primary btn-sm', style: 'margin-top:10px;' },
+          icon('package', 14),
+          t('addons.openDataPacksBtn'),
+        )
+      : null;
+    if (dpBtn && onOpenDataPacks) {
+      dpBtn.addEventListener('click', onOpenDataPacks);
+    }
     container.appendChild(
-      el('div', { className: 'card' }, el('div', { className: 'empty-box' }, t('addons.vanillaUnsupported'))),
+      el(
+        'div',
+        { className: 'card' },
+        el(
+          'div',
+          { className: 'empty-box' },
+          el('div', {}, t('addons.vanillaUnsupported')),
+          dpBtn,
+        ),
+      ),
     );
     return;
   }
 
   let activeKind: AddonKind = caps.supportsMods ? 'mods' : 'plugins';
+  let activeSource: AddonSource = 'modrinth';
   let subView: 'installed' | 'explore' = initialSearch ? 'explore' : 'installed';
   let searchQuery = initialSearch;
   let installed: model.InstalledAddon[] = [];
@@ -99,6 +141,8 @@ export async function mountAddonsTab(
   let hasGeyserInstalled = false;
   let catalog: model.AddonProject[] = [];
   let loadingCatalog = false;
+  let catalogSeq = 0;
+  let catalogError: string | null = null;
 
   const getKindLabel = () => (activeKind === 'plugins' ? t('tabs.plugins') : t('tabs.mods'));
   const getTargetLoaderDisplay = () => {
@@ -132,6 +176,7 @@ export async function mountAddonsTab(
     if (activeKind === nextKind) return;
     activeKind = nextKind;
     catalog = [];
+    catalogError = null;
     updateHybridBar();
     await loadInstalled();
     if (subView === 'explore') {
@@ -186,6 +231,39 @@ export async function mountAddonsTab(
   });
 
   const topActions = el('div', { className: 'input-row' }, importBtn);
+
+  if (onOpenDataPacks) {
+    const dpJumpBtn = el(
+      'button',
+      { className: 'btn btn-ghost btn-sm' },
+      icon('package', 13),
+      t('addons.openDataPacksShort'),
+    );
+    dpJumpBtn.addEventListener('click', onOpenDataPacks);
+    topActions.prepend(dpJumpBtn);
+  }
+
+  if (caps.supportsMods) {
+    const modpackBtn = el(
+      'button',
+      { className: 'btn btn-ghost btn-sm' },
+      icon('archive', 13),
+      t('modpacks.installBtn'),
+    );
+    modpackBtn.addEventListener('click', () => {
+      openApplyModpackModal(
+        inst,
+        caps.modLoader || inst.type,
+        () => {
+          subView = 'installed';
+          catalog = [];
+          void loadInstalled(true).then(() => renderBody());
+        },
+        onCreateFromModpack,
+      );
+    });
+    topActions.prepend(modpackBtn);
+  }
 
   if (caps.supportsGeyser) {
     const geyserBtn = el(
@@ -264,16 +342,25 @@ export async function mountAddonsTab(
   };
 
   const loadCatalog = async () => {
+    const seq = ++catalogSeq;
     loadingCatalog = true;
+    catalogError = null;
     renderBody();
     try {
-      catalog = (await SearchAddons(inst.id, activeKind, searchQuery)) || [];
+      const res = (await SearchAddonsFrom(inst.id, activeSource, activeKind, searchQuery)) || [];
+      if (seq !== catalogSeq) return;
+      catalog = res;
     } catch (err) {
-      showToast(errorMessage(err), 'error');
+      if (seq !== catalogSeq) return;
+      const msg = errorMessage(err);
+      catalogError = msg;
+      showToast(msg, 'error');
       catalog = [];
     } finally {
-      loadingCatalog = false;
-      renderBody();
+      if (seq === catalogSeq) {
+        loadingCatalog = false;
+        renderBody();
+      }
     }
   };
 
@@ -412,6 +499,29 @@ export async function mountAddonsTab(
     }) as HTMLInputElement;
     const searchBtn = el('button', { className: 'btn btn-primary' }, icon('search', 14), t('common.search'));
 
+    const modrinthSrcBtn = el(
+      'button',
+      { type: 'button', className: `filter-pill${activeSource === 'modrinth' ? ' active' : ''}` },
+      'Modrinth',
+    ) as HTMLButtonElement;
+    const curseForgeSrcBtn = el(
+      'button',
+      { type: 'button', className: `filter-pill${activeSource === 'curseforge' ? ' active' : ''}` },
+      'CurseForge',
+    ) as HTMLButtonElement;
+
+    const switchSource = (next: AddonSource) => {
+      if (activeSource === next) return;
+      activeSource = next;
+      catalog = [];
+      catalogError = null;
+      void loadCatalog();
+    };
+    modrinthSrcBtn.addEventListener('click', () => switchSource('modrinth'));
+    curseForgeSrcBtn.addEventListener('click', () => switchSource('curseforge'));
+
+    const sourceSwitch = el('div', { className: 'filter-group addon-source-switch' }, modrinthSrcBtn, curseForgeSrcBtn);
+
     const doSearch = () => {
       searchQuery = searchInput.value;
       loadCatalog();
@@ -421,10 +531,29 @@ export async function mountAddonsTab(
       if (e.key === 'Enter') doSearch();
     });
 
-    bodyWrap.appendChild(el('div', { className: 'input-row' }, searchInput, searchBtn));
+    bodyWrap.appendChild(el('div', { className: 'input-row' }, searchInput, searchBtn, sourceSwitch));
 
+    const sourceDisplay = activeSource === 'curseforge' ? 'CurseForge' : 'Modrinth';
     if (loadingCatalog) {
-      bodyWrap.appendChild(el('div', { className: 'empty-box' }, t('addons.searching', { kind: kindLabel.toLowerCase() })));
+      bodyWrap.appendChild(
+        el('div', { className: 'empty-box' }, t('addons.searching', { kind: kindLabel.toLowerCase(), source: sourceDisplay })),
+      );
+      return;
+    }
+
+    if (catalogError) {
+      const retryBtn = el('button', { type: 'button', className: 'btn btn-primary btn-sm' }, t('addons.retryBtn'));
+      retryBtn.addEventListener('click', () => {
+        void loadCatalog();
+      });
+      bodyWrap.appendChild(
+        el(
+          'div',
+          { className: 'empty-box' },
+          el('p', { style: 'margin-bottom:10px;color:#fca5a5;' }, t('addons.loadError', { source: sourceDisplay, error: catalogError })),
+          retryBtn,
+        ),
+      );
       return;
     }
 
@@ -437,28 +566,86 @@ export async function mountAddonsTab(
 
     const grid = el('div', { className: 'addon-grid' });
     for (const proj of catalog) {
-      const safeIcon = safeModrinthIconUrl(proj.iconUrl);
+      const safeIcon = safeAddonIconUrl(proj.iconUrl);
+      const safePage = safeExternalAddonUrl(proj.websiteUrl);
       const img = safeIcon
         ? el('img', { className: 'addon-icon', src: safeIcon, alt: proj.title, loading: 'lazy', referrerpolicy: 'no-referrer' })
         : el('div', { className: 'addon-icon', style: 'display:flex;align-items:center;justify-content:center;' }, icon('package', 20));
 
-      const installBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('download', 13), t('addons.install')) as HTMLButtonElement;
-      installBtn.addEventListener('click', async () => {
-        installBtn.disabled = true;
-        installBtn.textContent = t('addons.installing');
-        try {
-          const res = await InstallAddon(inst.id, activeKind, proj.id);
-          const deps = res.dependencies.length > 0 ? t('addons.depsSuffix', { count: res.dependencies.length }) : '';
-          showToast(t('addons.installedToast', { file: res.fileName, deps }), 'success', 4000);
-          installBtn.textContent = t('addons.installed');
-          await loadInstalled();
-        } catch (err) {
-          showToast(errorMessage(err), 'error', 5000);
-          installBtn.disabled = false;
-          clearChildren(installBtn);
-          installBtn.append(icon('download', 13), document.createTextNode(t('addons.install')));
-        }
-      });
+      const titleEl = safePage
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'addon-title addon-title-link',
+              title: t('addons.openPageTooltip'),
+            },
+            proj.title,
+          )
+        : el('div', { className: 'addon-title' }, proj.title);
+      if (safePage) {
+        titleEl.addEventListener('click', () => {
+          void OpenExternalURL(safePage);
+        });
+      }
+
+      const isPluginBadge = activeKind === 'plugins' || proj.projectType === 'plugin';
+      const metaBadges: HTMLElement[] = [
+        el(
+          'span',
+          { className: `badge ${isPluginBadge ? 'badge-ok' : 'badge-neutral'}` },
+          isPluginBadge ? t('addons.badgePlugin') : t('addons.badgeMod'),
+        ),
+        el('span', { className: 'badge badge-neutral' }, t('addons.downloads', { count: formatDownloads(proj.downloads), author: proj.author })),
+      ];
+      if (proj.source === 'curseforge' && proj.gameVersionHint) {
+        metaBadges.push(el('span', { className: 'badge badge-curseforge' }, `MC ${proj.gameVersionHint}`));
+      }
+      if (proj.manualDownloadOnly) {
+        metaBadges.push(el('span', { className: 'badge badge-warn' }, t('addons.manualDownloadBadge')));
+      }
+
+      let actionBtn: HTMLButtonElement;
+      if (proj.manualDownloadOnly && safePage) {
+        actionBtn = el(
+          'button',
+          { type: 'button', className: 'btn btn-sm' },
+          icon('globe', 13),
+          t('addons.openInCurseForge'),
+        ) as HTMLButtonElement;
+        actionBtn.addEventListener('click', () => {
+          void OpenExternalURL(safePage);
+        });
+      } else {
+        actionBtn = el(
+          'button',
+          { className: 'btn btn-primary btn-sm' },
+          icon('download', 13),
+          t('addons.install'),
+        ) as HTMLButtonElement;
+        actionBtn.addEventListener('click', async () => {
+          actionBtn.disabled = true;
+          actionBtn.textContent = t('addons.installing');
+          try {
+            const installSrc = proj.source === 'curseforge' ? 'curseforge' : 'modrinth';
+            const res = await InstallAddonFrom(inst.id, installSrc, activeKind, proj.id);
+            const deps = res.dependencies.length > 0 ? t('addons.depsSuffix', { count: res.dependencies.length }) : '';
+            if (res.manualDependencies && res.manualDependencies.length > 0) {
+              const depNames = res.manualDependencies.map((d) => d.name).join(', ');
+              showToast(t('addons.manualDepsWarn', { file: res.fileName, deps: depNames }), 'info', 7000);
+            } else {
+              showToast(t('addons.installedToast', { file: res.fileName, deps }), 'success', 4000);
+            }
+            actionBtn.textContent = t('addons.installed');
+            await loadInstalled();
+          } catch (err) {
+            showToast(errorMessage(err), 'error', 5000);
+            actionBtn.disabled = false;
+            clearChildren(actionBtn);
+            actionBtn.append(icon('download', 13), document.createTextNode(t('addons.install')));
+          }
+        });
+      }
 
       grid.appendChild(
         el(
@@ -468,13 +655,13 @@ export async function mountAddonsTab(
           el(
             'div',
             { className: 'addon-body' },
-            el('div', { className: 'addon-title' }, proj.title),
+            titleEl,
             el('div', { className: 'addon-desc' }, proj.description || t('addons.noDesc')),
             el(
               'div',
               { className: 'addon-foot' },
-              el('span', { className: 'badge badge-neutral' }, t('addons.downloads', { count: formatDownloads(proj.downloads), author: proj.author })),
-              installBtn,
+              el('div', { className: 'addon-badges' }, ...metaBadges),
+              actionBtn,
             ),
           ),
         ),

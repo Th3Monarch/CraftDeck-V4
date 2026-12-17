@@ -1,11 +1,13 @@
 package worlds
 
 import (
+	"archive/zip"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -119,5 +121,58 @@ func TestWorldsSecurityTraversalBombAndSymlinkClone(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(cloneDir, "normal.txt")); err != nil {
 			t.Fatalf("CloneDirectory missed regular file: %v", err)
 		}
+	}
+}
+
+func TestDataPacksLifecycleAndValidation(t *testing.T) {
+	srvDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(srvDir, "server.properties"), []byte("level-name=mi_mundo\n"), 0o644)
+
+	dpDir, levelName, err := ResolveDataPacksDir(srvDir)
+	if err != nil || levelName != "mi_mundo" {
+		t.Fatalf("ResolveDataPacksDir failed: dir=%q level=%q err=%v", dpDir, levelName, err)
+	}
+
+	tmpSrc := t.TempDir()
+	validZip := filepath.Join(tmpSrc, "terralith.zip")
+	f, _ := os.Create(validZip)
+	zw := zip.NewWriter(f)
+	w, _ := zw.Create("pack.mcmeta")
+	_, _ = w.Write([]byte(`{"pack":{"pack_format":48,"description":"test"}}`))
+	_ = zw.Close()
+	_ = f.Close()
+
+	badZip := filepath.Join(tmpSrc, "not_a_datapack.zip")
+	f2, _ := os.Create(badZip)
+	zw2 := zip.NewWriter(f2)
+	w2, _ := zw2.Create("readme.txt")
+	_, _ = w2.Write([]byte("missing pack.mcmeta"))
+	_ = zw2.Close()
+	_ = f2.Close()
+
+	if _, err := ImportLocalDataPack(srvDir, badZip); err == nil || !strings.Contains(err.Error(), "pack.mcmeta") {
+		t.Fatalf("expected invalid datapack without pack.mcmeta to fail, got %v", err)
+	}
+
+	imported, err := ImportLocalDataPack(srvDir, validZip)
+	if err != nil || imported != "terralith.zip" {
+		t.Fatalf("ImportLocalDataPack failed: %q err=%v", imported, err)
+	}
+
+	list, err := ListDataPacks(srvDir)
+	if err != nil || len(list) != 1 || !list[0].Enabled || list[0].Folder != "datapacks" {
+		t.Fatalf("unexpected ListDataPacks: %+v err=%v", list, err)
+	}
+
+	newName, err := ToggleDataPack(srvDir, "terralith.zip")
+	if err != nil || newName != "terralith.zip.disabled" {
+		t.Fatalf("ToggleDataPack disable failed: %q err=%v", newName, err)
+	}
+
+	if err := DeleteDataPack(srvDir, "../escape.zip"); err == nil {
+		t.Fatal("expected traversal delete to fail")
+	}
+	if err := DeleteDataPack(srvDir, "terralith.zip.disabled"); err != nil {
+		t.Fatalf("DeleteDataPack failed: %v", err)
 	}
 }

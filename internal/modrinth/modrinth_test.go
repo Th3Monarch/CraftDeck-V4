@@ -2,6 +2,11 @@ package modrinth
 
 import (
 	"context"
+	"crypto/sha512"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,6 +151,28 @@ func TestLiveModrinthSearch(t *testing.T) {
 	t.Logf("OK modrinth  | hits=%d | top=%s (%d downloads)", len(hits), hits[0].Title, hits[0].Downloads)
 }
 
+func TestLiveModrinthSearchModpacks(t *testing.T) {
+	if os.Getenv("LIVE_API_TEST") != "1" {
+		t.Skip("set LIVE_API_TEST=1 to run live Modrinth modpack search test")
+	}
+	svc := NewService()
+	allHits, err := svc.SearchModpacks(context.Background(), "", "", "", 5)
+	if err != nil {
+		t.Fatalf("Modrinth SearchModpacks(all) failed: %v", err)
+	}
+	if len(allHits) == 0 {
+		t.Fatal("expected >= 1 Modrinth modpack hit without version filter")
+	}
+	forgeHits, err := svc.SearchModpacks(context.Background(), "26.3", "forge", "", 5)
+	if err != nil {
+		t.Fatalf("Modrinth SearchModpacks(forge 26.3) failed: %v", err)
+	}
+	if len(forgeHits) == 0 {
+		t.Fatal("expected >= 1 Modrinth modpack hit for forge 26.3")
+	}
+	t.Logf("OK modrinth modpacks | all=%d (%s) | forge26.3=%d (%s)", len(allHits), allHits[0].Title, len(forgeHits), forgeHits[0].Title)
+}
+
 func TestLiveGeyserCrossplayInstall(t *testing.T) {
 	if os.Getenv("LIVE_API_TEST") != "1" {
 		t.Skip("set LIVE_API_TEST=1 to run live GeyserMC + Floodgate download test")
@@ -206,5 +233,101 @@ func TestModrinthSecurityValidation(t *testing.T) {
 	}
 	if err := svc.downloadVerified(ctx, "https://127.0.0.1/x.jar", dest, "sha256", strings.Repeat("a", 64)); err == nil {
 		t.Fatal("expected loopback SSRF URL to be rejected")
+	}
+}
+
+func TestModrinthSingularVersionEndpointAndFacets(t *testing.T) {
+	facets := BuildSearchFacetsForKind(model.ServerInstance{Type: model.TypePaperMC, MCVersion: "26.3"}, "plugins")
+	if !strings.Contains(facets, `"server_side:required"`) || !strings.Contains(facets, `"server_side:optional"`) {
+		t.Fatalf("expected server_side facet in %s", facets)
+	}
+
+	jarBytes := []byte("fake-paper-plugin-jar-bytes")
+	sum := sha512.Sum512(jarBytes)
+	hash512 := hex.EncodeToString(sum[:])
+
+	var sawPluralRoute bool
+	var sawSingularRoute bool
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/search":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hits": []map[string]any{
+					{
+						"project_id":   "1u6JkXh5",
+						"slug":         "worldedit",
+						"title":        "WorldEdit",
+						"description":  "Map editor",
+						"author":       "sk89q",
+						"downloads":    1000,
+						"project_type": "mod",
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/versions"):
+			sawPluralRoute = true
+			http.Error(w, `{"error":"not_found"}`, http.StatusNotFound)
+		case r.URL.Path == "/project/1u6JkXh5/version":
+			sawSingularRoute = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":             "v1",
+					"version_number": "7.4.6",
+					"loaders":        []string{"paper", "spigot", "bukkit"},
+					"files": []map[string]any{
+						{
+							"url":      srvURL + "/cdn/worldedit-bukkit-7.4.6.jar",
+							"filename": "worldedit-bukkit-7.4.6.jar",
+							"primary":  true,
+							"hashes":   map[string]string{"sha512": hash512},
+						},
+					},
+				},
+			})
+		case r.URL.Path == "/cdn/worldedit-bukkit-7.4.6.jar":
+			_, _ = w.Write(jarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	svc := &Service{
+		baseURL:       srv.URL,
+		client:        srv.Client(),
+		testSkipHosts: true,
+		cache:         make(map[string]jsonCacheEntry),
+	}
+
+	dir := t.TempDir()
+	inst := model.ServerInstance{Dir: dir, Type: model.TypePaperMC, MCVersion: "26.3"}
+
+	hits, err := svc.SearchByKind(context.Background(), inst, "plugins", "worldedit", 10)
+	if err != nil {
+		t.Fatalf("SearchByKind failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].ProjectType != "plugin" {
+		t.Fatalf("expected dual project mapped as plugin, got %+v", hits)
+	}
+
+	res, err := svc.InstallByKind(context.Background(), inst, "plugins", "1u6JkXh5")
+	if err != nil {
+		t.Fatalf("InstallByKind failed: %v", err)
+	}
+	if sawPluralRoute {
+		t.Fatal("Modrinth client must NOT call plural /project/<id>/versions endpoint")
+	}
+	if !sawSingularRoute {
+		t.Fatal("Modrinth client did not call singular /project/<id>/version endpoint")
+	}
+	if res.FileName != "worldedit-bukkit-7.4.6.jar" {
+		t.Fatalf("unexpected filename %q", res.FileName)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "plugins", res.FileName)); err != nil {
+		t.Fatalf("expected installed plugin in plugins/: %v", err)
 	}
 }
