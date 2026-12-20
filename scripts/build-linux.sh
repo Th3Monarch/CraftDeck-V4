@@ -26,6 +26,7 @@ chmod +x "${RAW_BIN}"
 # ── 1. Package AppImage (x86_64) ────────────────────────────────────────────
 APPIMAGE_OUT="${BIN_DIR}/CraftDeck-v${VERSION}-linux-x86_64.AppImage"
 APPDIR="$(mktemp -d)"
+chmod 0755 "${APPDIR}"
 trap 'rm -rf "${APPDIR}" "${DEB_ROOT:-}"' EXIT
 
 mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/applications" "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
@@ -42,7 +43,7 @@ Comment=Local Minecraft Server Manager
 Exec=craftdeck
 Icon=craftdeck
 Terminal=false
-Categories=Game;Utility;
+Categories=Game;
 StartupWMClass=craftdeck
 EOF
 cp "${APPDIR}/craftdeck.desktop" "${APPDIR}/usr/share/applications/craftdeck.desktop"
@@ -70,6 +71,8 @@ if [[ -z "${APPIMAGETOOL}" ]]; then
 fi
 
 echo "==> Creating ${APPIMAGE_OUT}..."
+chmod -R a+rX "${APPDIR}"
+chmod 0755 "${APPDIR}/AppRun"
 rm -f "${APPIMAGE_OUT}"
 ARCH=x86_64 "${APPIMAGETOOL}" --appimage-extract-and-run "${APPDIR}" "${APPIMAGE_OUT}"
 chmod +x "${APPIMAGE_OUT}"
@@ -77,6 +80,7 @@ chmod +x "${APPIMAGE_OUT}"
 # ── 2. Package Debian (.deb, amd64) ─────────────────────────────────────────
 DEB_OUT="${BIN_DIR}/CraftDeck-v${VERSION}-linux-amd64.deb"
 DEB_ROOT="$(mktemp -d)"
+chmod 0755 "${DEB_ROOT}"
 mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
 cp "${RAW_BIN}" "${DEB_ROOT}/usr/bin/craftdeck"
 chmod 755 "${DEB_ROOT}/usr/bin/craftdeck"
@@ -99,6 +103,8 @@ Description: CraftDeck - Local Minecraft Server Manager
 EOF
 
 echo "==> Creating ${DEB_OUT}..."
+chmod 0755 "${DEB_ROOT}/DEBIAN"
+chmod -R a+rX "${DEB_ROOT}/usr"
 rm -f "${DEB_OUT}"
 dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_OUT}"
 
