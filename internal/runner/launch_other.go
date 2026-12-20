@@ -2,6 +2,13 @@
 
 package runner
 
-import "os/exec"
+import (
+	"os/exec"
+	"syscall"
+)
 
-func configureServerCmd(_ *exec.Cmd) {}
+func configureServerCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid: true,
+	}
+}

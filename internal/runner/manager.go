@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -124,7 +125,20 @@ func BuildJVMArgs(inst model.ServerInstance) []string {
 	}
 
 	if inst.LaunchMode == model.LaunchModeArgsFile && inst.ArgsFile != "" {
-		args = append(args, "@"+inst.ArgsFile, "nogui")
+		argsFile := inst.ArgsFile
+		// Automatically translate win_args.txt <-> unix_args.txt when a server is moved between Windows and Linux
+		if runtime.GOOS != "windows" && strings.EqualFold(filepath.Base(argsFile), "win_args.txt") {
+			candidate := filepath.Join(filepath.Dir(argsFile), "unix_args.txt")
+			if _, err := os.Stat(filepath.Join(inst.Dir, candidate)); err == nil {
+				argsFile = candidate
+			}
+		} else if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(argsFile), "unix_args.txt") {
+			candidate := filepath.Join(filepath.Dir(argsFile), "win_args.txt")
+			if _, err := os.Stat(filepath.Join(inst.Dir, candidate)); err == nil {
+				argsFile = candidate
+			}
+		}
+		args = append(args, "@"+argsFile, "nogui")
 	} else {
 		args = append(args, "-jar", inst.JarFile, "nogui")
 	}

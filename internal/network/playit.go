@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/paths"
 	"minecraft-server-manager/internal/safenet"
 )
 
@@ -134,11 +135,11 @@ func NewPlayitAgent(onChange func(model.TunnelStatus)) *PlayitAgent {
 }
 
 func managedToolsDir() (string, error) {
-	cfgDir, err := os.UserConfigDir()
+	dir, err := paths.AppConfigDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(cfgDir, "MinecraftServerManager", "tools"), nil
+	return filepath.Join(dir, "tools"), nil
 }
 
 func managedPlayitPath() (string, error) {
@@ -555,13 +556,19 @@ func ParsePlayitLine(rawLine string) (claimURL, publicAddr, hint string, running
 	if strings.Contains(lower, "tunnel running") || strings.Contains(lower, "connected to tunnel") {
 		running = true
 	}
+	binLabel := "playit"
+	osLabel := "Linux"
+	if runtime.GOOS == "windows" {
+		binLabel = "playit.exe"
+		osLabel = "Windows"
+	}
 	switch {
 	case strings.Contains(lower, "invalidcertificate") || strings.Contains(lower, "unknownissuer"):
-		hint = "Error de certificado TLS en playit.exe (falta el certificado raíz GTS Root R4 de Google Trust Services en Windows o un antivirus inspecciona HTTPS). Usa Pinggy.io (funciona sin certificados externos) o actualiza Windows Update."
+		hint = fmt.Sprintf("Error de certificado TLS en %s (falta el certificado raíz GTS Root R4 de Google Trust Services en %s o un antivirus inspecciona HTTPS). Usa Pinggy.io (funciona sin certificados externos).", binLabel, osLabel)
 	case strings.Contains(lower, "could not reach the playit api"):
-		hint = "playit.exe no pudo contactar con api.playit.gg. Revisa los logs abajo (causa común: certificado TLS en Windows o bloqueo de antivirus/firewall) o usa Pinggy.io."
+		hint = fmt.Sprintf("%s no pudo contactar con api.playit.gg. Revisa los logs abajo (posible bloqueo de firewall/certificado TLS) o usa Pinggy.io.", binLabel)
 	case strings.Contains(lower, "failed to send initial ping") || strings.Contains(lower, "ipv6"):
-		hint = "Error de red/IPv6 al contactar playit.gg. Verifica tu firewall de Windows o prueba Pinggy.io."
+		hint = fmt.Sprintf("Error de red/IPv6 al contactar playit.gg. Verifica el firewall de %s o prueba Pinggy.io.", osLabel)
 	case strings.Contains(lower, "secret") && (strings.Contains(lower, "invalid") || strings.Contains(lower, "expired") || strings.Contains(lower, "rejected")):
 		hint = "Tu vinculación (playit.toml) expiró o fue revocada. Usa el botón 'Reiniciar vinculación' para generar un enlace nuevo."
 	case strings.Contains(lower, "address already in use") || strings.Contains(lower, "bind"):
@@ -606,7 +613,11 @@ func (p *PlayitAgent) readOutput(cmd *exec.Cmd, r io.Reader) {
 		p.cmd = nil
 		p.status.Running = false
 		if err != nil && p.status.Hint == "" && len(p.status.RecentLogs) == 0 {
-			p.status.Hint = "playit.exe se cerró al instante. Verifica Windows Defender / SmartScreen o reinstala el CLI."
+			if runtime.GOOS == "windows" {
+				p.status.Hint = "playit.exe se cerró al instante. Verifica Windows Defender / SmartScreen o reinstala el CLI."
+			} else {
+				p.status.Hint = "El proceso playit se cerró al instante. Revisa los permisos de ejecución o reinstala el CLI."
+			}
 		}
 		p.status.StatusMessage = "Túnel playit.gg detenido"
 	}

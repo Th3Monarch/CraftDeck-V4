@@ -1,59 +1,74 @@
-# 🚀 CraftDeck v4.0.4 — Patch Log
+# 🚀 CraftDeck v4.0.5 — Patch Log
 
-Actualización centrada en el **Instalador NSIS oficial + Edición Portable + Auto-Actualizador 1-clic**, soporte completo de **Modpacks y DataPacks (Modrinth, CurseForge y Local)**, y la **Tienda Dual CurseForge + Modrinth** con mejoras clave de búsqueda, compatibilidad y estabilidad.
-
----
-
-## 📦 Instalador NSIS, Edición Portable y Auto-Actualizador
-
-- **Instalador oficial `CraftDeck-Setup-v4.0.4.exe`**:
-  - Instalación por usuario en `%LOCALAPPDATA%\Programs\CraftDeck` **sin requerir UAC (permisos de administrador)**.
-  - Asistente bilingüe (**Español / Inglés**) con verificación automática de Microsoft Edge WebView2 y espera limpia si hay una instancia abierta.
-  - Desinstalador seguro en *Agregar o quitar programas* que **preserva tus servidores, mundos y `%APPDATA%\MinecraftServerManager`**.
-- **Edición `CraftDeck-Portable-v4.0.4.exe` y verificación criptográfica**:
-  - Se mantiene el ejecutable portable independiente acompañado de `SHA256SUMS.txt` para comprobar la integridad de todos los artefactos.
-- **Auto-Actualizador 1-clic dentro de CraftDeck**:
-  - Botón de actualización directa desde **Inicio** y **Ajustes** con descarga verificada mediante **SHA-256 *fail-closed*** contra `SHA256SUMS.txt`.
-  - Protección activa para impedir el reinicio mientras haya servidores en ejecución y relanzamiento automático tras actualizar (`/S /RELAUNCH`).
-- **Pipeline CI/CD por tags `v*`**:
-  - Flujo automatizado en `.github/workflows/release.yml` para compilar Setup, Portable y `SHA256SUMS.txt`, preparado para firma Authenticode OSS con SignPath.io (`docs/SIGNPATH_SETUP.md`).
+Primera versión de CraftDeck con **soporte nativo para Linux (x86_64 · Beta)**, además de **instancia única (`SingleInstanceLock`)**, aviso nativo en la bandeja del sistema y cierre limpio desde el instalador y auto-actualizador (`/RELAUNCH`).
 
 ---
 
-## 🧩 Modpacks y DataPacks (Modrinth, CurseForge y Local)
+## 🐧 Soporte Nativo para Linux (x86_64 · Beta)
 
-- **Creación de servidores *Desde Modpack* y aplicación sobre servidores existentes**:
-  - Soporte para paquetes de **Modrinth** (`.mrpack`), **CurseForge** (`.zip`) y archivos locales.
-  - Filtros integrados por **versión de Minecraft** y **loader**, con paginación **`Cargar más`** y copia de seguridad preventiva antes de aplicar cambios sobre un servidor existente.
-- **Búsqueda y compatibilidad mejoradas**:
-  - Buscador en vivo con *debounce*, expansión inteligente *camelCase* (ej. `BetterMC` → `Better MC`), verificación multiversión real (`InspectRemoteModpackFor`) y prioridad a *Server Packs* en CurseForge con respaldo `manifest.json` y aviso de mods con descarga manual.
-- **Gestor integrado de DataPacks por mundo**:
-  - Búsqueda e instalación desde **Modrinth** y **CurseForge**, importación local `.zip`, activar/desactivar/eliminar sin perder archivos y envío de `/reload` en vivo (compatible incluso con servidores **Vanilla**).
+- **Paquetes oficiales `.AppImage` y `.deb`**:
+  - **`CraftDeck-v4.0.5-linux-x86_64.AppImage`** (universal para la mayoría de distribuciones x86_64).
+  - **`CraftDeck-v4.0.5-linux-amd64.deb`** (Ubuntu / Debian y derivadas).
+  - Compilados automáticamente en CI sobre `ubuntu-22.04` con **WebKit2GTK 4.1**, acompañados de **`SHA256SUMS.txt`** unificado con Windows.
+- **Rutas nativas, Java y Modloaders**:
+  - Configuración y datos en `~/.config/craftdeck` (en Windows se mantiene `%APPDATA%\MinecraftServerManager`).
+  - Descarga segura de Java en formato `.tar.gz` con detección automática de JDKs instalados en Linux.
+  - Soporte automático de **`unix_args.txt`** para servidores modernos de **Forge / NeoForge**.
+- **Bandeja del sistema D-Bus**:
+  - Integración nativa en Linux mediante **`StatusNotifierItem`** / `dbusmenu` y notificaciones de escritorio.
+  - Respaldo seguro con diálogo de confirmación si el entorno de escritorio no dispone de bandeja del sistema.
+- **Red, Firewall y Tailscale adaptados a Linux**:
+  - Detección automática de Firewall (**`ufw`** / **`firewalld`**) con apertura en 1 clic mediante **`pkexec`** y comando listo para copiar.
+  - Soporte de **Tailscale** en Linux con ayuda de permisos/operador.
+  - Interfaz multiplataforma que oculta automáticamente opciones exclusivas de Windows (como Radmin VPN).
+- **Auto-Actualizador 1-clic en Linux**:
+  - Actualización directa verificada mediante **SHA-256 *fail-closed*** para **`AppImage`** (reemplazo atómico y relanzamiento automático).
+  - Aviso directo para instalaciones **`.deb`** indicando la descarga del nuevo paquete.
 
 ---
 
-## 🛒 Tienda Dual CurseForge + Modrinth y Estabilidad
+## 🪟 Instancia Única, Bandeja y Actualizador (`/RELAUNCH`)
 
-- **Integración oficial de CurseForge**:
-  - Tienda unificada para mods, plugins, modpacks y datapacks mediante proxy oficial + soporte opcional de API key propia (BYOK) en **Ajustes**, con verificación **SHA-1** y resolución automática de dependencias.
-- **Correcciones y estabilidad de red**:
-  - Corrección de la consulta de versiones en Modrinth (`/v2/project/{id}/version`), fallback rápido **IPv6 → IPv4** en `internal/safenet` y filtrado estricto para evitar instalar mods de Forge/Fabric en servidores Paper/Spigot/Purpur desde CurseForge.
+- **Instancia única (`SingleInstanceLock`)**:
+  - Identificador fijo para la aplicación: al abrir una segunda instancia de CraftDeck, se restaura y trae al frente la ventana existente (incluso si estaba oculta en la bandeja del sistema) y la segunda instancia se cierra.
+- **Aviso nativo en bandeja**:
+  - La primera vez que CraftDeck se oculta a la bandeja muestra la notificación: *"CraftDeck sigue activo en la bandeja con tu servidor encendido"*.
+- **Cierre limpio en actualizaciones**:
+  - El instalador NSIS y el auto-actualizador (`/S /RELAUNCH`) ahora envían una señal de cierre limpio (`WM_CRAFTDECK_QUIT` / `WMTrayQuit`) para cerrar correctamente la app aunque esté oculta en la bandeja.
 
 ---
 
 ## ⚠️ Fase Beta y Compatibilidad
 
 - CraftDeck sigue en **fase de pruebas (beta)** y puede presentar fallos puntuales.
-- Disponible actualmente para **Windows** (versión para Linux en desarrollo).
+- Disponible para **Windows 10/11 (x64)** y **Linux (x86_64 · Beta)**.
 
 ---
 
 ## ⬇️ Descarga y Verificación
 
-1. **Recomendado:** descarga e instala **`CraftDeck-Setup-v4.0.4.exe`** desde los *Assets* de esta Release (o **`CraftDeck-Portable-v4.0.4.exe`** si prefieres no instalar).
+### Windows
+1. **Recomendado:** descarga e instala **`CraftDeck-Setup-v4.0.5.exe`** (o **`CraftDeck-Portable-v4.0.5.exe`** si prefieres no instalar) desde los *Assets* de esta Release.
 2. Verifica su integridad opcionalmente con **`SHA256SUMS.txt`**:
    ```powershell
-   Get-FileHash ".\CraftDeck-Setup-v4.0.4.exe" -Algorithm SHA256
+   Get-FileHash ".\CraftDeck-Setup-v4.0.5.exe" -Algorithm SHA256
    ```
-3. Web oficial: **https://craftdeck-minecraft.vercel.app/**
-4. Discord oficial: **https://discord.gg/Mw46Dmacma**
+
+### Linux (x86_64 · Beta)
+1. **AppImage (universal):**
+   ```bash
+   chmod +x CraftDeck-v4.0.5-linux-x86_64.AppImage
+   ./CraftDeck-v4.0.5-linux-x86_64.AppImage
+   ```
+2. **Debian / Ubuntu (`.deb`):**
+   ```bash
+   sudo apt install ./CraftDeck-v4.0.5-linux-amd64.deb
+   ```
+3. Verifica la integridad con **`SHA256SUMS.txt`**:
+   ```bash
+   sha256sum -c SHA256SUMS.txt --ignore-missing
+   ```
+
+### Enlaces Oficiales
+- Web oficial: **https://craftdeck-minecraft.vercel.app/**
+- Discord oficial: **https://discord.gg/Mw46Dmacma**

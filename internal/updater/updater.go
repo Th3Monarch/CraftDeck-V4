@@ -25,7 +25,7 @@ import (
 )
 
 // AppVersion holds the running CraftDeck build version (overridden via -ldflags in release builds).
-var AppVersion = "4.0.4"
+var AppVersion = "4.0.5"
 
 const (
 	githubReleaseAPI  = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
@@ -275,10 +275,7 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 		TagName string `json:"tag_name"`
 		HTMLURL string `json:"html_url"`
 		Body    string `json:"body"`
-		Assets  []struct {
-			Name               string `json:"name"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-		} `json:"assets"`
+		Assets  []releaseAssetLite `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&rel); err != nil || rel.TagName == "" {
 		return res
@@ -294,27 +291,48 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 		res.HasUpdate = true
 	}
 
-	for _, a := range rel.Assets {
-		low := strings.ToLower(strings.TrimSpace(a.Name))
-		dlURL := strings.TrimSpace(a.BrowserDownloadURL)
-		if dlURL == "" {
-			continue
-		}
-		if strings.Contains(low, "setup") && strings.HasSuffix(low, ".exe") && res.InstallerURL == "" {
-			res.InstallerName = strings.TrimSpace(a.Name)
-			res.InstallerURL = dlURL
-		}
-		if low == "sha256sums.txt" {
-			res.ChecksumsURL = dlURL
-		}
-	}
-	res.CanAutoUpdate = res.HasUpdate && res.InstallerURL != "" && res.ChecksumsURL != "" && IsNSISInstalled()
+	selectUpdateAssets(&res, rel.Assets, runtime.GOOS)
+	res.CanAutoUpdate = res.HasUpdate && res.InstallerURL != "" && res.ChecksumsURL != "" && CanAutoUpdatePlatform()
 
 	updateCacheMu.Lock()
 	updateCacheVal = res
 	updateCacheTill = time.Now().Add(updateCacheTTL)
 	updateCacheMu.Unlock()
 	return res
+}
+
+type releaseAssetLite struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+func selectUpdateAssets(res *model.AppUpdateInfo, assets []releaseAssetLite, goos string) {
+	for _, a := range assets {
+		low := strings.ToLower(strings.TrimSpace(a.Name))
+		dlURL := strings.TrimSpace(a.BrowserDownloadURL)
+		if dlURL == "" {
+			continue
+		}
+		if low == "sha256sums.txt" {
+			res.ChecksumsURL = dlURL
+			continue
+		}
+		if res.InstallerURL != "" {
+			continue
+		}
+		switch goos {
+		case "windows":
+			if strings.Contains(low, "setup") && strings.HasSuffix(low, ".exe") {
+				res.InstallerName = strings.TrimSpace(a.Name)
+				res.InstallerURL = dlURL
+			}
+		case "linux":
+			if strings.HasSuffix(low, ".appimage") && !strings.Contains(low, "arm64") && !strings.Contains(low, "aarch64") {
+				res.InstallerName = strings.TrimSpace(a.Name)
+				res.InstallerURL = dlURL
+			}
+		}
+	}
 }
 
 // DownloadVerifiedAppInstaller downloads the NSIS update installer and enforces SHA-256 verification against SHA256SUMS.txt.

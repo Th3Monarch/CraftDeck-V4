@@ -1,7 +1,9 @@
 package java
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"os"
@@ -60,5 +62,103 @@ func TestDownloadAndVerifySHA256FailsClosed(t *testing.T) {
 	validSum := strings.Repeat("a", 64)
 	if err := downloadAndVerifySHA256(ctx, client, "http://127.0.0.1/a.zip", dest, validSum, 21, nil); err == nil {
 		t.Fatal("expected http/loopback Adoptium download URL to be blocked")
+	}
+}
+
+func writeTestTarGz(t *testing.T, path string, entries []struct {
+	name     string
+	body     string
+	mode     int64
+	typeflag byte
+	linkname string
+}) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		tf := e.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Mode:     mode,
+			Size:     int64(len(e.body)),
+			Typeflag: tf,
+			Linkname: e.linkname,
+		}
+		if tf != tar.TypeReg {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if tf == tar.TypeReg && len(e.body) > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	_ = f.Close()
+}
+
+func TestExtractTarGzSafeValidAndBlocksTarSlip(t *testing.T) {
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "good.tar.gz")
+	writeTestTarGz(t, goodPath, []struct {
+		name     string
+		body     string
+		mode     int64
+		typeflag byte
+		linkname string
+	}{
+		{name: "jdk-21/bin/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "jdk-21/bin/java", body: "#!/bin/sh\n", mode: 0o755},
+	})
+
+	goodOut := filepath.Join(dir, "out-good")
+	if err := extractTarGzSafe(goodPath, goodOut); err != nil {
+		t.Fatalf("extractTarGzSafe valid failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(goodOut, "jdk-21", "bin", "java")); err != nil {
+		t.Fatalf("expected extracted java binary: %v", err)
+	}
+
+	badPath := filepath.Join(dir, "bad.tar.gz")
+	writeTestTarGz(t, badPath, []struct {
+		name     string
+		body     string
+		mode     int64
+		typeflag byte
+		linkname string
+	}{
+		{name: "../../evil.sh", body: "bad", mode: 0o755},
+	})
+	if err := extractTarGzSafe(badPath, filepath.Join(dir, "out-bad")); err == nil || !strings.Contains(err.Error(), "Tar Slip") {
+		t.Fatalf("expected Tar Slip error, got %v", err)
+	}
+
+	symPath := filepath.Join(dir, "sym.tar.gz")
+	writeTestTarGz(t, symPath, []struct {
+		name     string
+		body     string
+		mode     int64
+		typeflag byte
+		linkname string
+	}{
+		{name: "jdk-21/escape", typeflag: tar.TypeSymlink, linkname: "../../../etc/passwd"},
+	})
+	if err := extractTarGzSafe(symPath, filepath.Join(dir, "out-sym")); err == nil {
+		t.Fatal("expected escaping symlink in tar.gz to be blocked")
 	}
 }

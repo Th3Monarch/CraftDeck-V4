@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/shirou/gopsutil/v4/mem"
+	"github.com/wailsapp/wails/v2/pkg/options"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"minecraft-server-manager/internal/backup"
@@ -58,8 +59,9 @@ type App struct {
 	network    *network.Manager
 	runner     *runner.Manager
 	scheduler  *scheduler.Service
-	trayCtrl   *tray.Controller
-	forceQuit  atomic.Bool
+	trayCtrl        *tray.Controller
+	trayNoticeShown atomic.Bool
+	forceQuit       atomic.Bool
 
 	dlMu     sync.Mutex
 	dlCancel context.CancelFunc
@@ -167,23 +169,36 @@ func NewApp() *App {
 	return a
 }
 
+func (a *App) showWindow() {
+	a.runner.SetWindowHidden(false)
+	if a.ctx == nil {
+		return
+	}
+	wailsRuntime.WindowShow(a.ctx)
+	if wailsRuntime.WindowIsMinimised(a.ctx) {
+		wailsRuntime.WindowUnminimise(a.ctx)
+	}
+	wailsRuntime.WindowSetAlwaysOnTop(a.ctx, true)
+	wailsRuntime.WindowSetAlwaysOnTop(a.ctx, false)
+}
+
+func (a *App) quitApp() {
+	a.forceQuit.Store(true)
+	if a.ctx != nil {
+		wailsRuntime.Quit(a.ctx)
+	}
+}
+
+func (a *App) onSecondInstanceLaunch(_ options.SecondInstanceData) {
+	a.showWindow()
+}
+
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	a.scheduler.Start()
 	a.trayCtrl = tray.Start("CraftDeck — Minecraft Server Manager", tray.Callbacks{
-		OnShow: func() {
-			a.runner.SetWindowHidden(false)
-			if a.ctx != nil {
-				wailsRuntime.WindowShow(a.ctx)
-				wailsRuntime.WindowUnminimise(a.ctx)
-			}
-		},
-		OnQuit: func() {
-			a.forceQuit.Store(true)
-			if a.ctx != nil {
-				wailsRuntime.Quit(a.ctx)
-			}
-		},
+		OnShow: a.showWindow,
+		OnQuit: a.quitApp,
 	})
 }
 
@@ -193,9 +208,41 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	}
 	cfg := a.settings.Get()
 	if cfg.MinimizeToTray && a.runner.HasRunningServers() {
-		a.runner.SetWindowHidden(true)
-		wailsRuntime.WindowHide(ctx)
-		return true // Prevent app exit; keep servers alive in System Tray
+		if a.trayCtrl != nil && a.trayCtrl.IsSupported() {
+			a.runner.SetWindowHidden(true)
+			wailsRuntime.WindowHide(ctx)
+			if a.trayNoticeShown.CompareAndSwap(false, true) {
+				msg := "CraftDeck sigue activo en la bandeja con tu servidor encendido"
+				if cfg.Language == "en" {
+					msg = "CraftDeck is still running in the system tray with your server active"
+				}
+				go a.trayCtrl.Notify("CraftDeck", msg)
+			}
+			return true // Prevent app exit; keep servers alive in System Tray
+		}
+		// No tray icon available (e.g. Linux GNOME without AppIndicator): confirm before stopping servers.
+		title := "¿Cerrar CraftDeck?"
+		msg := "Tienes un servidor encendido y tu escritorio no tiene icono de bandeja del sistema.\n\n¿Quieres detener tus servidores y cerrar CraftDeck?"
+		yesBtn, noBtn := "Sí", "No"
+		if cfg.Language == "en" {
+			title = "Close CraftDeck?"
+			msg = "You have a running server and your desktop does not expose a system tray icon.\n\nStop your servers and close CraftDeck?"
+			yesBtn, noBtn = "Yes", "No"
+		}
+		res, err := wailsRuntime.MessageDialog(ctx, wailsRuntime.MessageDialogOptions{
+			Type:          wailsRuntime.QuestionDialog,
+			Title:         title,
+			Message:       msg,
+			Buttons:       []string{yesBtn, noBtn},
+			DefaultButton: noBtn,
+			CancelButton:  noBtn,
+		})
+		if err != nil {
+			return false
+		}
+		if res == noBtn || res == "No" || res == "Cancel" {
+			return true
+		}
 	}
 	return false
 }
@@ -406,6 +453,9 @@ func (a *App) InstallAppUpdate() error {
 		return errors.New("CraftDeck ya está en la versión más reciente")
 	}
 	if !info.CanAutoUpdate {
+		if goruntime.GOOS == "linux" {
+			return errors.New("actualización automática en Linux disponible solo para AppImage (para .deb descarga el release)")
+		}
 		return errors.New("actualización automática disponible solo cuando instalas CraftDeck con el instalador NSIS")
 	}
 
@@ -418,16 +468,20 @@ func (a *App) InstallAppUpdate() error {
 	if err != nil {
 		return err
 	}
-	if err := updater.LaunchNSISUpdate(installerPath); err != nil {
-		return fmt.Errorf("no se pudo iniciar el instalador: %w", err)
+	if goruntime.GOOS == "linux" {
+		if err := updater.ApplyAppImageUpdate(installerPath); err != nil {
+			return fmt.Errorf("no se pudo aplicar la actualización AppImage: %w", err)
+		}
+	} else {
+		if err := updater.LaunchNSISUpdate(installerPath); err != nil {
+			return fmt.Errorf("no se pudo iniciar el instalador: %w", err)
+		}
 	}
 
 	a.forceQuit.Store(true)
 	go func() {
 		time.Sleep(350 * time.Millisecond)
-		if a.ctx != nil {
-			wailsRuntime.Quit(a.ctx)
-		}
+		a.quitApp()
 	}()
 	return nil
 }
@@ -467,6 +521,8 @@ func (a *App) GetSystemInfo() model.SystemInfo {
 		TotalRAMMB:       totalMB,
 		RecommendedMaxMB: recMax,
 		DefaultBaseDir:   baseDir,
+		Platform:         goruntime.GOOS,
+		TraySupported:    a.trayCtrl != nil && a.trayCtrl.IsSupported(),
 	}
 }
 

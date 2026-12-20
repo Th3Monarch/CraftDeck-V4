@@ -169,6 +169,8 @@ func CheckFirewallRules(javaPort, bedrockPort int, geyserDetected bool) model.Fi
 		JavaRuleOK:     netshRuleExists(javaRule),
 		GeyserDetected: geyserDetected,
 		BedrockPort:    bedrockPort,
+		Backend:        "windows",
+		CanAutoApply:   true,
 	}
 	if geyserDetected {
 		bedrockRule := fmt.Sprintf("CraftDeck Minecraft Bedrock UDP %d", bedrockPort)

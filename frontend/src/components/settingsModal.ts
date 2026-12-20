@@ -48,6 +48,7 @@ export function openSettingsModal(
   onMediaChanged: (nextMedia: Record<string, string>) => void,
   onJavaChanged: (list: model.JavaInstallation[]) => void,
   initialTab: SettingsTab = 'general',
+  traySupported = true,
 ): void {
   const backdrop = el('div', { className: 'modal-backdrop' });
   let settings = new model.AppSettings({ ...currentSettings });
@@ -325,10 +326,15 @@ export function openSettingsModal(
       el(
         'div',
         { className: 'toggle-grid' },
-        makeToggleRow(t('settings.trayTitle'), t('settings.trayDesc'), Boolean(settings.minimizeToTray), (v) => {
-          settings.minimizeToTray = v;
-          void persist(true);
-        }),
+        makeToggleRow(
+          t('settings.trayTitle'),
+          traySupported ? t('settings.trayDesc') : t('settings.trayUnsupportedHint'),
+          Boolean(settings.minimizeToTray),
+          (v) => {
+            settings.minimizeToTray = v;
+            void persist(true);
+          },
+        ),
         makeToggleRow(t('settings.updatesTitle'), t('settings.updatesDesc'), Boolean(settings.checkUpdates), (v) => {
           settings.checkUpdates = v;
           void persist(true);

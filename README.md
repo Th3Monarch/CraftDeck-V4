@@ -68,14 +68,30 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 
 ---
 
-## 📥 Descarga rápida (Windows 10/11)
+## 📥 Descarga rápida (Windows 10/11 y Linux x86_64)
 
-1. Descarga `CraftDeck V4.0.3.exe` desde la **[Página Oficial de Descargas](https://craftdeck-minecraft.vercel.app/)** o desde **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
-2. Ejecútalo directamente (es **100% portable**, no requiere instalador ni Python).
-3. *(Opcional)* Verifica su integridad en PowerShell comparándolo con `SHA256SUMS.txt`:
+### Windows
+1. Descarga **`CraftDeck-Setup-vX.Y.Z.exe`** (instalador recomendado por usuario sin UAC y auto-actualizable) o **`CraftDeck-Portable-vX.Y.Z.exe`** desde la **[Página Oficial de Descargas](https://craftdeck-minecraft.vercel.app/)** o **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
+2. *(Opcional)* Verifica su integridad en PowerShell comparándolo con `SHA256SUMS.txt`:
    ```powershell
-   Get-FileHash ".\CraftDeck V4.0.3.exe" -Algorithm SHA256
+   Get-FileHash ".\CraftDeck-Setup-v4.0.5.exe" -Algorithm SHA256
    ```
+
+### Linux (x86_64 · Beta)
+1. **Universal (`.AppImage`, auto-actualizable en 1 clic):**
+   ```bash
+   chmod +x CraftDeck-v*-linux-x86_64.AppImage
+   ./CraftDeck-v*-linux-x86_64.AppImage
+   ```
+2. **Ubuntu / Debian / Linux Mint (`.deb`):**
+   ```bash
+   sudo apt install ./CraftDeck-v*-linux-amd64.deb
+   ```
+3. *(Opcional)* Verifica su integridad:
+   ```bash
+   sha256sum CraftDeck-v*-linux-*
+   ```
+4. **Notas Linux:** configuración en `~/.config/craftdeck`, servidores en `~/MinecraftServers`. Requiere `libgtk-3-0` y `libwebkit2gtk-4.1-0` (Ubuntu 22.04+/24.04, Debian 12+, Mint 22+, Fedora 39+, Arch). Para controlar Tailscale sin `sudo`, ejecuta una vez `sudo tailscale set --operator=$USER`. En GNOME sin extensión AppIndicator, al cerrar con servidores activos se pedirá confirmación en lugar de ocultar la ventana.
 
 ---
 

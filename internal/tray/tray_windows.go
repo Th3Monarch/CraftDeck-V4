@@ -19,12 +19,21 @@ const (
 	wmLButtonUp   = 0x0202
 	wmLButtonDbl  = 0x0203
 	wmRButtonUp   = 0x0205
-	nimAdd        = 0x00000000
-	nimDelete     = 0x00000002
-	nifMessage    = 0x00000001
-	nifIcon       = 0x00000002
-	nifTip        = 0x00000004
-	mfString      = 0x00000000
+	nimAdd         = 0x00000000
+	nimModify      = 0x00000001
+	nimDelete      = 0x00000002
+	nifMessage     = 0x00000001
+	nifIcon        = 0x00000002
+	nifTip         = 0x00000004
+	nifInfo        = 0x00000010
+	niifInfo       = 0x00000001
+	niifUser       = 0x00000004
+	niifLargeIcon  = 0x00000020
+	wmUser         = 0x0400
+	ninBalloonUserClick = wmUser + 5
+	// WMTrayQuit is posted by the NSIS installer to request a clean exit even when hidden in the tray.
+	WMTrayQuit     = wmApp + 2
+	mfString       = 0x00000000
 	mfSeparator   = 0x00000800
 	tpmRightAlign = 0x0008
 	tpmBottomAlign = 0x0020
@@ -89,13 +98,21 @@ type msg struct {
 }
 
 type notifyIconDataW struct {
-	cbSize           uint32
-	hWnd             uintptr
-	uID              uint32
-	uFlags           uint32
-	uCallbackMessage uint32
-	hIcon            uintptr
-	szTip            [128]uint16
+	cbSize            uint32
+	hWnd              uintptr
+	uID               uint32
+	uFlags            uint32
+	uCallbackMessage  uint32
+	hIcon             uintptr
+	szTip             [128]uint16
+	dwState           uint32
+	dwStateMask       uint32
+	szInfo            [256]uint16
+	uTimeoutOrVersion uint32
+	szInfoTitle       [64]uint16
+	dwInfoFlags       uint32
+	guidItem          windows.GUID
+	hBalloonIcon      uintptr
 }
 
 // Callbacks invoked when the user interacts with the Windows System Tray icon.
@@ -106,9 +123,10 @@ type Callbacks struct {
 
 // Controller manages a zero-CGO Windows System Tray icon.
 type Controller struct {
-	mu   sync.Mutex
-	hwnd uintptr
-	cb   Callbacks
+	mu    sync.Mutex
+	hwnd  uintptr
+	hIcon uintptr
+	cb    Callbacks
 }
 
 var (
@@ -166,6 +184,10 @@ func (c *Controller) run(tooltip string) {
 		hIcon, _, _ = procLoadIconW.Call(0, uintptr(idiApplication))
 	}
 
+	c.mu.Lock()
+	c.hIcon = hIcon
+	c.mu.Unlock()
+
 	nid := notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
 		hWnd:             hwnd,
@@ -191,6 +213,45 @@ func (c *Controller) run(tooltip string) {
 	}
 }
 
+// Notify displays a native Windows balloon/toast notification from the tray icon.
+func (c *Controller) Notify(title, message string) {
+	if c == nil || message == "" {
+		return
+	}
+	c.mu.Lock()
+	hwnd := c.hwnd
+	hIcon := c.hIcon
+	c.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+
+	nid := notifyIconDataW{
+		cbSize:      uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:        hwnd,
+		uID:         1,
+		uFlags:      nifInfo,
+		dwInfoFlags: niifInfo,
+	}
+	if hIcon != 0 {
+		nid.dwInfoFlags = niifUser | niifLargeIcon
+		nid.hBalloonIcon = hIcon
+	}
+	if titleUTF16, err := windows.UTF16FromString(title); err == nil {
+		copy(nid.szInfoTitle[:len(nid.szInfoTitle)-1], titleUTF16)
+	}
+	if msgUTF16, err := windows.UTF16FromString(message); err == nil {
+		copy(nid.szInfo[:len(nid.szInfo)-1], msgUTF16)
+	}
+
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+// IsSupported reports whether the Windows system tray controller is active.
+func (c *Controller) IsSupported() bool {
+	return c != nil
+}
+
 // Stop removes the system tray icon and exits the message loop cleanly.
 func (c *Controller) Stop() {
 	if c == nil {
@@ -199,6 +260,7 @@ func (c *Controller) Stop() {
 	c.mu.Lock()
 	hwnd := c.hwnd
 	c.hwnd = 0
+	c.hIcon = 0
 	c.mu.Unlock()
 	if hwnd != 0 {
 		procPostMessageW.Call(hwnd, wmDestroy, 0, 0)
@@ -210,7 +272,7 @@ func trayWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 	case wmTrayIcon:
 		ev := uint32(lParam & 0xFFFF)
 		switch ev {
-		case wmLButtonUp, wmLButtonDbl:
+		case wmLButtonUp, wmLButtonDbl, ninBalloonUserClick:
 			activeMu.Lock()
 			c := active
 			activeMu.Unlock()
@@ -219,6 +281,14 @@ func trayWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 			}
 		case wmRButtonUp:
 			showContextMenu(hwnd)
+		}
+		return 0
+	case WMTrayQuit:
+		activeMu.Lock()
+		c := active
+		activeMu.Unlock()
+		if c != nil && c.cb.OnQuit != nil {
+			go c.cb.OnQuit()
 		}
 		return 0
 	case wmDestroy:

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/paths"
 )
 
 const SettingsSchemaVersion = 3
@@ -45,17 +46,13 @@ type SettingsStore struct {
 	settings model.AppSettings
 }
 
-// DefaultSettingsPath returns %APPDATA%/MinecraftServerManager/settings.json.
+// DefaultSettingsPath returns the platform config path for settings.json.
 func DefaultSettingsPath() (string, error) {
-	cfgDir, err := os.UserConfigDir()
+	dir, err := paths.AppConfigDir()
 	if err != nil {
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			return "", err
-		}
-		cfgDir = filepath.Join(home, ".config")
+		return "", err
 	}
-	return filepath.Join(cfgDir, "MinecraftServerManager", "settings.json"), nil
+	return filepath.Join(dir, "settings.json"), nil
 }
 
 // DefaultSettings returns sane defaults for first-time users.

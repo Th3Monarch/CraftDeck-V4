@@ -7,7 +7,7 @@ ManifestDPIAware true
 !include "LogicLib.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "4.0.3"
+  !define PRODUCT_VERSION "4.0.5"
 !endif
 !ifndef PRODUCT_VERSION_FOUR
   !define PRODUCT_VERSION_FOUR "${PRODUCT_VERSION}.0"
@@ -33,6 +33,8 @@ ManifestDPIAware true
 !define WEBVIEW2_REG_PATH "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !define WEBVIEW2_WOW64_PATH "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !define WEBVIEW2_DL_URL "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+!define TRAY_WINDOW_CLASS "CraftDeckTrayWindowClass"
+!define WM_CRAFTDECK_QUIT 0x8002
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${OUT_FILE}"
@@ -96,6 +98,60 @@ LangString APP_RUNNING_MSG ${LANG_SPANISH} "CraftDeck sigue abierto en segundo p
 LangString APP_RUNNING_MSG ${LANG_ENGLISH} "CraftDeck is still running in the background and locks the executable.$\r$\nClose CraftDeck from the system tray and click Retry."
 
 Var ShouldRelaunch
+
+!macro CloseRunningCraftDeck LABEL_PREFIX
+  ${If} ${FileExists} "$INSTDIR\CraftDeck.exe"
+    ClearErrors
+    Delete "$INSTDIR\CraftDeck.exe"
+    ${IfNot} ${FileExists} "$INSTDIR\CraftDeck.exe"
+      Goto ${LABEL_PREFIX}_done
+    ${EndIf}
+
+    ; Request graceful shutdown via tray window even when CraftDeck is hidden in the system tray
+    FindWindow $R1 "${TRAY_WINDOW_CLASS}" ""
+    ${If} $R1 != 0
+      SendMessage $R1 ${WM_CRAFTDECK_QUIT} 0 0 /TIMEOUT=2000
+    ${EndIf}
+
+    StrCpy $R0 0
+    ${LABEL_PREFIX}_retry_delete:
+      ClearErrors
+      Delete "$INSTDIR\CraftDeck.exe"
+      ${IfNot} ${FileExists} "$INSTDIR\CraftDeck.exe"
+        Goto ${LABEL_PREFIX}_done
+      ${EndIf}
+      IntOp $R0 $R0 + 1
+      ${If} $R0 == 10
+      ${OrIf} $R0 == 20
+      ${OrIf} $R0 == 30
+      ${OrIf} $R0 == 40
+      ${OrIf} $R0 == 50
+        FindWindow $R1 "${TRAY_WINDOW_CLASS}" ""
+        ${If} $R1 != 0
+          SendMessage $R1 ${WM_CRAFTDECK_QUIT} 0 0 /TIMEOUT=2000
+        ${EndIf}
+      ${EndIf}
+      ${If} $R0 < 60
+        Sleep 500
+        Goto ${LABEL_PREFIX}_retry_delete
+      ${EndIf}
+      ${IfNot} ${Silent}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(APP_RUNNING_MSG)" IDRETRY ${LABEL_PREFIX}_retry_reset
+        Abort
+${LABEL_PREFIX}_retry_reset:
+        FindWindow $R1 "${TRAY_WINDOW_CLASS}" ""
+        ${If} $R1 != 0
+          SendMessage $R1 ${WM_CRAFTDECK_QUIT} 0 0 /TIMEOUT=2000
+        ${EndIf}
+        StrCpy $R0 0
+        Goto ${LABEL_PREFIX}_retry_delete
+      ${Else}
+        SetErrorLevel 1
+        Abort
+      ${EndIf}
+    ${LABEL_PREFIX}_done:
+  ${EndIf}
+!macroend
 
 Function CheckWebView2Runtime
   Push $0
@@ -176,33 +232,9 @@ Section "$(SEC_CORE_NAME)" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
 
-  ; Wait up to ~10s for a closing CraftDeck.exe instance to release its lock
-  ${If} ${FileExists} "$INSTDIR\CraftDeck.exe"
-    StrCpy $R0 0
-    retry_delete:
-      ClearErrors
-      Delete "$INSTDIR\CraftDeck.exe"
-      ${IfNot} ${FileExists} "$INSTDIR\CraftDeck.exe"
-        Goto ready_copy
-      ${EndIf}
-      IntOp $R0 $R0 + 1
-      ${If} $R0 < 20
-        Sleep 500
-        Goto retry_delete
-      ${EndIf}
-      ${IfNot} ${Silent}
-        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(APP_RUNNING_MSG)" IDRETRY retry_delete_reset
-        Abort
-retry_delete_reset:
-        StrCpy $R0 0
-        Goto retry_delete
-      ${Else}
-        SetErrorLevel 1
-        Abort
-      ${EndIf}
-  ${EndIf}
+  ; Ask any running instance (including hidden in tray) to quit cleanly and release its lock
+  !insertmacro CloseRunningCraftDeck "inst"
 
-ready_copy:
   File "/oname=CraftDeck.exe" "${SOURCE_EXE}"
 
   ; Persist install metadata & register Add/Remove Programs in HKCU (zero UAC)
@@ -246,6 +278,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\CraftDeck\Uninstall CraftDeck.lnk"
   RMDir "$SMPROGRAMS\CraftDeck"
   Delete "$DESKTOP\CraftDeck.lnk"
+
+  !insertmacro CloseRunningCraftDeck "uninst"
 
   Delete "$INSTDIR\CraftDeck.exe"
   Delete "$INSTDIR\Uninstall.exe"

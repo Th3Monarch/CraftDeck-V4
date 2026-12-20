@@ -402,13 +402,25 @@ func ConnectTailscale() (string, error) {
 	}
 	if runErr != nil {
 		joined := strings.ToLower(strings.Join(lines, " "))
-		if strings.Contains(joined, "access is denied") || strings.Contains(joined, "permission") || strings.Contains(joined, "administrator") {
+		if strings.Contains(joined, "access is denied") || strings.Contains(joined, "permission") || strings.Contains(joined, "administrator") || strings.Contains(joined, "operator") {
+			if runtime.GOOS == "linux" {
+				if pkexec, perr := exec.LookPath("pkexec"); perr == nil {
+					pctx, pcancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer pcancel()
+					if out, err := exec.CommandContext(pctx, pkexec, bin, "up", "--timeout=6s").CombinedOutput(); err == nil {
+						return "", nil
+					} else if m := tailscaleAuthURLRe.FindString(string(out)); m != "" {
+						return m, nil
+					}
+				}
+				return "", errors.New("Tailscale requiere permisos en Linux. Ejecuta una vez: sudo tailscale set --operator=$USER")
+			}
 			return "", errors.New("Windows bloqueó `tailscale up` sin permisos de administrador. Ya abrimos el icono de Tailscale junto al reloj — haz clic allí y pulsa 'Connect'")
 		}
 		if len(lines) > 0 {
-			return "", fmt.Errorf("Tailscale no pudo conectar: %s (puedes conectarlo desde su icono junto al reloj)", lines[len(lines)-1])
+			return "", fmt.Errorf("Tailscale no pudo conectar: %s", lines[len(lines)-1])
 		}
-		return "", errors.New("Tailscale tardó demasiado en responder; conéctalo desde el icono de Tailscale junto al reloj y pulsa Actualizar red")
+		return "", errors.New("Tailscale tardó demasiado en responder; verifica tu conexión y pulsa Actualizar red")
 	}
 	return "", nil
 }
@@ -424,6 +436,19 @@ func DisconnectTailscale() error {
 	cmd := exec.CommandContext(ctx, bin, "down")
 	configureSilentCmd(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if runtime.GOOS == "linux" {
+			low := strings.ToLower(string(out))
+			if strings.Contains(low, "access denied") || strings.Contains(low, "permission") || strings.Contains(low, "operator") {
+				if pkexec, perr := exec.LookPath("pkexec"); perr == nil {
+					pctx, pcancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer pcancel()
+					if _, perr2 := exec.CommandContext(pctx, pkexec, bin, "down").CombinedOutput(); perr2 == nil {
+						return nil
+					}
+				}
+				return errors.New("Tailscale requiere permisos en Linux. Ejecuta una vez: sudo tailscale set --operator=$USER")
+			}
+		}
 		return fmt.Errorf("error desconectando Tailscale: %s", strings.TrimSpace(string(out)))
 	}
 	return nil

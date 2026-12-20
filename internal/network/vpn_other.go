@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package network
 
@@ -28,11 +28,12 @@ func CheckFirewallRules(javaPort, bedrockPort int, geyserDetected bool) model.Fi
 		GeyserDetected: geyserDetected,
 		BedrockPort:    bedrockPort,
 		BedrockRuleOK:  true,
+		Backend:        "none",
 	}
 }
 
 func AllowFirewallPorts(_, _ int, _ bool, _ string) error {
-	return errors.New("asistente de Windows Firewall solo disponible en Windows")
+	return errors.New("asistente de firewall no disponible en este sistema operativo")
 }
 
 func RemoveFirewallPorts(_, _ int, _ bool) error {

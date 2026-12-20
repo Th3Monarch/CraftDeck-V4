@@ -45,6 +45,18 @@ func TestDetectModernArgsFileImport(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(argsDir, "win_args.txt"), []byte("-cp ..."), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(argsDir, "unix_args.txt"), []byte("-cp ..."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	winRel, winType, _ := FindModernArgsFileForOS(dir, "windows")
+	if filepath.Base(winRel) != "win_args.txt" || winType != model.TypeNeoForge {
+		t.Fatalf("expected win_args.txt on windows, got %q (%s)", winRel, winType)
+	}
+	linuxRel, linuxType, _ := FindModernArgsFileForOS(dir, "linux")
+	if filepath.Base(linuxRel) != "unix_args.txt" || linuxType != model.TypeNeoForge {
+		t.Fatalf("expected unix_args.txt on linux, got %q (%s)", linuxRel, linuxType)
+	}
 
 	inst, err := DetectExistingServer("Mi NeoForge", dir)
 	if err != nil {

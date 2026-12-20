@@ -244,12 +244,14 @@ type BackupInfo struct {
 	Date        string `json:"date"`
 }
 
-// SystemInfo exposes host memory and default directories to the UI.
+// SystemInfo exposes host memory, platform, tray capability, and default directories to the UI.
 type SystemInfo struct {
 	AppVersion       string `json:"appVersion"`
 	TotalRAMMB       int    `json:"totalRamMB"`
 	RecommendedMaxMB int    `json:"recommendedMaxMB"`
 	DefaultBaseDir   string `json:"defaultBaseDir"`
+	Platform         string `json:"platform"`
+	TraySupported    bool   `json:"traySupported"`
 }
 
 // ── v4.0 Modrinth Addons ──────────────────────────────────
@@ -383,13 +385,16 @@ type VPNProviderStatus struct {
 	Detail          string    `json:"detail"`
 }
 
-// FirewallStatus reports whether CraftDeck Windows Firewall inbound rules exist for the server's ports.
+// FirewallStatus reports whether CraftDeck firewall inbound rules exist for the server's ports.
 type FirewallStatus struct {
-	JavaPort       int  `json:"javaPort"`
-	JavaRuleOK     bool `json:"javaRuleOk"`
-	GeyserDetected bool `json:"geyserDetected"`
-	BedrockPort    int  `json:"bedrockPort"`
-	BedrockRuleOK  bool `json:"bedrockRuleOk"`
+	JavaPort       int    `json:"javaPort"`
+	JavaRuleOK     bool   `json:"javaRuleOk"`
+	GeyserDetected bool   `json:"geyserDetected"`
+	BedrockPort    int    `json:"bedrockPort"`
+	BedrockRuleOK  bool   `json:"bedrockRuleOk"`
+	Backend        string `json:"backend,omitempty"`
+	ManualCommand  string `json:"manualCommand,omitempty"`
+	CanAutoApply   bool   `json:"canAutoApply,omitempty"`
 }
 
 // VPNOverview bundles Tailscale, Radmin VPN, Windows Firewall status, and winget availability for a server.

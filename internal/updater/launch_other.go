@@ -1,10 +1,17 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package updater
 
 import "errors"
 
-// LaunchNSISUpdate is only supported on Windows NSIS installations.
+func CanAutoUpdatePlatform() bool {
+	return false
+}
+
 func LaunchNSISUpdate(_ string) error {
-	return errors.New("actualización automática NSIS solo disponible en Windows")
+	return errors.New("actualización automática solo disponible en Windows NSIS o Linux AppImage")
+}
+
+func ApplyAppImageUpdate(_ string) error {
+	return errors.New("actualización automática AppImage solo disponible en Linux")
 }

@@ -32,7 +32,15 @@ func DetectAll() []model.JavaInstallation {
 		if err != nil {
 			abs = p
 		}
+		if runtime.GOOS != "windows" {
+			if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+				abs = resolved
+			}
+		}
 		key := strings.ToLower(abs)
+		if runtime.GOOS != "windows" {
+			key = abs
+		}
 		if seen[key] {
 			return
 		}
@@ -80,7 +88,7 @@ func DetectAll() []model.JavaInstallation {
 		}
 	}
 
-	// Scan common Windows JDK install roots
+	// Scan common Windows or Linux JDK install roots
 	if runtime.GOOS == "windows" {
 		roots := []string{
 			filepath.Join(os.Getenv("ProgramFiles"), "Eclipse Adoptium"),
@@ -99,6 +107,31 @@ func DetectAll() []model.JavaInstallation {
 			}
 			for _, e := range entries {
 				if e.IsDir() {
+					addCandidate(filepath.Join(root, e.Name(), "bin", exeName))
+				}
+			}
+		}
+	} else if runtime.GOOS == "linux" {
+		roots := []string{
+			"/usr/lib/jvm",
+			"/usr/lib64/jvm",
+			"/usr/java",
+			"/opt/jdk",
+			"/opt",
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			roots = append(roots,
+				filepath.Join(home, ".sdkman", "candidates", "java"),
+				filepath.Join(home, ".jdks"),
+			)
+		}
+		for _, root := range roots {
+			entries, err := os.ReadDir(root)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 					addCandidate(filepath.Join(root, e.Name(), "bin", exeName))
 				}
 			}

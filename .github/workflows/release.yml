@@ -6,6 +6,7 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,6 +14,9 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      use_release_notes: ${{ steps.meta.outputs.use_release_notes }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -88,14 +92,13 @@ jobs:
         run: |
           .\scripts\build-installer.ps1 -Version "${{ steps.meta.outputs.version }}" -Clean -SkipFrontend
 
-      - name: Upload unsigned build artifact
+      - name: Upload unsigned Windows build artifact
         uses: actions/upload-artifact@v4
         with:
           name: CraftDeck-v${{ steps.meta.outputs.version }}-unsigned
           path: |
             build/bin/CraftDeck-Setup-v${{ steps.meta.outputs.version }}.exe
             build/bin/CraftDeck-Portable-v${{ steps.meta.outputs.version }}.exe
-            build/bin/SHA256SUMS.txt
 
       - name: Submit unsigned artifacts to SignPath.io (when enabled)
         if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ENABLED == 'true'
@@ -110,61 +113,144 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: build/bin-signed
 
-      - name: Refresh SHA256SUMS & signed build artifact after code signing
-        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ENABLED == 'true'
+      - name: Stage final Windows artifacts
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path build/out-win | Out-Null
+          $ver = "${{ steps.meta.outputs.version }}"
           if (Test-Path "build\bin-signed") {
-            $ver = "${{ steps.meta.outputs.version }}"
             Get-ChildItem "build\bin-signed\*.exe" | ForEach-Object {
-              Copy-Item $_.FullName (Join-Path "build\bin" $_.Name) -Force
+              Copy-Item $_.FullName (Join-Path "build\out-win" $_.Name) -Force
             }
-            $setupName = "CraftDeck-Setup-v$ver.exe"
-            $portableName = "CraftDeck-Portable-v$ver.exe"
-            $sumSetup = (Get-FileHash (Join-Path "build\bin" $setupName) -Algorithm SHA256).Hash.ToLower()
-            $sumPortable = (Get-FileHash (Join-Path "build\bin" $portableName) -Algorithm SHA256).Hash.ToLower()
-            @("$sumSetup  $setupName", "$sumPortable  $portableName") | Out-File -FilePath "build\bin\SHA256SUMS.txt" -Encoding ascii
+          } else {
+            Copy-Item "build\bin\CraftDeck-Setup-v$ver.exe" "build\out-win\" -Force
+            Copy-Item "build\bin\CraftDeck-Portable-v$ver.exe" "build\out-win\" -Force
           }
 
-      - name: Upload signed release artifact
-        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ENABLED == 'true'
+      - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
           name: CraftDeck-v${{ steps.meta.outputs.version }}-windows-x64
+          path: build/out-win/*.exe
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            VER="${VER#V}"
+          else
+            VER="$(node -p "require('./wails.json').info.productVersion")"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Linux GTK3 / WebKit2GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config \
+            file dpkg-dev curl ca-certificates
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Wails CLI v2
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+
+      - name: Ensure frontend/dist placeholder for Go embed
+        run: |
+          mkdir -p frontend/dist
+          [[ -f frontend/dist/index.html ]] || echo "" > frontend/dist/index.html
+
+      - name: Generate Wails frontend bindings
+        run: wails generate module -tags "webkit2_41"
+
+      - name: Run Go tests
+        run: go test -tags webkit2_41 -v ./...
+
+      - name: Install & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run check:i18n
+          npm run typecheck
+          npm run build
+
+      - name: Build Linux AppImage + .deb
+        env:
+          SKIP_FRONTEND: '1'
+        run: |
+          chmod +x scripts/build-linux.sh
+          bash scripts/build-linux.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CraftDeck-v${{ steps.meta.outputs.version }}-linux-x64
           path: |
-            build/bin/CraftDeck-Setup-v${{ steps.meta.outputs.version }}.exe
-            build/bin/CraftDeck-Portable-v${{ steps.meta.outputs.version }}.exe
-            build/bin/SHA256SUMS.txt
+            build/bin/CraftDeck-v${{ steps.meta.outputs.version }}-linux-x86_64.AppImage
+            build/bin/CraftDeck-v${{ steps.meta.outputs.version }}-linux-amd64.deb
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: CraftDeck-v${{ needs.build-windows.outputs.version }}-windows-x64
+          path: release-assets
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: CraftDeck-v${{ needs.build-windows.outputs.version }}-linux-x64
+          path: release-assets
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.exe *.AppImage *.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Remove legacy MinecraftServerManager.exe asset if present
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          gh release delete-asset $tag "MinecraftServerManager.exe" --yes 2>$null
-          exit 0
+          gh release delete-asset "${{ github.ref_name }}" "MinecraftServerManager.exe" --yes 2>/dev/null || true
 
       - name: Publish GitHub Release (with RELEASE_NOTES.md)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.meta.outputs.use_release_notes == 'true'
+        if: needs.build-windows.outputs.use_release_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
           name: CraftDeck ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           generate_release_notes: false
-          files: |
-            build/bin/CraftDeck-Setup-v${{ steps.meta.outputs.version }}.exe
-            build/bin/CraftDeck-Portable-v${{ steps.meta.outputs.version }}.exe
-            build/bin/SHA256SUMS.txt
+          files: release-assets/*
 
       - name: Publish GitHub Release (auto-generated notes)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.meta.outputs.use_release_notes != 'true'
+        if: needs.build-windows.outputs.use_release_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           name: CraftDeck ${{ github.ref_name }}
           generate_release_notes: true
-          files: |
-            build/bin/CraftDeck-Setup-v${{ steps.meta.outputs.version }}.exe
-            build/bin/CraftDeck-Portable-v${{ steps.meta.outputs.version }}.exe
-            build/bin/SHA256SUMS.txt
+          files: release-assets/*

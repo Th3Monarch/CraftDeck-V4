@@ -106,3 +106,26 @@ func TestDownloadVerifiedAppInstaller(t *testing.T) {
 		t.Fatal("expected error when SHA256SUMS.txt lacks target file entry")
 	}
 }
+
+func TestSelectUpdateAssetsByPlatform(t *testing.T) {
+	assets := []releaseAssetLite{
+		{Name: "CraftDeck-Setup-v4.0.5.exe", BrowserDownloadURL: "https://github.com/x/setup.exe"},
+		{Name: "CraftDeck-Portable-v4.0.5.exe", BrowserDownloadURL: "https://github.com/x/portable.exe"},
+		{Name: "CraftDeck-v4.0.5-linux-arm64.AppImage", BrowserDownloadURL: "https://github.com/x/arm64.AppImage"},
+		{Name: "CraftDeck-v4.0.5-linux-x86_64.AppImage", BrowserDownloadURL: "https://github.com/x/x86_64.AppImage"},
+		{Name: "CraftDeck-v4.0.5-linux-amd64.deb", BrowserDownloadURL: "https://github.com/x/amd64.deb"},
+		{Name: "SHA256SUMS.txt", BrowserDownloadURL: "https://github.com/x/SHA256SUMS.txt"},
+	}
+
+	var win model.AppUpdateInfo
+	selectUpdateAssets(&win, assets, "windows")
+	if win.InstallerName != "CraftDeck-Setup-v4.0.5.exe" || win.ChecksumsURL == "" {
+		t.Fatalf("unexpected windows asset selection: %+v", win)
+	}
+
+	var lin model.AppUpdateInfo
+	selectUpdateAssets(&lin, assets, "linux")
+	if lin.InstallerName != "CraftDeck-v4.0.5-linux-x86_64.AppImage" || lin.ChecksumsURL == "" {
+		t.Fatalf("unexpected linux asset selection: %+v", lin)
+	}
+}

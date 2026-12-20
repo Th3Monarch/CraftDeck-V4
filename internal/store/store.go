@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/paths"
 )
 
 const CurrentSchemaVersion = 5
@@ -32,17 +34,13 @@ type storeData struct {
 	Instances []model.ServerInstance `json:"instances"`
 }
 
-// DefaultStorePath returns %APPDATA%/MinecraftServerManager/instances.json (or OS config equivalent).
+// DefaultStorePath returns the platform config path for instances.json.
 func DefaultStorePath() (string, error) {
-	cfgDir, err := os.UserConfigDir()
+	dir, err := paths.AppConfigDir()
 	if err != nil {
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			return "", err
-		}
-		cfgDir = filepath.Join(home, ".config")
+		return "", err
 	}
-	return filepath.Join(cfgDir, "MinecraftServerManager", "instances.json"), nil
+	return filepath.Join(dir, "instances.json"), nil
 }
 
 // New opens or initializes a Store at filePath.
@@ -290,14 +288,23 @@ func DetectExistingServer(name, dir string) (model.ServerInstance, error) {
 	return inst, nil
 }
 
-// FindModernArgsFile looks for Forge/NeoForge win_args.txt under libraries/.
+// FindModernArgsFile looks for Forge/NeoForge unix_args.txt (Linux/macOS) or win_args.txt (Windows) under libraries/.
 func FindModernArgsFile(dir string) (relPath string, sType model.ServerType, ver string) {
+	return FindModernArgsFileForOS(dir, runtime.GOOS)
+}
+
+// FindModernArgsFileForOS finds the modern Forge/NeoForge args file for the specified GOOS.
+func FindModernArgsFileForOS(dir, goos string) (relPath string, sType model.ServerType, ver string) {
+	argsName := "unix_args.txt"
+	if goos == "windows" {
+		argsName = "win_args.txt"
+	}
 	patterns := []struct {
 		glob  string
 		sType model.ServerType
 	}{
-		{filepath.Join(dir, "libraries", "net", "neoforged", "neoforge", "*", "win_args.txt"), model.TypeNeoForge},
-		{filepath.Join(dir, "libraries", "net", "minecraftforge", "forge", "*", "win_args.txt"), model.TypeForge},
+		{filepath.Join(dir, "libraries", "net", "neoforged", "neoforge", "*", argsName), model.TypeNeoForge},
+		{filepath.Join(dir, "libraries", "net", "minecraftforge", "forge", "*", argsName), model.TypeForge},
 	}
 
 	for _, p := range patterns {

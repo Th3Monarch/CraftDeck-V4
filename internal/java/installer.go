@@ -1,7 +1,9 @@
 package java
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/paths"
 	"minecraft-server-manager/internal/safenet"
 )
 
@@ -55,17 +58,13 @@ type adoptiumAsset struct {
 	} `json:"version"`
 }
 
-// ManagedRuntimesDir returns %APPDATA%/MinecraftServerManager/runtimes.
+// ManagedRuntimesDir returns the platform config path for managed portable JRE runtimes.
 func ManagedRuntimesDir() (string, error) {
-	cfgDir, err := os.UserConfigDir()
+	dir, err := paths.AppConfigDir()
 	if err != nil {
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			return "", err
-		}
-		cfgDir = filepath.Join(home, ".config")
+		return "", err
 	}
-	return filepath.Join(cfgDir, "MinecraftServerManager", "runtimes"), nil
+	return filepath.Join(dir, "runtimes"), nil
 }
 
 // ProgressCallback receives progress updates during portable JRE installation.
@@ -158,15 +157,22 @@ func installPortableJREInto(ctx context.Context, major int, runtimesRoot, custom
 		return model.JavaInstallation{}, err
 	}
 
-	zipFile, err := os.CreateTemp(runtimesRoot, fmt.Sprintf(".temurin-%d-*.zip.part", major))
+	lowerLink := strings.ToLower(strings.TrimSpace(pkg.Link))
+	isTarGz := strings.HasSuffix(lowerLink, ".tar.gz") || strings.HasSuffix(lowerLink, ".tgz")
+	tmpPattern := fmt.Sprintf(".temurin-%d-*.zip.part", major)
+	if isTarGz {
+		tmpPattern = fmt.Sprintf(".temurin-%d-*.tar.gz.part", major)
+	}
+
+	archiveFile, err := os.CreateTemp(runtimesRoot, tmpPattern)
 	if err != nil {
 		return model.JavaInstallation{}, err
 	}
-	zipPath := zipFile.Name()
-	_ = zipFile.Close()
-	defer os.Remove(zipPath)
+	archivePath := archiveFile.Name()
+	_ = archiveFile.Close()
+	defer os.Remove(archivePath)
 
-	if err := downloadAndVerifySHA256(ctx, httpClient, pkg.Link, zipPath, pkg.Checksum, major, onProgress); err != nil {
+	if err := downloadAndVerifySHA256(ctx, httpClient, pkg.Link, archivePath, pkg.Checksum, major, onProgress); err != nil {
 		return model.JavaInstallation{}, err
 	}
 
@@ -184,14 +190,20 @@ func installPortableJREInto(ctx context.Context, major int, runtimesRoot, custom
 		})
 	}
 
-	if err := extractZipSafe(zipPath, targetDir); err != nil {
+	var extractErr error
+	if isTarGz {
+		extractErr = extractTarGzSafe(archivePath, targetDir)
+	} else {
+		extractErr = extractZipSafe(archivePath, targetDir)
+	}
+	if extractErr != nil {
 		_ = os.RemoveAll(targetDir)
-		return model.JavaInstallation{}, err
+		return model.JavaInstallation{}, extractErr
 	}
 
 	javaBin := findJavaBinaryInDir(targetDir)
 	if javaBin == "" {
-		return model.JavaInstallation{}, errors.New("se extrajo el paquete pero no se encontró bin/java.exe")
+		return model.JavaInstallation{}, errors.New("se extrajo el paquete pero no se encontró el binario de Java en bin/")
 	}
 
 	inst, ok := ProbeBinary(javaBin)
@@ -408,6 +420,127 @@ func extractZipSafe(zipPath, destDir string) error {
 		totalExtracted += n
 		if totalExtracted > maxJREExtractBytes {
 			return errors.New("el paquete ZIP de Java supera el tamaño máximo permitido al extraer")
+		}
+	}
+	return nil
+}
+
+// extractTarGzSafe extracts a .tar.gz archive into destDir with strict Tar-Slip, symlink, size, and mode protection.
+func extractTarGzSafe(archivePath, destDir string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	gzr, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absDest, 0o755); err != nil {
+		return err
+	}
+	realDest, err := filepath.EvalSymlinks(absDest)
+	if err != nil {
+		return err
+	}
+
+	var entries int
+	var totalExtracted int64
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		entries++
+		if entries > maxJREZipEntries {
+			return errors.New("el paquete tar.gz de Java contiene demasiados archivos")
+		}
+
+		name := filepath.ToSlash(hdr.Name)
+		if name == "" || name == "." || name == "./" {
+			continue
+		}
+		if strings.HasPrefix(name, "/") || strings.Contains(name, "\x00") || strings.Contains(name, ":") {
+			return fmt.Errorf("ruta insegura en tar.gz (Tar Slip bloqueado): %s", hdr.Name)
+		}
+		cleanedRel := filepath.Clean(filepath.FromSlash(name))
+		if cleanedRel == "." {
+			continue
+		}
+		if cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("ruta insegura en tar.gz (Tar Slip bloqueado): %s", hdr.Name)
+		}
+
+		target := filepath.Join(realDest, cleanedRel)
+		cleanTarget, err := filepath.Abs(target)
+		if err != nil || !sameJREPath(realDest, cleanTarget) {
+			return fmt.Errorf("ruta fuera de destino bloqueada: %s", hdr.Name)
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(cleanTarget, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if err := os.MkdirAll(filepath.Dir(cleanTarget), 0o755); err != nil {
+				return err
+			}
+			remaining := maxJREExtractBytes - totalExtracted
+			if remaining <= 0 {
+				return errors.New("el paquete tar.gz de Java supera el tamaño máximo permitido al extraer")
+			}
+			mode := hdr.FileInfo().Mode().Perm()
+			if mode == 0 {
+				mode = 0o644
+			}
+			if runtime.GOOS != "windows" && (strings.Contains(filepath.ToSlash(cleanedRel), "/bin/") || filepath.Base(cleanedRel) == "jspawnhelper") {
+				mode |= 0o755
+			}
+			dst, err := os.OpenFile(cleanTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return err
+			}
+			n, copyErr := io.Copy(dst, io.LimitReader(tr, remaining+1))
+			closeErr := dst.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			totalExtracted += n
+			if totalExtracted > maxJREExtractBytes {
+				return errors.New("el paquete tar.gz de Java supera el tamaño máximo permitido al extraer")
+			}
+		case tar.TypeSymlink:
+			linkName := hdr.Linkname
+			if linkName == "" || filepath.IsAbs(linkName) || strings.Contains(linkName, "\x00") {
+				return fmt.Errorf("enlace simbólico inseguro bloqueado en tar.gz: %s -> %s", hdr.Name, linkName)
+			}
+			linkTarget := filepath.Clean(filepath.Join(filepath.Dir(cleanTarget), filepath.FromSlash(linkName)))
+			if !sameJREPath(realDest, linkTarget) {
+				return fmt.Errorf("enlace simbólico fuera de destino bloqueado en tar.gz: %s -> %s", hdr.Name, linkName)
+			}
+			if err := os.MkdirAll(filepath.Dir(cleanTarget), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(cleanTarget)
+			if err := os.Symlink(linkName, cleanTarget); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

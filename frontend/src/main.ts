@@ -65,7 +65,7 @@ const state = {
   javaList: [] as model.JavaInstallation[],
   media: {} as Record<string, string>,
   settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
-  sysInfo: new model.SystemInfo({ appVersion: '4.0.4', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.0.5', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
   appUpdate: null as model.AppUpdateInfo | null,
   selectedId: null as string | null,
   activeTab: 'console' as ActiveTab,
@@ -158,7 +158,7 @@ function redrawSidebar() {
           state.settings,
           state.media,
           state.javaList,
-          state.sysInfo.appVersion || '4.0.4',
+          state.sysInfo.appVersion || '4.0.5',
           (next) => {
             state.settings = next;
             applyAppearance(state.settings, state.media);
@@ -176,6 +176,7 @@ function redrawSidebar() {
             redrawSidebar();
           },
           initialTab,
+          state.sysInfo.traySupported !== false,
         );
       },
     },
@@ -461,10 +462,15 @@ async function renderActiveTab(inst: model.ServerInstance) {
   } else if (state.activeTab === 'players') {
     await mountPlayersTab(mountHost, inst, st);
   } else if (state.activeTab === 'network') {
-    const handle = await mountNetworkAutoTab(mountHost, inst, (updated) => {
-      const idx = state.servers.findIndex((s) => s.id === updated.id);
-      if (idx >= 0) state.servers[idx] = updated;
-    });
+    const handle = await mountNetworkAutoTab(
+      mountHost,
+      inst,
+      (updated) => {
+        const idx = state.servers.findIndex((s) => s.id === updated.id);
+        if (idx >= 0) state.servers[idx] = updated;
+      },
+      state.sysInfo.platform || 'windows',
+    );
     if (seq === tabMountSeq) {
       state.networkHandle = handle;
     }

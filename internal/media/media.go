@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/image/draw"
+
+	"minecraft-server-manager/internal/paths"
 )
 
 const (
@@ -35,17 +37,13 @@ type Store struct {
 	dir string
 }
 
-// DefaultMediaDir returns %APPDATA%/MinecraftServerManager/media.
+// DefaultMediaDir returns the platform config path for custom media.
 func DefaultMediaDir() (string, error) {
-	cfgDir, err := os.UserConfigDir()
+	dir, err := paths.AppConfigDir()
 	if err != nil {
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			return "", err
-		}
-		cfgDir = filepath.Join(home, ".config")
+		return "", err
 	}
-	return filepath.Join(cfgDir, "MinecraftServerManager", "media"), nil
+	return filepath.Join(dir, "media"), nil
 }
 
 // NewStore creates a media Store rooted at dir.

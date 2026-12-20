@@ -45,7 +45,9 @@ export async function mountNetworkAutoTab(
   container: HTMLElement,
   inst: model.ServerInstance,
   onUpdated: (updated: model.ServerInstance) => void,
+  platform = 'windows',
 ): Promise<NetworkTabHandle> {
+  const isLinux = platform === 'linux';
   clearChildren(container);
   container.appendChild(el('div', { className: 'empty-box' }, t('network.loading')));
 
@@ -518,40 +520,104 @@ export async function mountNetworkAutoTab(
       rvActions,
     );
 
-    grid.append(tsCard, rvCard);
+    if (isLinux) {
+      grid.style.gridTemplateColumns = '1fr';
+      grid.append(tsCard);
+    } else {
+      grid.append(tsCard, rvCard);
+    }
     vpnBody.appendChild(grid);
 
-    // ── Windows Firewall 1-Click Assistant ──
+    // ── Firewall Assistant (Windows Firewall or Linux ufw / firewalld) ──
     const allFwOk = fw.javaRuleOk && (!fw.geyserDetected || fw.bedrockRuleOk);
     const portsSummary = fw.geyserDetected ? `TCP ${fw.javaPort} + UDP ${fw.bedrockPort}` : `TCP ${fw.javaPort}`;
-    const fwBtn = el(
-      'button',
-      { type: 'button', className: allFwOk ? 'btn btn-ghost btn-sm' : 'btn btn-primary btn-sm' },
-      icon('shield', 13),
-      allFwOk ? t('network.fwReapplyBtn') : t('network.fwAllowBtn', { ports: portsSummary }),
-    ) as HTMLButtonElement;
-    fwBtn.addEventListener('click', async () => {
-      fwBtn.disabled = true;
-      fwBtn.textContent = t('network.fwApplying');
-      try {
-        const nextFw = await AllowServerFirewall(inst.id);
-        if (vpnOverview) vpnOverview.firewall = nextFw;
-        showToast(t('network.fwAllowedToast', { ports: portsSummary }), 'success', 4000);
-        renderVPN();
-      } catch (err) {
-        showToast(errorMessage(err), 'error', 5500);
-        renderVPN();
+    if (isLinux) {
+      const backend = fw.backend || 'none';
+      if (backend === 'none') {
+        vpnBody.appendChild(
+          el(
+            'div',
+            { className: 'alert alert-ok' },
+            el('span', {}, t('network.fwLinuxNone', { ports: portsSummary })),
+          ),
+        );
+      } else {
+        const actions = el('div', { className: 'vpn-actions-row', style: 'margin:0;' });
+        if (fw.canAutoApply) {
+          const fwBtn = el(
+            'button',
+            { type: 'button', className: allFwOk ? 'btn btn-ghost btn-sm' : 'btn btn-primary btn-sm' },
+            icon('shield', 13),
+            allFwOk ? t('network.fwReapplyBtn') : t('network.fwAllowBtn', { ports: portsSummary }),
+          ) as HTMLButtonElement;
+          fwBtn.addEventListener('click', async () => {
+            fwBtn.disabled = true;
+            fwBtn.textContent = t('network.fwLinuxApplying');
+            try {
+              const nextFw = await AllowServerFirewall(inst.id);
+              if (vpnOverview) vpnOverview.firewall = nextFw;
+              showToast(t('network.fwLinuxAllowedToast', { backend, ports: portsSummary }), 'success', 4000);
+              renderVPN();
+            } catch (err) {
+              showToast(errorMessage(err), 'error', 6000);
+              renderVPN();
+            }
+          });
+          actions.appendChild(fwBtn);
+        }
+        if (fw.manualCommand) {
+          const copyCmdBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, icon('copy', 13), t('network.fwCopyCmdBtn'));
+          copyCmdBtn.addEventListener('click', async () => {
+            await copyToClipboard(fw.manualCommand || '');
+            showToast(t('network.fwCmdCopied'), 'success', 2800);
+          });
+          actions.appendChild(copyCmdBtn);
+        }
+        vpnBody.appendChild(
+          el(
+            'div',
+            { className: `alert ${allFwOk ? 'alert-ok' : 'alert-warn'}` },
+            el(
+              'span',
+              {},
+              allFwOk
+                ? t('network.fwLinuxReady', { backend, ports: portsSummary })
+                : t('network.fwLinuxMissing', { backend, ports: portsSummary }),
+            ),
+            actions,
+          ),
+        );
       }
-    });
+    } else {
+      const fwBtn = el(
+        'button',
+        { type: 'button', className: allFwOk ? 'btn btn-ghost btn-sm' : 'btn btn-primary btn-sm' },
+        icon('shield', 13),
+        allFwOk ? t('network.fwReapplyBtn') : t('network.fwAllowBtn', { ports: portsSummary }),
+      ) as HTMLButtonElement;
+      fwBtn.addEventListener('click', async () => {
+        fwBtn.disabled = true;
+        fwBtn.textContent = t('network.fwApplying');
+        try {
+          const nextFw = await AllowServerFirewall(inst.id);
+          if (vpnOverview) vpnOverview.firewall = nextFw;
+          showToast(t('network.fwAllowedToast', { ports: portsSummary }), 'success', 4000);
+          renderVPN();
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 5500);
+          renderVPN();
+        }
+      });
 
-    vpnBody.appendChild(
-      el(
-        'div',
-        { className: `alert ${allFwOk ? 'alert-ok' : 'alert-warn'}` },
-        el('span', {}, allFwOk ? t('network.fwReadyMsg', { ports: portsSummary }) : t('network.fwMissingMsg', { ports: portsSummary })),
-        fwBtn,
-      ),
-    );
+      vpnBody.appendChild(
+        el(
+          'div',
+          { className: `alert ${allFwOk ? 'alert-ok' : 'alert-warn'}` },
+          el('span', {}, allFwOk ? t('network.fwReadyMsg', { ports: portsSummary }) : t('network.fwMissingMsg', { ports: portsSummary })),
+          fwBtn,
+        ),
+      );
+    }
   };
   renderVPN();
 
@@ -564,7 +630,7 @@ export async function mountNetworkAutoTab(
     el(
       'div',
       { className: 'card-header' },
-      el('div', { className: 'card-title' }, icon('shield', 14), t('network.vpnCardTitle')),
+      el('div', { className: 'card-title' }, icon('shield', 14), isLinux ? t('network.vpnCardTitleLinux') : t('network.vpnCardTitle')),
       refreshVpnBtn,
     ),
     vpnBody,
