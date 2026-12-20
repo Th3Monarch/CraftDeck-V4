@@ -30,7 +30,8 @@ import {
   safeRemoteIconUrl,
 } from '../utils/dom';
 import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
-import { buildManualModsNotice, buildModpackMetaCard, mergePageProjects } from './modpackModal';
+import { formatJavaCheckMessage, localizeProgressMessage } from '../utils/localize';
+import { buildManualModsNotice, buildModpackMetaCard, buildModpackVersionSelect, mergePageProjects } from './modpackModal';
 import { showToast } from './toast';
 
 const LOADER_ORDER = [
@@ -141,6 +142,7 @@ export function openCreateWizard(
     modpackCatalogSeq: 0,
     modpackInspecting: false,
     modpackProjectId: '',
+    modpackVersionId: '',
     modpackLocalPath: '',
     modpackMeta: null as model.ModpackMeta | null,
     modpackResult: null as model.ModpackInstallResult | null,
@@ -184,7 +186,7 @@ export function openCreateWizard(
   function updateProgressUI() {
     if (!state.progress || !progressFillEl || !progressMsgEl || !progressMetaEl) return;
     const p = state.progress;
-    progressMsgEl.textContent = p.message || t('wizard.working');
+    progressMsgEl.textContent = localizeProgressMessage(p.message);
     if (p.progress < 0) {
       progressFillEl.classList.add('indeterminate');
       progressMetaEl.textContent = p.phase === 'installing' ? t('wizard.runningInstaller') : t('wizard.working');
@@ -432,6 +434,7 @@ export function openCreateWizard(
 
   async function applyInspectedModpack(meta: model.ModpackMeta) {
     state.modpackMeta = meta;
+    state.modpackVersionId = meta.versionId || '';
     state.type = meta.serverType || 'fabric';
     state.selectedVersion = meta.mcVersion || '';
     state.icon = defaultIconForType(state.type);
@@ -526,6 +529,9 @@ export function openCreateWizard(
           icon: state.icon,
           source: state.modpackSource,
           projectId: state.modpackProjectId,
+          versionId: state.modpackVersionId,
+          targetMcVersion: state.modpackMeta?.mcVersion || state.modpackFilterVersion,
+          targetLoader: state.modpackMeta?.serverType || state.modpackFilterLoader,
           localFilePath: state.modpackLocalPath,
           memoryMB: state.memoryMB,
           port: state.port,
@@ -614,7 +620,7 @@ export function openCreateWizard(
       });
       installJavaBtn = b;
     }
-    return el('div', { className: `alert ${cls}` }, el('span', {}, jc.message), installJavaBtn);
+    return el('div', { className: `alert ${cls}` }, el('span', {}, formatJavaCheckMessage(jc)), installJavaBtn);
   }
 
   function renderStepper(): HTMLElement {
@@ -729,6 +735,7 @@ export function openCreateWizard(
           state.modpackSource = s.id;
           state.modpackMeta = null;
           state.modpackProjectId = '';
+          state.modpackVersionId = '';
           state.modpackLocalPath = '';
           state.modpackCatalog = [];
           state.modpackCatalogError = '';
@@ -750,6 +757,7 @@ export function openCreateWizard(
         changeBtn.addEventListener('click', () => {
           state.modpackMeta = null;
           state.modpackProjectId = '';
+          state.modpackVersionId = '';
           state.modpackLocalPath = '';
           state.javaCheck = null;
           render();
@@ -763,6 +771,40 @@ export function openCreateWizard(
           ),
           buildModpackMetaCard(state.modpackMeta),
         );
+        const verPicker = buildModpackVersionSelect(
+          state.modpackMeta,
+          state.modpackVersionId,
+          (opt) => {
+            if (!state.modpackMeta) return;
+            state.modpackVersionId = opt.id;
+            const nextMeta = new model.ModpackMeta({
+              ...state.modpackMeta,
+              versionId: opt.id,
+              version: opt.versionNumber || state.modpackMeta.version,
+              mcVersion: opt.mcVersion || state.modpackMeta.mcVersion,
+              serverType: opt.serverType || state.modpackMeta.serverType,
+              hasServerPack: Boolean(opt.hasServerPack),
+            });
+            state.modpackMeta = nextMeta;
+            state.type = nextMeta.serverType || state.type;
+            state.selectedVersion = nextMeta.mcVersion || '';
+            state.icon = defaultIconForType(state.type);
+            state.javaCheck = null;
+            render();
+            if (state.selectedVersion) {
+              void CheckJavaForVersion(state.selectedVersion, state.javaPath)
+                .then((res) => {
+                  state.javaCheck = res;
+                  render();
+                })
+                .catch(() => {
+                  state.javaCheck = null;
+                });
+            }
+          },
+          state.installing,
+        );
+        if (verPicker) out.push(verPicker);
         return out;
       }
 

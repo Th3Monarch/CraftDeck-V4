@@ -194,3 +194,83 @@ func TestThemeImportIgnoresGlobalMacrosAndRejectsNewlines(t *testing.T) {
 		t.Fatalf("ImportThemeProfileJSON must NOT overwrite GlobalMacros, got %+v", imported.GlobalMacros)
 	}
 }
+
+func TestAssistantSettingsSanitizationAndLoopbackGuard(t *testing.T) {
+	dir := t.TempDir()
+	ss := NewSettingsStore(filepath.Join(dir, "settings.json"))
+
+	saved, err := ss.Save(model.AppSettings{
+		Language:               "es",
+		Theme:                  "emerald",
+		AssistantMode:          "local", // legacy mode migrates to cloud
+		AssistantModelID:       "openai/gpt-4o",
+		AssistantExternalURL:   "http://169.254.169.254/latest/meta-data",
+		AssistantExternalModel: "llama3\ninjected",
+	})
+	if err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if saved.AssistantMode != "cloud" {
+		t.Fatalf("expected legacy AssistantMode migrated to cloud, got %q", saved.AssistantMode)
+	}
+	if saved.AssistantModelID != "@cf/meta/llama-4-scout-17b-16e-instruct" {
+		t.Fatalf("expected invalid/legacy model ID reset to default Cloudflare model, got %q", saved.AssistantModelID)
+	}
+	if saved.AssistantExternalURL != "" {
+		t.Fatalf("expected non-loopback URL rejected, got %q", saved.AssistantExternalURL)
+	}
+	if saved.AssistantExternalModel != "llama3injected" {
+		t.Fatalf("expected control chars stripped from model name, got %q", saved.AssistantExternalModel)
+	}
+
+	cfSaved, err := ss.Save(model.AppSettings{
+		Language:         "es",
+		Theme:            "emerald",
+		AssistantMode:    "cloud",
+		AssistantModelID: "@cf/mistralai/mistral-small-3.1-24b-instruct",
+	})
+	if err != nil {
+		t.Fatalf("Save CF model failed: %v", err)
+	}
+	if cfSaved.AssistantModelID != "@cf/mistralai/mistral-small-3.1-24b-instruct" {
+		t.Fatalf("expected valid @cf/ model preserved, got %q", cfSaved.AssistantModelID)
+	}
+
+	okCases := []string{
+		"http://127.0.0.1:11434",
+		"http://localhost:1234/",
+		"http://[::1]:11434",
+	}
+	for _, raw := range okCases {
+		if got := SanitizeLoopbackURL(raw); got == "" {
+			t.Errorf("expected loopback URL %q to be accepted", raw)
+		}
+	}
+	badCases := []string{
+		"https://evil.com",
+		"http://192.168.1.10:11434",
+		"http://user:pass@127.0.0.1:11434",
+		"file:///etc/passwd",
+		"http://127.0.0.1.evil.com:11434",
+	}
+	for _, raw := range badCases {
+		if got := SanitizeLoopbackURL(raw); got != "" {
+			t.Errorf("expected URL %q to be rejected, got %q", raw, got)
+		}
+	}
+
+	savedValid, err := ss.Save(model.AppSettings{
+		Language:             "es",
+		Theme:                "emerald",
+		AssistantMode:        "cloud",
+		AssistantModelID:     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+		AssistantExternalURL: "http://127.0.0.1:11434/",
+	})
+	if err != nil {
+		t.Fatalf("Save valid assistant settings failed: %v", err)
+	}
+	if savedValid.AssistantMode != "cloud" || savedValid.AssistantModelID != "@cf/meta/llama-3.3-70b-instruct-fp8-fast" ||
+		savedValid.AssistantExternalURL != "http://127.0.0.1:11434" {
+		t.Fatalf("unexpected valid saved assistant settings: %+v", savedValid)
+	}
+}

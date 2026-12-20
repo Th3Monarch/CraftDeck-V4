@@ -645,3 +645,188 @@ func TestSearchModpacksPagePagination(t *testing.T) {
 		t.Fatalf("unexpected curseforge page 2: len=%d total=%d hasMore=%v err=%v", len(c2.Items), c2.Total, c2.HasMore, err)
 	}
 }
+
+func TestModrinthMultiVersionSelectionAndFallbackPreservesMCVersion(t *testing.T) {
+	// Build two tiny valid .mrpack archives: 26.4 (newest) and 1.20.1 (older)
+	tmp := t.TempDir()
+	idx264, _ := json.Marshal(map[string]any{
+		"formatVersion": 1,
+		"game":          "minecraft",
+		"versionId":     "2.0-26.4",
+		"name":          "CrossVer Pack",
+		"dependencies":  map[string]string{"minecraft": "26.4", "fabric-loader": "0.16.0"},
+		"files":         []any{},
+	})
+	mr264Path := filepath.Join(tmp, "pack-26.4.mrpack")
+	buildTestZip(t, mr264Path, map[string][]byte{"modrinth.index.json": idx264})
+	mr264Bytes, _ := os.ReadFile(mr264Path)
+
+	idx1201, _ := json.Marshal(map[string]any{
+		"formatVersion": 1,
+		"game":          "minecraft",
+		"versionId":     "1.0-1.20.1",
+		"name":          "CrossVer Pack",
+		"dependencies":  map[string]string{"minecraft": "1.20.1", "forge": "47.2.0"},
+		"files":         []any{},
+	})
+	mr1201Path := filepath.Join(tmp, "pack-1.20.1.mrpack")
+	buildTestZip(t, mr1201Path, map[string][]byte{"modrinth.index.json": idx1201})
+	mr1201Bytes, _ := os.ReadFile(mr1201Path)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/264.mrpack":
+			_, _ = w.Write(mr264Bytes)
+		case "/files/1201.mrpack":
+			_, _ = w.Write(mr1201Bytes)
+		case "/project/cross-pack":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cross-pack", "slug": "cross-pack", "title": "CrossVer Pack"})
+		case "/project/cross-pack/version":
+			w.Header().Set("Content-Type", "application/json")
+			loaders := r.URL.Query().Get("loaders")
+			gvs := r.URL.Query().Get("game_versions")
+			v264 := map[string]any{
+				"id":             "v-264",
+				"version_number": "2.0-26.4",
+				"game_versions":  []string{"26.4"},
+				"loaders":        []string{"fabric"},
+				"files": []map[string]any{
+					{"url": srv.URL + "/files/264.mrpack", "filename": "pack-26.4.mrpack", "hashes": map[string]string{"sha512": sha512Hex(mr264Bytes)}},
+				},
+			}
+			v1201 := map[string]any{
+				"id":             "v-1201",
+				"version_number": "1.0-1.20.1",
+				"game_versions":  []string{"1.20.1"},
+				"loaders":        []string{"forge"},
+				"files": []map[string]any{
+					{"url": srv.URL + "/files/1201.mrpack", "filename": "pack-1.20.1.mrpack", "hashes": map[string]string{"sha512": sha512Hex(mr1201Bytes)}},
+				},
+			}
+			if loaders != "" && gvs != "" {
+				// Simulate neoforge+1.20.1 returning empty
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			if gvs != "" && strings.Contains(gvs, `"1.20.1"`) {
+				_ = json.NewEncoder(w).Encode([]any{v1201})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]any{v264, v1201})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc := &Service{
+		modrinth:      modrinth.NewTestService(srv.URL, srv.Client()),
+		curseforge:    curseforge.NewTestClient(srv.URL, srv.Client()),
+		downloader:    downloader.NewService(),
+		client:        srv.Client(),
+		testSkipHosts: true,
+	}
+
+	// 1. Filtering neoforge+1.20.1 must fall back to forge+1.20.1 (NOT jump to fabric+26.4)
+	meta, err := svc.InspectRemoteFor(context.Background(), "modrinth", "cross-pack", "neoforge", "1.20.1")
+	if err != nil {
+		t.Fatalf("InspectRemoteFor failed: %v", err)
+	}
+	if meta.MCVersion != "1.20.1" || meta.ServerType != model.TypeForge || meta.VersionID != "v-1201" {
+		t.Fatalf("expected fallback to forge 1.20.1 (v-1201), got %+v", meta)
+	}
+	if len(meta.AvailableVersions) != 2 {
+		t.Fatalf("expected 2 available versions (1.20.1 + 26.4), got %+v", meta.AvailableVersions)
+	}
+
+	// 2. Resolving with explicit versionID must download 1.20.1 even when targetLoader/targetMCVersion are empty
+	resolveTmp := t.TempDir()
+	pkg, err := svc.resolvePackage(context.Background(), "modrinth", "cross-pack", "v-1201", "", "", "", resolveTmp, nil)
+	if err != nil {
+		t.Fatalf("resolvePackage with explicit versionID failed: %v", err)
+	}
+	if pkg.meta.MCVersion != "1.20.1" || pkg.meta.ServerType != model.TypeForge {
+		t.Fatalf("expected resolved 1.20.1 forge package, got %+v", pkg.meta)
+	}
+}
+
+func TestCurseForgeMultiVersionSelectionAndExplicitVersionID(t *testing.T) {
+	tmp := t.TempDir()
+	mf1201, _ := json.Marshal(map[string]any{
+		"name":      "CF Cross Pack",
+		"version":   "1.0-1.20.1",
+		"minecraft": map[string]any{"version": "1.20.1", "modLoaders": []map[string]any{{"id": "forge-47.2.0", "primary": true}}},
+		"files":     []any{},
+	})
+	z1201Path := filepath.Join(tmp, "cf-1201.zip")
+	buildTestZip(t, z1201Path, map[string][]byte{"manifest.json": mf1201})
+	z1201Bytes, _ := os.ReadFile(z1201Path)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		act := r.URL.Query().Get("action")
+		switch {
+		case r.URL.Path == "/files/cf-1201.zip":
+			_, _ = w.Write(z1201Bytes)
+		case act == "mod" && r.URL.Query().Get("modId") == "999":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"id": 999, "gameId": 432, "classId": 4471, "name": "CF Cross Pack", "slug": "cf-cross",
+					"latestFiles": []map[string]any{
+						{"id": 2002, "modId": 999, "fileName": "pack-26.4.zip", "fileDate": "2026-12-01T00:00:00Z", "gameVersions": []string{"26.4", "Fabric"}},
+					},
+				},
+			})
+		case act == "files" && r.URL.Query().Get("modId") == "999":
+			w.Header().Set("Content-Type", "application/json")
+			gv := r.URL.Query().Get("gameVersion")
+			f264 := map[string]any{"id": 2002, "modId": 999, "fileName": "pack-26.4.zip", "fileDate": "2026-12-01T00:00:00Z", "gameVersions": []string{"26.4", "Fabric"}, "releaseType": 1}
+			f1201 := map[string]any{"id": 1001, "modId": 999, "fileName": "pack-1.20.1.zip", "fileDate": "2025-05-01T00:00:00Z", "gameVersions": []string{"1.20.1", "Forge"}, "releaseType": 1, "downloadUrl": srv.URL + "/files/cf-1201.zip", "hashes": []map[string]any{{"algo": 1, "value": sha1Hex(z1201Bytes)}}}
+			if gv == "1.20.1" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{f1201}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{f264, f1201}})
+		case act == "file" && r.URL.Query().Get("modId") == "999" && r.URL.Query().Get("fileId") == "1001":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"id": 1001, "modId": 999, "fileName": "pack-1.20.1.zip", "fileDate": "2025-05-01T00:00:00Z",
+					"gameVersions": []string{"1.20.1", "Forge"}, "releaseType": 1,
+					"downloadUrl": srv.URL + "/files/cf-1201.zip",
+					"hashes":      []map[string]any{{"algo": 1, "value": sha1Hex(z1201Bytes)}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc := &Service{
+		modrinth:      modrinth.NewTestService(srv.URL, srv.Client()),
+		curseforge:    curseforge.NewTestClient(srv.URL, srv.Client()),
+		downloader:    downloader.NewService(),
+		client:        srv.Client(),
+		testSkipHosts: true,
+	}
+
+	meta, err := svc.InspectRemoteFor(context.Background(), "curseforge", "999", "", "")
+	if err != nil {
+		t.Fatalf("InspectRemoteFor failed: %v", err)
+	}
+	if len(meta.AvailableVersions) != 2 {
+		t.Fatalf("expected 2 CurseForge available versions, got %+v", meta.AvailableVersions)
+	}
+
+	pkg, err := svc.resolvePackage(context.Background(), "curseforge", "999", "1001", "", "", "", t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("resolvePackage explicit CF fileID failed: %v", err)
+	}
+	if pkg.meta.MCVersion != "1.20.1" || pkg.meta.ServerType != model.TypeForge {
+		t.Fatalf("expected resolved CF 1.20.1 forge package, got %+v", pkg.meta)
+	}
+}

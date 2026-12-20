@@ -17,6 +17,7 @@ import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import { clearChildren, el, errorMessage, formatMemoryMB } from '../utils/dom';
 import { createServerEmblem, createServerVisual, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
+import { formatJavaCheckMessage } from '../utils/localize';
 import { resolveWallpaperUrl, WALLPAPER_PRESETS } from '../utils/theme';
 import { createColorPicker } from './colorPicker';
 import { createMotdEditor } from './motdEditor';
@@ -386,7 +387,7 @@ export async function mountConfigTab(
       });
       fixBtn = btn;
     }
-    javaBannerWrap.appendChild(el('div', { className: `alert ${cls}` }, el('span', {}, jc.message), fixBtn));
+    javaBannerWrap.appendChild(el('div', { className: `alert ${cls}` }, el('span', {}, formatJavaCheckMessage(jc)), fixBtn));
   };
   renderJavaBanner(javaCheck);
 

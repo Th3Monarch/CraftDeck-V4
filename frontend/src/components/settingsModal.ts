@@ -1,11 +1,18 @@
 import {
   CheckAppUpdate,
   ClearAppWallpaper,
+  ClearLegacyAssistantCache,
+  DetectAssistantProviders,
   DetectJavaInstallations,
   ExportThemeProfile,
+  GetAssistantStatus,
+  GetDiscordStatus,
   ImportThemeProfile,
   InstallAppUpdate,
   InstallPortableJava,
+  ListAssistantFreeModels,
+  LoginWithDiscord,
+  LogoutDiscord,
   OpenExternalURL,
   RemovePortableJava,
   SaveAppSettings,
@@ -16,6 +23,8 @@ import { EventsOff, EventsOn } from '../../wailsjs/runtime/runtime';
 import { setLanguage, t } from '../i18n';
 import { clearChildren, el, errorMessage, formatBytes, formatSpeed } from '../utils/dom';
 import { createPlayerAvatar, icon } from '../utils/icons';
+import { localizeProgressMessage } from '../utils/localize';
+import { buildSocialLinksRow, createDiscordAvatarEl } from '../utils/socialLinks';
 import { playEventSound } from '../utils/sounds';
 import { ACCENT_SWATCHES, applyAppearance, getResolvedAccentPreviewHex, resolveWallpaperUrl, THEME_PRESETS, WALLPAPER_PRESETS } from '../utils/theme';
 import { closeActiveColorPicker, createColorPicker } from './colorPicker';
@@ -30,7 +39,7 @@ interface ProgressPayload {
   speedBps: number;
 }
 
-type SettingsTab = 'general' | 'appearance' | 'java';
+type SettingsTab = 'general' | 'appearance' | 'java' | 'assistant';
 
 const MANAGED_JAVAS = [
   { major: 25, desc: 'Minecraft 26.1+' },
@@ -56,6 +65,15 @@ export function openSettingsModal(
   let jdks = [...javaList];
   let installingMajor = 0;
   let activeTab: SettingsTab = initialTab;
+  let aiStatus: model.AssistantStatus | null = null;
+  let aiModels: model.AssistantFreeModel[] = [];
+  let aiModelsRefreshing = false;
+  let aiProviders: model.AssistantLocalProvider[] = [];
+  let aiProbing = false;
+  let aiLoaded = false;
+  let discordStatus: model.DiscordStatus | null = null;
+  let discordLoaded = false;
+  let discordLoggingIn = false;
 
   const progressWrap = el('div', { className: 'progress-wrap' });
   progressWrap.style.display = 'none';
@@ -67,15 +85,35 @@ export function openSettingsModal(
     el('div', { className: 'progress-meta' }, progressMsg, progressMeta),
   );
 
+  let unsubAiStatus: (() => void) | null = null;
+  let unsubDiscordStatus: (() => void) | null = null;
+
   const cleanup = () => {
     closeActiveColorPicker();
     EventsOff('java:install-progress');
+    if (unsubAiStatus) unsubAiStatus();
+    if (unsubDiscordStatus) unsubDiscordStatus();
     backdrop.remove();
   };
 
+  unsubAiStatus = EventsOn('assistant:status', (st: model.AssistantStatus) => {
+    aiStatus = st;
+    if (activeTab === 'assistant') render();
+  });
+
+  unsubDiscordStatus = EventsOn('discord:status', (st: model.DiscordStatus) => {
+    discordStatus = st;
+    if (st.profile) {
+      settings.discordProfile = st.profile;
+    } else if (st.loggedIn === false) {
+      settings.discordProfile = undefined;
+    }
+    if (activeTab === 'general') render();
+  });
+
   EventsOn('java:install-progress', (p: ProgressPayload) => {
     progressWrap.style.display = 'flex';
-    progressMsg.textContent = p.message || t('settings.javaInstalling');
+    progressMsg.textContent = p.message ? localizeProgressMessage(p.message) : t('settings.javaInstalling');
     if (p.progress < 0) {
       progressFill.classList.add('indeterminate');
       progressMeta.textContent = t('settings.javaExtracting');
@@ -145,10 +183,11 @@ export function openSettingsModal(
 
   const renderTabsBar = () => {
     clearChildren(tabsHost);
-    const tabs: Array<{ id: SettingsTab; label: string; ico: 'settings' | 'palette' | 'cpu' }> = [
+    const tabs: Array<{ id: SettingsTab; label: string; ico: 'settings' | 'palette' | 'cpu' | 'sparkles' }> = [
       { id: 'general', label: t('settings.tabGeneral'), ico: 'settings' },
       { id: 'appearance', label: t('settings.tabAppearance'), ico: 'palette' },
       { id: 'java', label: t('settings.tabJava'), ico: 'cpu' },
+      { id: 'assistant', label: t('settings.tabAssistant'), ico: 'sparkles' },
     ];
     for (const tb of tabs) {
       const btn = el(
@@ -165,11 +204,29 @@ export function openSettingsModal(
     }
   };
 
+  const loadDiscordStatus = async () => {
+    discordLoaded = true;
+    try {
+      discordStatus = await GetDiscordStatus();
+      settings.discordProfile = discordStatus.profile;
+    } catch {
+      // Keep UI responsive
+    }
+    if (activeTab === 'general') render();
+  };
+
   const renderGeneralTab = () => {
-    const langGrid = el('div', { className: 'grid-2' });
+    if (!discordLoaded) {
+      void loadDiscordStatus();
+    }
+
+    const langGrid = el('div', { className: 'lang-grid-5' });
     for (const ln of [
       { id: 'es', label: 'Español', sub: t('settings.langEsSub') },
       { id: 'en', label: 'English', sub: t('settings.langEnSub') },
+      { id: 'pt', label: 'Português', sub: t('settings.langPtSub') },
+      { id: 'fr', label: 'Français', sub: t('settings.langFrSub') },
+      { id: 'de', label: 'Deutsch', sub: t('settings.langDeSub') },
     ]) {
       const b = el(
         'button',
@@ -183,6 +240,126 @@ export function openSettingsModal(
         render();
       });
       langGrid.appendChild(b);
+    }
+
+    // Discord Profile & Rich Presence Panel
+    const profile = discordStatus?.profile || settings.discordProfile || null;
+    const ipcConnected = Boolean(discordStatus?.presence?.ipcConnected);
+    const discordCard = el('div', { className: 'discord-card' });
+    if (profile && profile.id) {
+      const dName = profile.globalName || profile.username;
+      const syncNickBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-xs' }, t('discord.useAsNickBtn'));
+      syncNickBtn.addEventListener('click', async () => {
+        settings.userNickname = dName.slice(0, 24);
+        await persist(true);
+        showToast(t('discord.nickSyncedToast', { name: settings.userNickname }), 'success');
+        render();
+      });
+
+      const logoutBtn = el('button', { type: 'button', className: 'btn btn-danger btn-xs' }, t('discord.logoutBtn'));
+      logoutBtn.addEventListener('click', async () => {
+        try {
+          await LogoutDiscord();
+          settings.discordProfile = undefined;
+          if (discordStatus) {
+            discordStatus.loggedIn = false;
+            discordStatus.profile = undefined;
+          }
+          onSettingsChanged(settings);
+          showToast(t('discord.loggedOutToast'), 'info');
+          render();
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        }
+      });
+
+      const pres = discordStatus?.presence;
+      const activityPreview = el(
+        'div',
+        { className: 'discord-activity-preview' },
+        el('div', { className: 'discord-activity-kicker' }, icon('discord', 12), t('discord.activityPreviewLabel')),
+        el('div', { className: 'discord-activity-details' }, pres?.details || t('discord.activityIdle')),
+        el('div', { className: 'discord-activity-state' }, pres?.state || ''),
+      );
+
+      discordCard.append(
+        el(
+          'div',
+          { className: 'discord-profile-head' },
+          createDiscordAvatarEl(profile.avatarUrl, dName, 44, profile.accentColor),
+          el(
+            'div',
+            { className: 'discord-profile-meta' },
+            el('div', { className: 'discord-profile-name' }, dName),
+            el('div', { className: 'discord-profile-user' }, `@${profile.username}`),
+            el(
+              'div',
+              { className: 'discord-badges' },
+              el('span', { className: 'badge badge-ok' }, profile.connectedVia === 'ipc' ? t('discord.viaIpc') : t('discord.viaOauth')),
+              el('span', { className: `badge ${ipcConnected ? 'badge-ok' : 'badge-neutral'}` }, ipcConnected ? t('discord.ipcOnline') : t('discord.ipcOffline')),
+            ),
+          ),
+          el('div', { className: 'discord-head-actions' }, syncNickBtn, logoutBtn),
+        ),
+        activityPreview,
+        el(
+          'div',
+          { className: 'toggle-grid', style: 'margin-top:8px;' },
+          makeToggleRow(t('discord.rpcToggleTitle'), t('discord.rpcToggleDesc'), Boolean(settings.discordEnabled), (v) => {
+            settings.discordEnabled = v;
+            void persist(true);
+          }),
+          makeToggleRow(t('discord.showServerTitle'), t('discord.showServerDesc'), Boolean(settings.discordShowServerName), (v) => {
+            settings.discordShowServerName = v;
+            void persist(true);
+          }),
+          makeToggleRow(t('discord.showPlayersTitle'), t('discord.showPlayersDesc'), Boolean(settings.discordShowPlayerCount), (v) => {
+            settings.discordShowPlayerCount = v;
+            void persist(true);
+          }),
+        ),
+      );
+    } else {
+      const loginBtn = el(
+        'button',
+        { type: 'button', className: 'btn discord-login-btn', disabled: discordLoggingIn },
+        icon('discord', 15),
+        discordLoggingIn ? t('discord.loggingIn') : t('discord.loginBtn'),
+      ) as HTMLButtonElement;
+      loginBtn.addEventListener('click', async () => {
+        discordLoggingIn = true;
+        render();
+        showToast(t('discord.loginStartedToast'), 'info', 4000);
+        try {
+          const prof = await LoginWithDiscord();
+          settings.discordProfile = prof;
+          onSettingsChanged(settings);
+          showToast(t('discord.loginSuccessToast', { name: prof.globalName || prof.username }), 'success');
+          await loadDiscordStatus();
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 5500);
+        } finally {
+          discordLoggingIn = false;
+          if (activeTab === 'general') render();
+        }
+      });
+
+      discordCard.append(
+        el(
+          'div',
+          { className: 'discord-loggedout-row' },
+          el(
+            'div',
+            { className: 'discord-loggedout-copy' },
+            el('div', { className: 'discord-profile-name' }, t('discord.panelTitle')),
+            el('div', { className: 'field-hint', style: 'margin-top:3px;' }, t('discord.panelDesc')),
+            ipcConnected
+              ? el('span', { className: 'badge badge-ok', style: 'margin-top:6px;display:inline-flex;' }, t('discord.ipcOnline'))
+              : null,
+          ),
+          loginBtn,
+        ),
+      );
     }
 
     // Personal Profile (Nickname + Custom Dashboard Title)
@@ -289,7 +466,15 @@ export function openSettingsModal(
 
     body.append(
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.langLabel')), langGrid),
+      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('discord.sectionLabel')), discordCard),
       el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.profileTitle')), profileBox),
+      el(
+        'div',
+        { className: 'field' },
+        el('label', { className: 'field-label' }, t('settings.communityTitle')),
+        el('span', { className: 'field-hint' }, t('settings.communityDesc')),
+        buildSocialLinksRow(false),
+      ),
       el(
         'div',
         { className: 'field' },
@@ -791,6 +976,212 @@ export function openSettingsModal(
     );
   };
 
+  const loadAssistantData = async (forceModels = false) => {
+    aiLoaded = true;
+    if (forceModels) aiModelsRefreshing = true;
+    try {
+      const [st, catalog] = await Promise.all([
+        GetAssistantStatus(),
+        ListAssistantFreeModels(forceModels).catch(() => [] as model.AssistantFreeModel[]),
+      ]);
+      aiStatus = st;
+      aiModels = catalog || [];
+    } catch {
+      // Keep UI responsive
+    } finally {
+      aiModelsRefreshing = false;
+    }
+    if (activeTab === 'assistant') render();
+  };
+
+  const renderAssistantTab = () => {
+    if (!aiLoaded) {
+      void loadAssistantData(false);
+    }
+
+    const activeMode = settings.assistantMode || 'cloud';
+    const modeGrid = el('div', { className: 'grid-3' });
+    for (const m of [
+      { id: 'cloud', label: t('assistant.modeCloudShort'), sub: t('assistant.modeCloudDesc') },
+      { id: 'instant', label: t('assistant.modeInstant'), sub: t('assistant.modeInstantDesc') },
+      { id: 'external', label: t('assistant.modeExternal'), sub: t('assistant.modeExternalDesc') },
+    ]) {
+      const b = el(
+        'button',
+        { className: `choice-card${activeMode === m.id ? ' active' : ''}` },
+        el('span', {}, m.label),
+        el('span', { className: 'choice-sub' }, m.sub),
+      );
+      b.addEventListener('click', async () => {
+        settings.assistantMode = m.id;
+        await persist(true);
+        await loadAssistantData(false);
+      });
+      modeGrid.appendChild(b);
+    }
+
+    // Cloudflare Workers AI model selector
+    const modelSel = el('select', { className: 'input' }) as HTMLSelectElement;
+    const currentModelId = settings.assistantModelId || '@cf/meta/llama-4-scout-17b-16e-instruct';
+    const list = aiModels.length > 0
+      ? aiModels
+      : [new model.AssistantFreeModel({ id: currentModelId, name: currentModelId, provider: 'meta', recommended: true })];
+    let hasCur = false;
+    for (const fm of list) {
+      if (fm.id === currentModelId) hasCur = true;
+      const ctxLabel = fm.contextLength >= 1000 ? ` · ${Math.round(fm.contextLength / 1000)}K` : '';
+      const label = `${fm.recommended ? '★ ' : ''}${fm.name}${ctxLabel}`;
+      modelSel.appendChild(el('option', { value: fm.id, selected: fm.id === currentModelId }, label));
+    }
+    if (!hasCur && currentModelId) {
+      modelSel.appendChild(el('option', { value: currentModelId, selected: true }, currentModelId));
+    }
+    modelSel.addEventListener('change', () => {
+      settings.assistantModelId = modelSel.value;
+      void persist(true);
+    });
+
+    const refreshModelsBtn = el(
+      'button',
+      { className: 'btn btn-ghost btn-sm', disabled: aiModelsRefreshing },
+      icon('refresh', 13),
+      aiModelsRefreshing ? t('common.loading') : t('assistant.refreshModels'),
+    );
+    refreshModelsBtn.addEventListener('click', () => {
+      void loadAssistantData(true);
+    });
+
+    // Legacy local cache cleanup banner (if old llama-server/GGUF files remain in tools/ai)
+    let legacyCard: HTMLElement | null = null;
+    if (aiStatus && aiStatus.legacyCacheBytes > 0) {
+      const cleanBtn = el('button', { className: 'btn btn-danger btn-sm' }, icon('trash', 13), t('assistant.cleanLegacyBtn'));
+      cleanBtn.addEventListener('click', async () => {
+        const ok = await showConfirmDialog({
+          title: t('assistant.cleanLegacyTitle'),
+          message: t('assistant.cleanLegacyConfirm', { size: formatBytes(aiStatus?.legacyCacheBytes || 0) }),
+          confirmText: t('common.delete'),
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await ClearLegacyAssistantCache();
+          showToast(t('assistant.cleanLegacyOk'), 'success');
+          await loadAssistantData(false);
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        }
+      });
+      legacyCard = el(
+        'div',
+        { className: 'list-row' },
+        el(
+          'div',
+          { className: 'list-main' },
+          el('span', { className: 'list-title' }, t('assistant.cleanLegacyTitle')),
+          el('span', { className: 'list-sub' }, t('assistant.cleanLegacyDesc', { size: formatBytes(aiStatus.legacyCacheBytes) })),
+        ),
+        cleanBtn,
+      );
+    }
+
+    // External Loopback (Ollama / LM Studio)
+    const extUrlInput = el('input', {
+      type: 'text',
+      className: 'input',
+      value: settings.assistantExternalUrl || '',
+      placeholder: 'http://127.0.0.1:11434',
+    }) as HTMLInputElement;
+    extUrlInput.addEventListener('input', () => {
+      settings.assistantExternalUrl = extUrlInput.value;
+      void persist(false);
+    });
+
+    const extModelInput = el('input', {
+      type: 'text',
+      className: 'input',
+      value: settings.assistantExternalModel || '',
+      placeholder: t('assistant.externalModelPlaceholder'),
+    }) as HTMLInputElement;
+    extModelInput.addEventListener('input', () => {
+      settings.assistantExternalModel = extModelInput.value;
+      void persist(false);
+    });
+
+    const detectBtn = el('button', { className: 'btn btn-ghost btn-sm', disabled: aiProbing }, icon('refresh', 13), aiProbing ? t('common.loading') : t('assistant.detectProvidersBtn'));
+    detectBtn.addEventListener('click', async () => {
+      aiProbing = true;
+      render();
+      try {
+        aiProviders = (await DetectAssistantProviders()) || [];
+        const found = aiProviders.find((p) => p.reachable);
+        if (!found) {
+          showToast(t('assistant.noProvidersFound'), 'info');
+        } else {
+          showToast(t('assistant.providerDetected', { name: found.name, count: (found.models || []).length }), 'success');
+        }
+      } catch (err) {
+        showToast(errorMessage(err), 'error');
+      } finally {
+        aiProbing = false;
+        render();
+      }
+    });
+
+    const providersBox = el('div', { className: 'list-box', style: 'margin-top:8px;' });
+    for (const pv of aiProviders) {
+      const pActions = el('div', { className: 'input-row' });
+      if (pv.reachable && pv.models && pv.models.length > 0) {
+        const usePvBtn = el('button', { className: 'btn btn-primary btn-xs' }, t('assistant.useProvider'));
+        usePvBtn.addEventListener('click', async () => {
+          settings.assistantExternalUrl = pv.baseUrl;
+          settings.assistantExternalModel = pv.models![0];
+          settings.assistantMode = 'external';
+          await persist(true);
+          await loadAssistantData(false);
+        });
+        pActions.append(el('span', { className: 'badge badge-ok' }, `${pv.models.length}`), usePvBtn);
+      } else {
+        pActions.appendChild(el('span', { className: 'badge badge-neutral' }, pv.reachable ? t('assistant.noModelsListed') : t('status.offline')));
+      }
+      providersBox.appendChild(
+        el(
+          'div',
+          { className: 'list-row' },
+          el('div', { className: 'list-main' }, el('span', { className: 'list-title' }, pv.name), el('span', { className: 'list-sub' }, pv.baseUrl)),
+          pActions,
+        ),
+      );
+    }
+
+    body.append(
+      el(
+        'div',
+        { className: 'field' },
+        el('label', { className: 'field-label' }, t('assistant.settingsModeLabel')),
+        el('span', { className: 'field-hint' }, t('assistant.settingsModeHint')),
+        modeGrid,
+      ),
+      el(
+        'div',
+        { className: 'field' },
+        el('div', { className: 'input-row', style: 'justify-content:space-between;' }, el('label', { className: 'field-label', style: 'margin:0;' }, t('assistant.settingsCatalogLabel')), refreshModelsBtn),
+        el('span', { className: 'field-hint' }, t('assistant.settingsCatalogHint')),
+        modelSel,
+      ),
+      el(
+        'div',
+        { className: 'field' },
+        el('div', { className: 'input-row', style: 'justify-content:space-between;' }, el('label', { className: 'field-label', style: 'margin:0;' }, t('assistant.externalTitle')), detectBtn),
+        el('span', { className: 'field-hint' }, t('assistant.externalHint')),
+        el('div', { className: 'grid-2' }, extUrlInput, extModelInput),
+        aiProviders.length > 0 ? providersBox : null,
+      ),
+    );
+    if (legacyCard) {
+      body.appendChild(el('div', { className: 'field' }, el('div', { className: 'list-box' }, legacyCard)));
+    }
+  };
+
   const render = () => {
     modalTitle.textContent = t('settings.title');
     closeBtn.textContent = t('common.close');
@@ -798,6 +1189,7 @@ export function openSettingsModal(
     clearChildren(body);
     if (activeTab === 'general') renderGeneralTab();
     else if (activeTab === 'appearance') renderAppearanceTab();
+    else if (activeTab === 'assistant') renderAssistantTab();
     else renderJavaTab();
   };
 

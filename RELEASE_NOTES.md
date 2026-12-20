@@ -1,40 +1,51 @@
-# 🚀 CraftDeck v4.0.5 — Patch Log
+# 🚀 CraftDeck v4.1.0 — Patch Log
 
-Primera versión de CraftDeck con **soporte nativo para Linux (x86_64 · Beta)**, además de **instancia única (`SingleInstanceLock`)**, aviso nativo en la bandeja del sistema y cierre limpio desde el instalador y auto-actualizador (`/RELAUNCH`).
-
----
-
-## 🐧 Soporte Nativo para Linux (x86_64 · Beta)
-
-- **Paquetes oficiales `.AppImage` y `.deb`**:
-  - **`CraftDeck-v4.0.5-linux-x86_64.AppImage`** (universal para la mayoría de distribuciones x86_64).
-  - **`CraftDeck-v4.0.5-linux-amd64.deb`** (Ubuntu / Debian y derivadas).
-  - Compilados automáticamente en CI sobre `ubuntu-22.04` con **WebKit2GTK 4.1**, acompañados de **`SHA256SUMS.txt`** unificado con Windows.
-- **Rutas nativas, Java y Modloaders**:
-  - Configuración y datos en `~/.config/craftdeck` (en Windows se mantiene `%APPDATA%\MinecraftServerManager`).
-  - Descarga segura de Java en formato `.tar.gz` con detección automática de JDKs instalados en Linux.
-  - Soporte automático de **`unix_args.txt`** para servidores modernos de **Forge / NeoForge**.
-- **Bandeja del sistema D-Bus**:
-  - Integración nativa en Linux mediante **`StatusNotifierItem`** / `dbusmenu` y notificaciones de escritorio.
-  - Respaldo seguro con diálogo de confirmación si el entorno de escritorio no dispone de bandeja del sistema.
-- **Red, Firewall y Tailscale adaptados a Linux**:
-  - Detección automática de Firewall (**`ufw`** / **`firewalld`**) con apertura en 1 clic mediante **`pkexec`** y comando listo para copiar.
-  - Soporte de **Tailscale** en Linux con ayuda de permisos/operador.
-  - Interfaz multiplataforma que oculta automáticamente opciones exclusivas de Windows (como Radmin VPN).
-- **Auto-Actualizador 1-clic en Linux**:
-  - Actualización directa verificada mediante **SHA-256 *fail-closed*** para **`AppImage`** (reemplazo atómico y relanzamiento automático).
-  - Aviso directo para instalaciones **`.deb`** indicando la descarga del nuevo paquete.
+Actualización mayor de CraftDeck con **Asistente IA integrado (Cloudflare Workers AI · 0 MB RAM) y propuestas de acción 1-clic**, **internacionalización completa en 5 idiomas (`ES`, `EN`, `PT`, `FR`, `DE`)**, **Login con Discord (OAuth2 PKCE) + Rich Presence**, **fix de selección multi-versión de modpacks** y **botones oficiales de redes sociales**.
 
 ---
 
-## 🪟 Instancia Única, Bandeja y Actualizador (`/RELAUNCH`)
+## 🤖 Asistente IA Integrado (Cloudflare Workers AI · 0 MB RAM) y Acciones 1-Clic
 
-- **Instancia única (`SingleInstanceLock`)**:
-  - Identificador fijo para la aplicación: al abrir una segunda instancia de CraftDeck, se restaura y trae al frente la ventana existente (incluso si estaba oculta en la bandeja del sistema) y la segunda instancia se cierra.
-- **Aviso nativo en bandeja**:
-  - La primera vez que CraftDeck se oculta a la bandeja muestra la notificación: *"CraftDeck sigue activo en la bandeja con tu servidor encendido"*.
-- **Cierre limpio en actualizaciones**:
-  - El instalador NSIS y el auto-actualizador (`/S /RELAUNCH`) ahora envían una señal de cierre limpio (`WM_CRAFTDECK_QUIT` / `WMTrayQuit`) para cerrar correctamente la app aunque esté oculta en la bandeja.
+- **7 modelos gratuitos y rápidos en la nube** (sin descargar gigas, sin consumir RAM de tu PC y sin pedir API key):
+  - `Meta: Llama 4 Scout 17B` *(predeterminado)*
+  - `Meta: Llama 3.3 70B FP8 Fast`
+  - `Mistral: Small 3.1 24B`
+  - `Qwen: Qwen 3.8 27B`
+  - `Google: Gemma 4 26B A4B`
+  - `IBM: Granite 4.0 Micro`
+  - `Meta: Llama 3.1 8B FP8 Fast`
+- **Escritura suave estilo Gemini**: animación fluida a 60 fps (`requestAnimationFrame`), indicador shimmer de carga y soporte completo para `Reducir animaciones`.
+- **Propuestas de acción seguras con confirmación 1-clic**: pídele cosas como *"Crea un servidor 1.20.1 Paper"*, *"dale op a Steve"*, *"haz un backup"* o *"abre el túnel Pinggy"* y CraftDeck muestra una tarjeta de confirmación antes de ejecutar (`create_server`, `server_power`, `update_properties`, `update_server_config`, `manage_player`, `tunnel_control`, `create_backup`, `send_command`).
+- **Respaldo automático 100% offline**: Guía Instantánea integrada cuando no hay conexión o se alcanza el límite diario gratuito (reinicio a las `00:00 UTC`), más soporte opcional para servidores locales **Ollama / LM Studio** en `127.0.0.1`.
+- **Barra de progreso sin parpadeos**: al crear un servidor desde el chat, la barra de descarga se actualiza suavemente en el sitio sin repetir animaciones de entrada.
+- **Limpieza de caché antiguo**: botón en **Ajustes → Asistente IA** para liberar espacio de pruebas locales previas en `tools/ai`.
+
+---
+
+## 🌍 Soporte Completo en 5 Idiomas (`ES`, `EN`, `PT`, `FR`, `DE`)
+
+- **Interfaz traducida al 100% (989 claves sincronizadas)** en:
+  - **Español (`es`)**
+  - **English (`en`)**
+  - **Português (`pt`)**
+  - **Français (`fr`)**
+  - **Deutsch (`de`)**
+- **Sincronización en vivo con IA, Java y descargas**: al cambiar de idioma en **Ajustes → General**, el Asistente IA, sus botones rápidos, los mensajes de compatibilidad de Java, el progreso de descarga de `.jar`/modpacks, las propuestas de acción y los avisos de bandeja/cierre se actualizan automáticamente al idioma elegido.
+- **Instalador Windows NSIS multilenguaje**: ahora soporta **Spanish**, **English**, **Portuguese (BR & PT)**, **French** y **German**, y CraftDeck inicia automáticamente en el idioma elegido durante el Setup (o `$LANG` en Linux) en el primer arranque.
+
+---
+
+## 🎮 Integración con Discord (OAuth2 PKCE + Rich Presence + Perfil)
+
+- **Panel de Login con Discord (OAuth2 PKCE)**: inicio de sesión seguro en el navegador sin `client_secret` y sin guardar tokens en disco; muestra tu **avatar y nombre real de Discord** en el **Sidebar** y en la pantalla de **Inicio**.
+- **Discord Rich Presence nativo (Windows + Linux)**: conecta por IPC local (Windows Named Pipe y Linux Unix Socket / Flatpak / Snap) para mostrar en tu perfil de Discord el servidor que estás administrando, motor, versión y jugadores en línea, con vista previa en vivo y controles de privacidad (nunca expone IPs ni túneles).
+
+---
+
+## 📦 Modpacks Multi-Versión y Redes Sociales
+
+- **Fix de versiones en Modpacks (Modrinth y CurseForge)**: los modpacks con varias versiones de Minecraft (p. ej. `26.4` y `1.20.1`) ahora incluyen un **selector explícito de versión** con cascada correcta (`loader + mc` → `mc` → `loader` → todas) y re-verificación automática de Java al cambiar de versión.
+- **Botones de comunidad y redes sociales**: barra compacta en el pie del **Sidebar** y sección en **Ajustes → General** con acceso directo a **Discord**, **TikTok**, **Instagram** y **YouTube**.
 
 ---
 
@@ -48,21 +59,21 @@ Primera versión de CraftDeck con **soporte nativo para Linux (x86_64 · Beta)**
 ## ⬇️ Descarga y Verificación
 
 ### Windows
-1. **Recomendado:** descarga e instala **`CraftDeck-Setup-v4.0.5.exe`** (o **`CraftDeck-Portable-v4.0.5.exe`** si prefieres no instalar) desde los *Assets* de esta Release.
+1. **Recomendado:** descarga e instala **`CraftDeck-Setup-v4.1.0.exe`** (o **`CraftDeck-Portable-v4.1.0.exe`** si prefieres no instalar) desde los *Assets* de esta Release.
 2. Verifica su integridad opcionalmente con **`SHA256SUMS.txt`**:
    ```powershell
-   Get-FileHash ".\CraftDeck-Setup-v4.0.5.exe" -Algorithm SHA256
+   Get-FileHash ".\CraftDeck-Setup-v4.1.0.exe" -Algorithm SHA256
    ```
 
 ### Linux (x86_64 · Beta)
 1. **AppImage (universal):**
    ```bash
-   chmod +x CraftDeck-v4.0.5-linux-x86_64.AppImage
-   ./CraftDeck-v4.0.5-linux-x86_64.AppImage
+   chmod +x CraftDeck-v4.1.0-linux-x86_64.AppImage
+   ./CraftDeck-v4.1.0-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`):**
    ```bash
-   sudo apt install ./CraftDeck-v4.0.5-linux-amd64.deb
+   sudo apt install ./CraftDeck-v4.1.0-linux-amd64.deb
    ```
 3. Verifica la integridad con **`SHA256SUMS.txt`**:
    ```bash
@@ -71,4 +82,7 @@ Primera versión de CraftDeck con **soporte nativo para Linux (x86_64 · Beta)**
 
 ### Enlaces Oficiales
 - Web oficial: **https://craftdeck-minecraft.vercel.app/**
-- Discord oficial: **https://discord.gg/Mw46Dmacma**
+- Discord: **https://dsc.gg/craftdeckv4**
+- TikTok: **https://www.tiktok.com/@craftdeck.v4**
+- Instagram: **https://www.instagram.com/craftdeckv4/**
+- YouTube: **https://www.youtube.com/@craftdeckv4**

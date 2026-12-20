@@ -1,4 +1,4 @@
-; CraftDeck Windows Per-User NSIS Installer (MUI2 Unicode, Spanish/English)
+; CraftDeck Windows Per-User NSIS Installer (MUI2 Unicode, ES/EN/PT/FR/DE)
 Unicode True
 ManifestDPIAware true
 
@@ -7,7 +7,7 @@ ManifestDPIAware true
 !include "LogicLib.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "4.0.5"
+  !define PRODUCT_VERSION "4.1.0"
 !endif
 !ifndef PRODUCT_VERSION_FOUR
   !define PRODUCT_VERSION_FOUR "${PRODUCT_VERSION}.0"
@@ -83,19 +83,52 @@ VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
 ; Supported Languages
 !insertmacro MUI_LANGUAGE "Spanish"
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "PortugueseBR"
+!insertmacro MUI_LANGUAGE "Portuguese"
+!insertmacro MUI_LANGUAGE "French"
+!insertmacro MUI_LANGUAGE "German"
 
 LangString SEC_CORE_NAME ${LANG_SPANISH} "Aplicación principal de CraftDeck"
 LangString SEC_CORE_NAME ${LANG_ENGLISH} "CraftDeck Core Application"
+LangString SEC_CORE_NAME ${LANG_PORTUGUESEBR} "Aplicativo principal do CraftDeck"
+LangString SEC_CORE_NAME ${LANG_PORTUGUESE} "Aplicação principal do CraftDeck"
+LangString SEC_CORE_NAME ${LANG_FRENCH} "Application principale CraftDeck"
+LangString SEC_CORE_NAME ${LANG_GERMAN} "CraftDeck Hauptanwendung"
+
 LangString SEC_SHORTCUTS_NAME ${LANG_SPANISH} "Accesos directos (Menú Inicio y Escritorio)"
 LangString SEC_SHORTCUTS_NAME ${LANG_ENGLISH} "Shortcuts (Start Menu & Desktop)"
+LangString SEC_SHORTCUTS_NAME ${LANG_PORTUGUESEBR} "Atalhos (Menu Iniciar e Área de Trabalho)"
+LangString SEC_SHORTCUTS_NAME ${LANG_PORTUGUESE} "Atalhos (Menu Iniciar e Ambiente de Trabalho)"
+LangString SEC_SHORTCUTS_NAME ${LANG_FRENCH} "Raccourcis (Menu Démarrer et Bureau)"
+LangString SEC_SHORTCUTS_NAME ${LANG_GERMAN} "Verknüpfungen (Startmenü & Desktop)"
+
 LangString LAUNCH_APP_TEXT ${LANG_SPANISH} "Iniciar CraftDeck ahora"
 LangString LAUNCH_APP_TEXT ${LANG_ENGLISH} "Launch CraftDeck now"
+LangString LAUNCH_APP_TEXT ${LANG_PORTUGUESEBR} "Iniciar CraftDeck agora"
+LangString LAUNCH_APP_TEXT ${LANG_PORTUGUESE} "Iniciar CraftDeck agora"
+LangString LAUNCH_APP_TEXT ${LANG_FRENCH} "Lancer CraftDeck maintenant"
+LangString LAUNCH_APP_TEXT ${LANG_GERMAN} "CraftDeck jetzt starten"
+
 LangString UNINSTALL_SHORTCUT_NAME ${LANG_SPANISH} "Desinstalar CraftDeck"
 LangString UNINSTALL_SHORTCUT_NAME ${LANG_ENGLISH} "Uninstall CraftDeck"
+LangString UNINSTALL_SHORTCUT_NAME ${LANG_PORTUGUESEBR} "Desinstalar CraftDeck"
+LangString UNINSTALL_SHORTCUT_NAME ${LANG_PORTUGUESE} "Desinstalar CraftDeck"
+LangString UNINSTALL_SHORTCUT_NAME ${LANG_FRENCH} "Désinstaller CraftDeck"
+LangString UNINSTALL_SHORTCUT_NAME ${LANG_GERMAN} "CraftDeck deinstallieren"
+
 LangString WV2_MISSING_MSG ${LANG_SPANISH} "CraftDeck requiere Microsoft Edge WebView2 Runtime para mostrar la interfaz.$\r$\nNo se detectó en el sistema.$\r$\n$\r$\n¿Deseas abrir la página oficial de descarga de Microsoft ahora?"
 LangString WV2_MISSING_MSG ${LANG_ENGLISH} "CraftDeck requires Microsoft Edge WebView2 Runtime to display its UI.$\r$\nIt was not detected on this PC.$\r$\n$\r$\nDo you want to open Microsoft's official download page now?"
+LangString WV2_MISSING_MSG ${LANG_PORTUGUESEBR} "O CraftDeck requer o Microsoft Edge WebView2 Runtime para exibir a interface.$\r$\nNão foi detectado neste PC.$\r$\n$\r$\nDeseja abrir a página oficial de download da Microsoft agora?"
+LangString WV2_MISSING_MSG ${LANG_PORTUGUESE} "O CraftDeck requer o Microsoft Edge WebView2 Runtime para apresentar a interface.$\r$\nNão foi detetado neste PC.$\r$\n$\r$\nDeseja abrir a página oficial de transferência da Microsoft agora?"
+LangString WV2_MISSING_MSG ${LANG_FRENCH} "CraftDeck nécessite Microsoft Edge WebView2 Runtime pour afficher son interface.$\r$\nIl n'a pas été détecté sur ce PC.$\r$\n$\r$\nSouhaitez-vous ouvrir la page officielle de téléchargement de Microsoft ?"
+LangString WV2_MISSING_MSG ${LANG_GERMAN} "CraftDeck benötigt Microsoft Edge WebView2 Runtime zur Anzeige der Oberfläche.$\r$\nEs wurde auf diesem PC nicht gefunden.$\r$\n$\r$\nMöchtest du jetzt die offizielle Microsoft-Downloadseite öffnen?"
+
 LangString APP_RUNNING_MSG ${LANG_SPANISH} "CraftDeck sigue abierto en segundo plano y bloquea la actualización del archivo.$\r$\nCierra CraftDeck desde la bandeja del sistema y haz clic en Reintentar."
 LangString APP_RUNNING_MSG ${LANG_ENGLISH} "CraftDeck is still running in the background and locks the executable.$\r$\nClose CraftDeck from the system tray and click Retry."
+LangString APP_RUNNING_MSG ${LANG_PORTUGUESEBR} "O CraftDeck ainda está aberto em segundo plano e bloqueando o arquivo.$\r$\nFeche o CraftDeck na bandeja do sistema e clique em Tentar novamente."
+LangString APP_RUNNING_MSG ${LANG_PORTUGUESE} "O CraftDeck ainda está em execução em segundo plano e bloqueia o ficheiro.$\r$\nFeche o CraftDeck na área de notificação e clique em Tentar novamente."
+LangString APP_RUNNING_MSG ${LANG_FRENCH} "CraftDeck est toujours ouvert en arrière-plan et verrouille le fichier.$\r$\nFermez CraftDeck depuis la zone de notification puis cliquez sur Réessayer."
+LangString APP_RUNNING_MSG ${LANG_GERMAN} "CraftDeck läuft noch im Hintergrund und blockiert die Datei.$\r$\nSchließe CraftDeck im Infobereich und klicke auf Wiederholen."
 
 Var ShouldRelaunch
 
@@ -276,6 +309,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\CraftDeck\CraftDeck.lnk"
   Delete "$SMPROGRAMS\CraftDeck\Desinstalar CraftDeck.lnk"
   Delete "$SMPROGRAMS\CraftDeck\Uninstall CraftDeck.lnk"
+  Delete "$SMPROGRAMS\CraftDeck\Désinstaller CraftDeck.lnk"
+  Delete "$SMPROGRAMS\CraftDeck\CraftDeck deinstallieren.lnk"
   RMDir "$SMPROGRAMS\CraftDeck"
   Delete "$DESKTOP\CraftDeck.lnk"
 

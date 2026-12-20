@@ -25,7 +25,7 @@ import (
 )
 
 // AppVersion holds the running CraftDeck build version (overridden via -ldflags in release builds).
-var AppVersion = "4.0.5"
+var AppVersion = "4.1.0"
 
 const (
 	githubReleaseAPI  = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"

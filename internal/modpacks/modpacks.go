@@ -272,8 +272,23 @@ func (s *Service) fetchModrinthVersionsFor(ctx context.Context, projectID, targe
 	if mv := strings.TrimSpace(targetMCVersion); mv != "" {
 		gameVersions = []string{mv}
 	}
-	if len(loaders) > 0 || len(gameVersions) > 0 {
+	// 1. Exact match: loader + MC version
+	if len(loaders) > 0 && len(gameVersions) > 0 {
 		vers, err := s.modrinth.FetchProjectVersions(ctx, projectID, loaders, gameVersions)
+		if err == nil && len(vers) > 0 {
+			return vers, nil
+		}
+	}
+	// 2. Preserve requested MC version before falling back to newer versions (e.g. never jump 1.20.1 -> 26.4)
+	if len(gameVersions) > 0 {
+		vers, err := s.modrinth.FetchProjectVersions(ctx, projectID, nil, gameVersions)
+		if err == nil && len(vers) > 0 {
+			return vers, nil
+		}
+	}
+	// 3. Loader-only fallback
+	if len(loaders) > 0 {
+		vers, err := s.modrinth.FetchProjectVersions(ctx, projectID, loaders, nil)
 		if err == nil && len(vers) > 0 {
 			return vers, nil
 		}
@@ -284,16 +299,194 @@ func (s *Service) fetchModrinthVersionsFor(ctx context.Context, projectID, targe
 func (s *Service) fetchCurseForgeFilesFor(ctx context.Context, projectID, targetLoader, targetMCVersion string, latestFallback []curseforge.RemoteFile) ([]curseforge.RemoteFile, error) {
 	lid := cfLoaderIDFor(targetLoader)
 	mv := strings.TrimSpace(targetMCVersion)
-	if mv != "" || lid > 0 {
+	// 1. Exact match: MC version + loader
+	if mv != "" && lid > 0 {
 		files, err := s.curseforge.FetchRemoteModFiles(ctx, projectID, mv, lid)
 		if err == nil && len(files) > 0 {
 			return files, nil
 		}
 	}
+	// 2. Preserve requested MC version (many CurseForge modpacks omit modLoaderType tags on .zip files)
+	if mv != "" {
+		files, err := s.curseforge.FetchRemoteModFiles(ctx, projectID, mv, 0)
+		if err == nil && len(files) > 0 {
+			return files, nil
+		}
+	}
+	// 3. Loader-only fallback
+	if lid > 0 {
+		files, err := s.curseforge.FetchRemoteModFiles(ctx, projectID, "", lid)
+		if err == nil && len(files) > 0 {
+			return files, nil
+		}
+	}
+	files, err := s.curseforge.FetchRemoteModFiles(ctx, projectID, "", 0)
+	if err == nil && len(files) > 0 {
+		return files, nil
+	}
 	if len(latestFallback) > 0 {
 		return latestFallback, nil
 	}
-	return s.curseforge.FetchRemoteModFiles(ctx, projectID, "", 0)
+	return files, err
+}
+
+func mrVersionHasMRPack(v modrinth.ProjectVersion) bool {
+	for _, f := range v.Files {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.Filename)), ".mrpack") {
+			return true
+		}
+	}
+	return false
+}
+
+func pickMRVersionMCAndLoader(v modrinth.ProjectVersion, targetMCVersion, targetLoader string) (string, model.ServerType) {
+	mcVer := ""
+	targetMVTrim := strings.TrimSpace(targetMCVersion)
+	for _, gv := range v.GameVersions {
+		if targetMVTrim != "" && strings.EqualFold(gv, targetMVTrim) {
+			mcVer = gv
+			break
+		}
+	}
+	if mcVer == "" && len(v.GameVersions) > 0 {
+		mcVer = v.GameVersions[0]
+	}
+	var st model.ServerType
+	targetSt := parseLoaderToken(targetLoader)
+	for _, l := range v.Loaders {
+		if parsed := parseLoaderToken(l); parsed != "" {
+			if targetSt != "" && parsed == targetSt {
+				st = parsed
+				break
+			}
+			if st == "" {
+				st = parsed
+			}
+		}
+	}
+	return mcVer, st
+}
+
+// buildModrinthVersionOptions deduplicates intelligently (max 3 builds per MC+loader pair, cap 60)
+// so older MC versions like 1.20.1 are never pushed out by dozens of newer 26.4 builds.
+func buildModrinthVersionOptions(allVers []modrinth.ProjectVersion, chosen modrinth.ProjectVersion, targetMCVersion, targetLoader string) []model.ModpackVersionOption {
+	const (
+		maxPerBucket = 3
+		maxTotal     = 60
+	)
+	seenID := make(map[string]bool)
+	bucketCount := make(map[string]int)
+	out := make([]model.ModpackVersionOption, 0, 16)
+
+	appendOpt := func(v modrinth.ProjectVersion, force bool) {
+		if v.ID == "" || seenID[v.ID] {
+			return
+		}
+		mcVer, st := pickMRVersionMCAndLoader(v, targetMCVersion, targetLoader)
+		key := strings.ToLower(mcVer) + "|" + strings.ToLower(string(st))
+		if !force {
+			if bucketCount[key] >= maxPerBucket || len(out) >= maxTotal {
+				return
+			}
+		}
+		seenID[v.ID] = true
+		bucketCount[key]++
+		out = append(out, model.ModpackVersionOption{
+			ID:            v.ID,
+			VersionNumber: v.VersionNumber,
+			MCVersion:     mcVer,
+			ServerType:    st,
+		})
+	}
+
+	// Ensure the currently chosen version is always included.
+	if chosen.ID != "" {
+		appendOpt(chosen, true)
+	}
+	// Prefer versions that actually ship a .mrpack archive.
+	for _, v := range allVers {
+		if len(v.Files) > 0 && !mrVersionHasMRPack(v) {
+			continue
+		}
+		appendOpt(v, false)
+	}
+	// Fallback if mock/partial metadata omitted file arrays.
+	if len(out) == 0 {
+		for _, v := range allVers {
+			appendOpt(v, false)
+		}
+	}
+	return out
+}
+
+func mergeCFFiles(lists ...[]curseforge.RemoteFile) []curseforge.RemoteFile {
+	seen := make(map[int]bool)
+	out := make([]curseforge.RemoteFile, 0, 32)
+	for _, list := range lists {
+		for _, f := range list {
+			if f.ID > 0 && seen[f.ID] {
+				continue
+			}
+			if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.FileName)), ".zip") {
+				continue
+			}
+			if f.ID > 0 {
+				seen[f.ID] = true
+			}
+			out = append(out, f)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.FileDate != b.FileDate {
+			return a.FileDate > b.FileDate
+		}
+		return a.ID > b.ID
+	})
+	return out
+}
+
+func buildCFVersionOptions(allFiles []curseforge.RemoteFile, chosen curseforge.RemoteFile, hasChosen bool, targetMCVersion, targetLoader string) []model.ModpackVersionOption {
+	const (
+		maxPerBucket = 3
+		maxTotal     = 60
+	)
+	seenID := make(map[string]bool)
+	bucketCount := make(map[string]int)
+	out := make([]model.ModpackVersionOption, 0, 16)
+
+	appendOpt := func(f curseforge.RemoteFile, force bool) {
+		idStr := strconv.Itoa(f.ID)
+		if f.ID <= 0 || seenID[idStr] {
+			return
+		}
+		mcVer, st := inferMCAndLoaderFromTagsFor(f.GameVersions, targetMCVersion, targetLoader)
+		key := strings.ToLower(mcVer) + "|" + strings.ToLower(string(st))
+		if !force {
+			if bucketCount[key] >= maxPerBucket || len(out) >= maxTotal {
+				return
+			}
+		}
+		seenID[idStr] = true
+		bucketCount[key]++
+		out = append(out, model.ModpackVersionOption{
+			ID:            idStr,
+			VersionNumber: strings.TrimSuffix(f.FileName, filepath.Ext(f.FileName)),
+			MCVersion:     mcVer,
+			ServerType:    st,
+			DatePublished: f.FileDate,
+			HasServerPack: f.ServerPackFileID > 0 || f.IsServerPack,
+			FileName:      f.FileName,
+		})
+	}
+
+	if hasChosen {
+		appendOpt(chosen, true)
+	}
+	for _, f := range allFiles {
+		appendOpt(f, false)
+	}
+	return out
 }
 
 // InspectRemote inspects the latest compatible version metadata for a Modrinth or CurseForge modpack.
@@ -321,16 +514,30 @@ func (s *Service) InspectRemoteFor(ctx context.Context, source, projectID, targe
 			return model.ModpackMeta{}, err
 		}
 		chosen, hasBest := pickBestCFModpackFile(files)
+		allFiles := files
+		if strings.TrimSpace(targetMCVersion) != "" || cfLoaderIDFor(targetLoader) > 0 {
+			if unfiltered, uerr := s.curseforge.FetchRemoteModFiles(ctx, id, "", 0); uerr == nil && len(unfiltered) > 0 {
+				allFiles = mergeCFFiles(files, unfiltered, rm.LatestFiles)
+			} else {
+				allFiles = mergeCFFiles(files, rm.LatestFiles)
+			}
+		} else {
+			allFiles = mergeCFFiles(files, rm.LatestFiles)
+		}
+		availOpts := buildCFVersionOptions(allFiles, chosen, hasBest, targetMCVersion, targetLoader)
+
 		mcVer, st, lVer := "", model.ServerType(""), ""
 		hasSP := false
 		format := "cf-manifest"
 		manualWarn := ""
+		versionID := ""
 		if hasBest {
+			versionID = strconv.Itoa(chosen.ID)
 			hasSP = chosen.ServerPackFileID > 0 || chosen.IsServerPack
 			if hasSP {
 				format = "cf-serverpack"
 			}
-			mcVer, st = inferMCAndLoaderFromTags(chosen.GameVersions)
+			mcVer, st = inferMCAndLoaderFromTagsFor(chosen.GameVersions, targetMCVersion, targetLoader)
 			if chosen.DownloadURL == "" && chosen.ServerPackFileID == 0 {
 				manualWarn = "Este Modpack tiene descarga automática bloqueada por su autor; ábrelo en CurseForge y descarga el .zip manualmente."
 			}
@@ -340,18 +547,20 @@ func (s *Service) InspectRemoteFor(ctx context.Context, source, projectID, targe
 			versionLabel = strings.TrimSuffix(chosen.FileName, filepath.Ext(chosen.FileName))
 		}
 		return model.ModpackMeta{
-			Name:          rm.Name,
-			Version:       versionLabel,
-			MCVersion:     mcVer,
-			ServerType:    st,
-			LoaderVersion: lVer,
-			Source:        "curseforge",
-			Format:        format,
-			HasServerPack: hasSP,
-			Summary:       rm.Summary,
-			IconURL:       rm.IconURL,
-			WebsiteURL:    rm.WebsiteURL,
-			ManualWarning: manualWarn,
+			Name:              rm.Name,
+			Version:           versionLabel,
+			VersionID:         versionID,
+			MCVersion:         mcVer,
+			ServerType:        st,
+			LoaderVersion:     lVer,
+			Source:            "curseforge",
+			Format:            format,
+			HasServerPack:     hasSP,
+			Summary:           rm.Summary,
+			IconURL:           rm.IconURL,
+			WebsiteURL:        rm.WebsiteURL,
+			ManualWarning:     manualWarn,
+			AvailableVersions: availOpts,
 		}, nil
 	}
 
@@ -367,30 +576,20 @@ func (s *Service) InspectRemoteFor(ctx context.Context, source, projectID, targe
 		return model.ModpackMeta{}, errors.New("este Modpack de Modrinth no tiene versiones publicadas")
 	}
 	latest := vers[0]
-	mcVer := ""
-	targetMVTrim := strings.TrimSpace(targetMCVersion)
-	for _, gv := range latest.GameVersions {
-		if targetMVTrim != "" && strings.EqualFold(gv, targetMVTrim) {
-			mcVer = gv
+	for _, v := range vers {
+		if mrVersionHasMRPack(v) {
+			latest = v
 			break
 		}
 	}
-	if mcVer == "" && len(latest.GameVersions) > 0 {
-		mcVer = latest.GameVersions[0]
-	}
-	var st model.ServerType
-	targetSt := parseLoaderToken(targetLoader)
-	for _, l := range latest.Loaders {
-		if parsed := parseLoaderToken(l); parsed != "" {
-			if targetSt != "" && parsed == targetSt {
-				st = parsed
-				break
-			}
-			if st == "" {
-				st = parsed
-			}
+	allVers := vers
+	if strings.TrimSpace(targetLoader) != "" || strings.TrimSpace(targetMCVersion) != "" {
+		if unfiltered, uerr := s.modrinth.FetchProjectVersions(ctx, id, nil, nil); uerr == nil && len(unfiltered) > 0 {
+			allVers = unfiltered
 		}
 	}
+	availOpts := buildModrinthVersionOptions(allVers, latest, targetMCVersion, targetLoader)
+	mcVer, st := pickMRVersionMCAndLoader(latest, targetMCVersion, targetLoader)
 	webURL := "https://modrinth.com/modpack/" + id
 	if pm.Slug != "" {
 		webURL = "https://modrinth.com/modpack/" + pm.Slug
@@ -400,15 +599,17 @@ func (s *Service) InspectRemoteFor(ctx context.Context, source, projectID, targe
 		title = pm.Slug
 	}
 	return model.ModpackMeta{
-		Name:       title,
-		Version:    latest.VersionNumber,
-		MCVersion:  mcVer,
-		ServerType: st,
-		Source:     "modrinth",
-		Format:     "mrpack",
-		Summary:    pm.Description,
-		IconURL:    pm.IconURL,
-		WebsiteURL: webURL,
+		Name:              title,
+		Version:           latest.VersionNumber,
+		VersionID:         latest.ID,
+		MCVersion:         mcVer,
+		ServerType:        st,
+		Source:            "modrinth",
+		Format:            "mrpack",
+		Summary:           pm.Description,
+		IconURL:           pm.IconURL,
+		WebsiteURL:        webURL,
+		AvailableVersions: availOpts,
 	}, nil
 }
 
@@ -434,7 +635,7 @@ func (s *Service) CreateServerFromModpack(ctx context.Context, req model.CreateF
 		emit(model.DownloadProgress{Phase: "downloading", Message: "Preparando Modpack...", Progress: 0.02})
 	}
 
-	pkg, err := s.resolvePackage(ctx, req.Source, req.ProjectID, req.LocalFilePath, "", "", tmpDir, emit)
+	pkg, err := s.resolvePackage(ctx, req.Source, req.ProjectID, req.VersionID, req.LocalFilePath, req.TargetLoader, req.TargetMCVersion, tmpDir, emit)
 	if err != nil {
 		return model.ModpackInstallResult{}, err
 	}
@@ -506,6 +707,17 @@ func (s *Service) ApplyToExistingServer(
 	isRunning bool,
 	emit downloader.ProgressFn,
 ) (model.ModpackInstallResult, error) {
+	return s.ApplyVersionToExistingServer(ctx, inst, source, projectID, "", localPath, isRunning, emit)
+}
+
+// ApplyVersionToExistingServer applies a specific remote versionID (when provided) or the best matching version to inst.
+func (s *Service) ApplyVersionToExistingServer(
+	ctx context.Context,
+	inst model.ServerInstance,
+	source, projectID, versionID, localPath string,
+	isRunning bool,
+	emit downloader.ProgressFn,
+) (model.ModpackInstallResult, error) {
 	if isRunning {
 		return model.ModpackInstallResult{}, errors.New("detén el servidor antes de aplicar un Modpack")
 	}
@@ -523,7 +735,7 @@ func (s *Service) ApplyToExistingServer(
 	if emit != nil {
 		emit(model.DownloadProgress{Phase: "downloading", Message: "Descargando e inspeccionando Modpack...", Progress: 0.05})
 	}
-	pkg, err := s.resolvePackage(ctx, source, projectID, localPath, caps.ModLoader, inst.MCVersion, tmpDir, emit)
+	pkg, err := s.resolvePackage(ctx, source, projectID, versionID, localPath, caps.ModLoader, inst.MCVersion, tmpDir, emit)
 	if err != nil {
 		return model.ModpackInstallResult{}, err
 	}
@@ -580,7 +792,7 @@ type resolvedPackage struct {
 	cfManifest  *cfManifest
 }
 
-func (s *Service) resolvePackage(ctx context.Context, source, projectID, localPath, targetLoader, targetMCVersion, tmpDir string, emit downloader.ProgressFn) (*resolvedPackage, error) {
+func (s *Service) resolvePackage(ctx context.Context, source, projectID, versionID, localPath, targetLoader, targetMCVersion, tmpDir string, emit downloader.ProgressFn) (*resolvedPackage, error) {
 	src := strings.ToLower(strings.TrimSpace(source))
 	if src == "local" || (src == "" && strings.TrimSpace(localPath) != "") {
 		meta, err := s.InspectLocal(localPath)
@@ -602,41 +814,67 @@ func (s *Service) resolvePackage(ctx context.Context, source, projectID, localPa
 	}
 
 	if src == "curseforge" {
-		return s.resolveCurseForgePackage(ctx, projectID, targetLoader, targetMCVersion, tmpDir, emit)
+		return s.resolveCurseForgePackage(ctx, projectID, versionID, targetLoader, targetMCVersion, tmpDir, emit)
 	}
-	return s.resolveModrinthPackage(ctx, projectID, targetLoader, targetMCVersion, tmpDir, emit)
+	return s.resolveModrinthPackage(ctx, projectID, versionID, targetLoader, targetMCVersion, tmpDir, emit)
 }
 
-func (s *Service) resolveModrinthPackage(ctx context.Context, projectID, targetLoader, targetMCVersion, tmpDir string, emit downloader.ProgressFn) (*resolvedPackage, error) {
+func (s *Service) resolveModrinthPackage(ctx context.Context, projectID, versionID, targetLoader, targetMCVersion, tmpDir string, emit downloader.ProgressFn) (*resolvedPackage, error) {
 	pm, err := s.modrinth.FetchProjectMeta(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
-	vers, err := s.fetchModrinthVersionsFor(ctx, projectID, targetLoader, targetMCVersion)
-	if err != nil {
-		return nil, err
-	}
-	if len(vers) == 0 {
-		return nil, errors.New("este Modpack de Modrinth no tiene versiones publicadas")
-	}
 
 	var chosenFile *modrinth.VersionFile
 	var chosenVer modrinth.ProjectVersion
-	for _, v := range vers {
-		for i := range v.Files {
-			f := &v.Files[i]
-			if strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.Filename)), ".mrpack") {
-				chosenFile = f
-				chosenVer = v
+	wantVerID := strings.TrimSpace(versionID)
+
+	if wantVerID != "" {
+		allVers, aerr := s.modrinth.FetchProjectVersions(ctx, projectID, nil, nil)
+		if aerr != nil {
+			return nil, aerr
+		}
+		for _, v := range allVers {
+			if v.ID != wantVerID {
+				continue
+			}
+			for i := range v.Files {
+				f := &v.Files[i]
+				if strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.Filename)), ".mrpack") {
+					chosenFile = f
+					chosenVer = v
+					break
+				}
+			}
+			break
+		}
+		if chosenFile == nil {
+			return nil, fmt.Errorf("no se encontró el paquete .mrpack para la versión seleccionada (%s)", wantVerID)
+		}
+	} else {
+		vers, verr := s.fetchModrinthVersionsFor(ctx, projectID, targetLoader, targetMCVersion)
+		if verr != nil {
+			return nil, verr
+		}
+		if len(vers) == 0 {
+			return nil, errors.New("este Modpack de Modrinth no tiene versiones publicadas")
+		}
+		for _, v := range vers {
+			for i := range v.Files {
+				f := &v.Files[i]
+				if strings.HasSuffix(strings.ToLower(strings.TrimSpace(f.Filename)), ".mrpack") {
+					chosenFile = f
+					chosenVer = v
+					break
+				}
+			}
+			if chosenFile != nil {
 				break
 			}
 		}
-		if chosenFile != nil {
-			break
+		if chosenFile == nil {
+			return nil, errors.New("el Modpack de Modrinth no contiene un paquete .mrpack")
 		}
-	}
-	if chosenFile == nil {
-		return nil, errors.New("el Modpack de Modrinth no contiene un paquete .mrpack")
 	}
 
 	if emit != nil {
@@ -676,7 +914,7 @@ func (s *Service) resolveModrinthPackage(ctx context.Context, projectID, targetL
 	return &resolvedPackage{meta: meta, archivePath: archivePath, mrIndex: &idx}, nil
 }
 
-func (s *Service) resolveCurseForgePackage(ctx context.Context, projectID, targetLoader, targetMCVersion, tmpDir string, emit downloader.ProgressFn) (*resolvedPackage, error) {
+func (s *Service) resolveCurseForgePackage(ctx context.Context, projectID, versionID, targetLoader, targetMCVersion, tmpDir string, emit downloader.ProgressFn) (*resolvedPackage, error) {
 	rm, err := s.curseforge.FetchRemoteMod(ctx, projectID)
 	if err != nil {
 		return nil, err
@@ -684,11 +922,23 @@ func (s *Service) resolveCurseForgePackage(ctx context.Context, projectID, targe
 	if rm.ClassID != 0 && rm.ClassID != 4471 {
 		return nil, errors.New("este proyecto de CurseForge no es un Modpack")
 	}
-	files, err := s.fetchCurseForgeFilesFor(ctx, projectID, targetLoader, targetMCVersion, rm.LatestFiles)
-	if err != nil {
-		return nil, err
+
+	var chosen curseforge.RemoteFile
+	var ok bool
+	if wantFileID := strings.TrimSpace(versionID); wantFileID != "" {
+		f, ferr := s.curseforge.FetchRemoteFile(ctx, projectID, wantFileID)
+		if ferr != nil {
+			return nil, fmt.Errorf("no se pudo obtener la versión seleccionada (%s) en CurseForge: %w", wantFileID, ferr)
+		}
+		chosen = f
+		ok = true
+	} else {
+		files, ferr := s.fetchCurseForgeFilesFor(ctx, projectID, targetLoader, targetMCVersion, rm.LatestFiles)
+		if ferr != nil {
+			return nil, ferr
+		}
+		chosen, ok = pickBestCFModpackFile(files)
 	}
-	chosen, ok := pickBestCFModpackFile(files)
 	if !ok {
 		return nil, errors.New("no se encontró ningún archivo .zip disponible para este Modpack en CurseForge")
 	}
@@ -1347,16 +1597,31 @@ func parseLoaderToken(tok string) model.ServerType {
 }
 
 func inferMCAndLoaderFromTags(tags []string) (string, model.ServerType) {
+	return inferMCAndLoaderFromTagsFor(tags, "", "")
+}
+
+func inferMCAndLoaderFromTagsFor(tags []string, preferredMC, preferredLoader string) (string, model.ServerType) {
 	var mcVer string
 	var st model.ServerType
+	prefMC := strings.TrimSpace(preferredMC)
+	prefSt := parseLoaderToken(preferredLoader)
+
 	for _, tag := range tags {
 		t := strings.TrimSpace(tag)
-		if lt := parseLoaderToken(t); lt != "" && st == "" {
-			st = lt
+		if lt := parseLoaderToken(t); lt != "" {
+			if prefSt != "" && lt == prefSt {
+				st = lt
+			} else if st == "" {
+				st = lt
+			}
 			continue
 		}
-		if mcVer == "" && (strings.HasPrefix(t, "1.") || strings.HasPrefix(t, "2")) && !strings.Contains(t, " ") {
-			mcVer = t
+		if (strings.HasPrefix(t, "1.") || strings.HasPrefix(t, "26.") || strings.HasPrefix(t, "2")) && !strings.Contains(t, " ") {
+			if prefMC != "" && strings.EqualFold(t, prefMC) {
+				mcVer = t
+			} else if mcVer == "" {
+				mcVer = t
+			}
 		}
 	}
 	return mcVer, st

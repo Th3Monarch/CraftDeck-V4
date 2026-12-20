@@ -26,9 +26,11 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"minecraft-server-manager/internal/assistant"
 	"minecraft-server-manager/internal/backup"
 	"minecraft-server-manager/internal/curseforge"
 	"minecraft-server-manager/internal/diagnostics"
+	"minecraft-server-manager/internal/discord"
 	"minecraft-server-manager/internal/downloader"
 	"minecraft-server-manager/internal/files"
 	"minecraft-server-manager/internal/java"
@@ -59,6 +61,8 @@ type App struct {
 	network    *network.Manager
 	runner     *runner.Manager
 	scheduler  *scheduler.Service
+	assistant  *assistant.Service
+	discord    *discord.Service
 	trayCtrl        *tray.Controller
 	trayNoticeShown atomic.Bool
 	forceQuit       atomic.Bool
@@ -160,9 +164,124 @@ func NewApp() *App {
 				wailsRuntime.EventsEmit(a.ctx, "server:status", st)
 			}
 			a.network.RefreshServerListening()
+			if a.discord != nil {
+				a.discord.SyncActivity()
+			}
 		},
 		OnExit: func(serverID string, intentional bool, exitErr error) {
 			a.scheduler.OnServerExited(serverID, intentional, exitErr)
+		},
+	})
+
+	a.assistant = assistant.NewService(assistant.Hooks{
+		GetSettings:  a.settings.Get,
+		SaveSettings: a.settings.Save,
+		BuildContext: func(serverID, activeTab string) assistant.RuntimeSnapshot {
+			snap := assistant.RuntimeSnapshot{ActiveTab: activeTab, ServerID: serverID}
+			sys := a.GetSystemInfo()
+			snap.TotalRAMMB = sys.TotalRAMMB
+			snap.RecommendedMaxMB = sys.RecommendedMaxMB
+			snap.DefaultBaseDir = sys.DefaultBaseDir
+			if vm, verr := mem.VirtualMemory(); verr == nil && vm != nil {
+				snap.AvailRAMMB = int(vm.Available / (1024 * 1024))
+			}
+			seenMajors := make(map[int]bool)
+			for _, j := range java.DetectAll() {
+				if j.MajorVersion > 0 && !seenMajors[j.MajorVersion] {
+					seenMajors[j.MajorVersion] = true
+					snap.JavaMajors = append(snap.JavaMajors, j.MajorVersion)
+				}
+			}
+			ts := a.network.ActiveTunnelStatus()
+			snap.TunnelProvider = ts.Provider
+			snap.TunnelPublicAddr = ts.PublicAddress
+			snap.TunnelRunning = ts.Running
+
+			for _, s := range a.store.List() {
+				snap.Servers = append(snap.Servers, assistant.ServerBrief{
+					ID:        s.ID,
+					Name:      s.Name,
+					Type:      string(s.Type),
+					MCVersion: s.MCVersion,
+					Running:   a.runner.IsRunning(s.ID),
+					MemoryMB:  s.MemoryMB,
+					Port:      s.Port,
+				})
+			}
+
+			if serverID != "" {
+				if inst, ok := a.store.Get(serverID); ok {
+					snap.ServerID = inst.ID
+					snap.ServerSelected = true
+					snap.ServerName = inst.Name
+					snap.ServerType = string(inst.Type)
+					snap.MCVersion = inst.MCVersion
+					snap.MemoryMB = inst.MemoryMB
+					snap.Port = inst.Port
+					st := a.runner.GetStatus(serverID, inst.MemoryMB)
+					snap.Running = st.Running
+					snap.ExitMessage = st.ExitMessage
+					lines := a.runner.GetConsoleLines(serverID)
+					snap.Diagnostics = diagnostics.Analyze(lines, inst.MCVersion, inst.Dir)
+					snap.RecentErrorLines = assistant.SanitizeConsoleExcerpts(lines, 20)
+				}
+			}
+			return snap
+		},
+		OnChunk: func(ev model.AssistantChunkEvent) {
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "assistant:chunk", ev)
+			}
+		},
+		OnStatusChange: func(st model.AssistantStatus) {
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "assistant:status", st)
+			}
+		},
+	})
+
+	a.discord = discord.NewService(discord.Hooks{
+		GetSettings:  a.settings.Get,
+		SaveSettings: a.settings.Save,
+		OpenBrowser: func(url string) {
+			if a.ctx != nil {
+				wailsRuntime.BrowserOpenURL(a.ctx, url)
+			}
+		},
+		BuildSnapshot: func() discord.ActivitySnapshot {
+			cfg := a.settings.Get()
+			servers := a.store.List()
+			snap := discord.ActivitySnapshot{
+				Language:     cfg.Language,
+				TotalServers: len(servers),
+			}
+			for _, inst := range servers {
+				st := a.runner.GetStatus(inst.ID, inst.MemoryMB)
+				if !st.Running {
+					continue
+				}
+				snap.RunningCount++
+				if snap.ServerName == "" {
+					snap.ServerName = inst.Name
+					snap.ServerType = string(inst.Type)
+					snap.MCVersion = inst.MCVersion
+					snap.PlayersOnline = st.PlayerCount
+					if props, perr := serverfiles.LoadProperties(inst.Dir); perr == nil {
+						if mp, merr := strconv.Atoi(strings.TrimSpace(props["max-players"])); merr == nil && mp > 0 {
+							snap.MaxPlayers = mp
+						}
+					}
+					if st.UptimeSec > 0 {
+						snap.StartedAtUnix = time.Now().Unix() - st.UptimeSec
+					}
+				}
+			}
+			return snap
+		},
+		OnStatusChange: func(st model.DiscordStatus) {
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "discord:status", st)
+			}
 		},
 	})
 
@@ -196,6 +315,9 @@ func (a *App) onSecondInstanceLaunch(_ options.SecondInstanceData) {
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	a.scheduler.Start()
+	if a.discord != nil {
+		a.discord.Start(ctx)
+	}
 	a.trayCtrl = tray.Start("CraftDeck — Minecraft Server Manager", tray.Callbacks{
 		OnShow: a.showWindow,
 		OnQuit: a.quitApp,
@@ -212,22 +334,42 @@ func (a *App) beforeClose(ctx context.Context) bool {
 			a.runner.SetWindowHidden(true)
 			wailsRuntime.WindowHide(ctx)
 			if a.trayNoticeShown.CompareAndSwap(false, true) {
-				msg := "CraftDeck sigue activo en la bandeja con tu servidor encendido"
-				if cfg.Language == "en" {
+				var msg string
+				switch cfg.Language {
+				case "en":
 					msg = "CraftDeck is still running in the system tray with your server active"
+				case "pt":
+					msg = "CraftDeck continua ativo na bandeja do sistema com seu servidor ligado"
+				case "fr":
+					msg = "CraftDeck reste actif dans la zone de notification avec votre serveur en ligne"
+				case "de":
+					msg = "CraftDeck läuft weiterhin im Infobereich mit deinem aktiven Server"
+				default:
+					msg = "CraftDeck sigue activo en la bandeja con tu servidor encendido"
 				}
 				go a.trayCtrl.Notify("CraftDeck", msg)
 			}
 			return true // Prevent app exit; keep servers alive in System Tray
 		}
 		// No tray icon available (e.g. Linux GNOME without AppIndicator): confirm before stopping servers.
-		title := "¿Cerrar CraftDeck?"
-		msg := "Tienes un servidor encendido y tu escritorio no tiene icono de bandeja del sistema.\n\n¿Quieres detener tus servidores y cerrar CraftDeck?"
-		yesBtn, noBtn := "Sí", "No"
-		if cfg.Language == "en" {
+		title, msg, yesBtn, noBtn := "¿Cerrar CraftDeck?", "Tienes un servidor encendido y tu escritorio no tiene icono de bandeja del sistema.\n\n¿Quieres detener tus servidores y cerrar CraftDeck?", "Sí", "No"
+		switch cfg.Language {
+		case "en":
 			title = "Close CraftDeck?"
 			msg = "You have a running server and your desktop does not expose a system tray icon.\n\nStop your servers and close CraftDeck?"
 			yesBtn, noBtn = "Yes", "No"
+		case "pt":
+			title = "Fechar CraftDeck?"
+			msg = "Você tem um servidor ligado e sua área de trabalho não tem ícone na bandeja.\n\nDeseja parar os servidores e fechar o CraftDeck?"
+			yesBtn, noBtn = "Sim", "Não"
+		case "fr":
+			title = "Fermer CraftDeck ?"
+			msg = "Un serveur est en ligne et votre bureau n'expose pas d'icône dans la barre système.\n\nArrêter les serveurs et fermer CraftDeck ?"
+			yesBtn, noBtn = "Oui", "Non"
+		case "de":
+			title = "CraftDeck schließen?"
+			msg = "Ein Server läuft noch und dein Desktop bietet kein Infobereichssymbol.\n\nServer stoppen und CraftDeck schließen?"
+			yesBtn, noBtn = "Ja", "Nein"
 		}
 		res, err := wailsRuntime.MessageDialog(ctx, wailsRuntime.MessageDialogOptions{
 			Type:          wailsRuntime.QuestionDialog,
@@ -249,6 +391,12 @@ func (a *App) beforeClose(ctx context.Context) bool {
 
 func (a *App) shutdown(_ context.Context) {
 	a.CancelInstall()
+	if a.assistant != nil {
+		a.assistant.Shutdown()
+	}
+	if a.discord != nil {
+		a.discord.Shutdown()
+	}
 	a.scheduler.Stop()
 	a.network.Shutdown()
 	a.runner.StopAll()
@@ -266,7 +414,11 @@ func (a *App) GetAppSettings() model.AppSettings {
 
 // SaveAppSettings updates and persists global preferences.
 func (a *App) SaveAppSettings(next model.AppSettings) (model.AppSettings, error) {
-	return a.settings.Save(next)
+	saved, err := a.settings.Save(next)
+	if err == nil && a.discord != nil {
+		a.discord.SyncActivity()
+	}
+	return saved, err
 }
 
 // GetAllCustomMedia returns all locally stored customization images as filename -> dataURL.
@@ -1139,6 +1291,10 @@ func (a *App) CreateServerFromModpack(req model.CreateFromModpackRequest) (model
 }
 
 func (a *App) ApplyModpackToServer(serverID, source, projectID, localPath string) (model.ModpackInstallResult, error) {
+	return a.ApplyModpackVersionToServer(serverID, source, projectID, "", localPath)
+}
+
+func (a *App) ApplyModpackVersionToServer(serverID, source, projectID, versionID, localPath string) (model.ModpackInstallResult, error) {
 	done, err := a.beginOp("modpack:"+serverID, "ya hay un Modpack instalándose en este servidor")
 	if err != nil {
 		return model.ModpackInstallResult{}, err
@@ -1154,7 +1310,7 @@ func (a *App) ApplyModpackToServer(serverID, source, projectID, localPath string
 			wailsRuntime.EventsEmit(a.ctx, "modpack:progress", p)
 		}
 	}
-	return a.modpacks.ApplyToExistingServer(a.ctx, inst, source, projectID, localPath, a.runner.IsRunning(serverID), emit)
+	return a.modpacks.ApplyVersionToExistingServer(a.ctx, inst, source, projectID, versionID, localPath, a.runner.IsRunning(serverID), emit)
 }
 
 // ── Worlds & File Explorer ────────────────────────────────
@@ -1687,4 +1843,499 @@ func (a *App) DeleteBackup(serverID, backupName string) error {
 		return errors.New("servidor no encontrado")
 	}
 	return backup.Delete(inst.Dir, backupName)
+}
+
+// ── Lightweight AI Assistant (Cloudflare Workers AI + Instant Guide) ──
+
+// GetAssistantStatus returns the active mode, selected Cloudflare AI model, and legacy cache bytes.
+func (a *App) GetAssistantStatus() model.AssistantStatus {
+	return a.assistant.Status()
+}
+
+// ListAssistantFreeModels returns curated Cloudflare Workers AI models (or fallback list when offline).
+func (a *App) ListAssistantFreeModels(forceRefresh bool) []model.AssistantFreeModel {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	return a.assistant.ListFreeModels(ctx, forceRefresh)
+}
+
+// DetectAssistantProviders probes loopback Ollama (11434) and LM Studio (1234) servers for local models.
+func (a *App) DetectAssistantProviders() []model.AssistantLocalProvider {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return a.assistant.DetectLocalProviders(ctx)
+}
+
+// ClearLegacyAssistantCache deletes leftover files from the old local llama-server runtime in tools/ai.
+func (a *App) ClearLegacyAssistantCache() error {
+	return a.assistant.ClearLegacyCache()
+}
+
+// SendAssistantMessage sends a user prompt to Cloudflare Workers AI, Instant Guide, or loopback Ollama/LM Studio.
+func (a *App) SendAssistantMessage(req model.AssistantChatRequest) error {
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.assistant.SendMessage(ctx, req)
+}
+
+// CancelAssistantGeneration cancels an in-flight assistant reply.
+func (a *App) CancelAssistantGeneration() {
+	a.assistant.CancelGeneration()
+}
+
+func sanitizeAssistantFolderSlug(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		case r == ' ':
+			b.WriteByte('-')
+		}
+	}
+	slug := strings.Trim(b.String(), ".- ")
+	slug = strings.ReplaceAll(slug, "..", "")
+	if slug == "" {
+		slug = "server"
+	}
+	if len(slug) > 40 {
+		slug = slug[:40]
+	}
+	return slug
+}
+
+// ExecuteAssistantProposal executes a user-confirmed AssistantProposal after strictly re-validating
+// every parameter server-side. Never called automatically by the LLM.
+func appTr(lang, es, en, pt, fr, de string) string {
+	switch lang {
+	case "en":
+		return en
+	case "pt":
+		return pt
+	case "fr":
+		return fr
+	case "de":
+		return de
+	default:
+		return es
+	}
+}
+
+func (a *App) ExecuteAssistantProposal(prop model.AssistantProposal) (model.AssistantExecutionResult, error) {
+	params := prop.Params
+	if params == nil {
+		params = map[string]string{}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(prop.Kind)) {
+	case "create_server":
+		st, ok := assistant.NormalizeServerType(params["type"])
+		if !ok {
+			return model.AssistantExecutionResult{}, fmt.Errorf("motor de servidor inválido: %s", params["type"])
+		}
+		mcVer := strings.TrimSpace(params["mcVersion"])
+		if mcVer == "" {
+			return model.AssistantExecutionResult{}, errors.New("versión de Minecraft vacía")
+		}
+		sys := a.GetSystemInfo()
+		maxRAM := sys.RecommendedMaxMB
+		if maxRAM < 1024 {
+			maxRAM = 4096
+		}
+		ramMB, _ := strconv.Atoi(params["memoryMB"])
+		if ramMB < 512 {
+			ramMB = min(4096, maxRAM)
+		}
+		if ramMB > maxRAM {
+			ramMB = maxRAM
+		}
+		port, _ := strconv.Atoi(params["port"])
+		if port < 1024 || port > 65535 {
+			port = 25565
+		}
+		onlineMode := params["onlineMode"] != "false"
+		name := strings.TrimSpace(params["name"])
+		if name == "" {
+			name = fmt.Sprintf("%s %s", assistant.ServerTypeDisplay(st), mcVer)
+		}
+
+		// Ensure a collision-free folder strictly inside DefaultBaseDir.
+		baseSlug := sanitizeAssistantFolderSlug(name)
+		targetDir := filepath.Join(sys.DefaultBaseDir, baseSlug)
+		for i := 2; i <= 50; i++ {
+			if _, err := os.Stat(targetDir); os.IsNotExist(err) {
+				break
+			}
+			targetDir = filepath.Join(sys.DefaultBaseDir, fmt.Sprintf("%s-%d", baseSlug, i))
+		}
+
+		// Ensure compatible Java exists (auto-install portable JRE if missing).
+		javaPath := ""
+		jc := a.CheckJavaForVersion(mcVer, "")
+		if !jc.Compatible {
+			targetMajor := 21
+			switch {
+			case jc.RecJava >= 25:
+				targetMajor = 25
+			case jc.RecJava >= 21:
+				targetMajor = 21
+			case jc.RecJava >= 17:
+				targetMajor = 17
+			default:
+				targetMajor = 8
+			}
+			installed, jerr := a.InstallPortableJava(targetMajor)
+			if jerr != nil {
+				return model.AssistantExecutionResult{}, fmt.Errorf("no se pudo instalar Java %d: %w", targetMajor, jerr)
+			}
+			javaPath = installed.Path
+		}
+
+		buildID := ""
+		if st != model.TypeVanilla {
+			if builds, berr := a.GetBuilds(string(st), mcVer); berr == nil && len(builds) > 0 {
+				buildID = builds[0].ID
+				for _, b := range builds {
+					if b.Recommended {
+						buildID = b.ID
+						break
+					}
+				}
+			}
+		}
+
+		created, err := a.CreateServer(model.CreateServerRequest{
+			Name:       name,
+			Icon:       string(st),
+			Dir:        targetDir,
+			Type:       st,
+			MCVersion:  mcVer,
+			Build:      buildID,
+			MemoryMB:   ramMB,
+			JvmPreset:  "default",
+			JavaPath:   javaPath,
+			Port:       port,
+			OnlineMode: onlineMode,
+			AcceptEULA: true,
+		})
+		if err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		lang := a.settings.Get().Language
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Servidor %q (%s %s) creado y listo.",
+					"Server %q (%s %s) created and ready.",
+					"Servidor %q (%s %s) criado e pronto.",
+					"Serveur %q (%s %s) créé et prêt.",
+					"Server %q (%s %s) erstellt und bereit.",
+				),
+				created.Name, assistant.ServerTypeDisplay(created.Type), created.MCVersion,
+			),
+			CreatedServer:  &created,
+			RefreshServers: true,
+			SelectServerID: created.ID,
+			NavigateTab:    "console",
+		}, nil
+
+	case "server_power":
+		lang := a.settings.Get().Language
+		serverID := strings.TrimSpace(params["serverId"])
+		act := strings.ToLower(strings.TrimSpace(params["action"]))
+		switch act {
+		case "start":
+			if err := a.StartServer(serverID); err != nil {
+				return model.AssistantExecutionResult{}, err
+			}
+			return model.AssistantExecutionResult{
+				OK:            true,
+				Message:       appTr(lang, "Servidor iniciado.", "Server started.", "Servidor iniciado.", "Serveur démarré.", "Server gestartet."),
+				RefreshActive: true,
+				NavigateTab:   "console",
+			}, nil
+		case "stop":
+			if err := a.StopServer(serverID, false); err != nil {
+				return model.AssistantExecutionResult{}, err
+			}
+			return model.AssistantExecutionResult{
+				OK:            true,
+				Message:       appTr(lang, "Deteniendo servidor...", "Stopping server...", "Parando servidor...", "Arrêt du serveur...", "Server wird gestoppt..."),
+				RefreshActive: true,
+			}, nil
+		case "restart":
+			if err := a.RestartServer(serverID); err != nil {
+				return model.AssistantExecutionResult{}, err
+			}
+			return model.AssistantExecutionResult{
+				OK:            true,
+				Message:       appTr(lang, "Servidor reiniciándose...", "Restarting server...", "Reiniciando servidor...", "Redémarrage du serveur...", "Server wird neu gestartet..."),
+				RefreshActive: true,
+				NavigateTab:   "console",
+			}, nil
+		default:
+			return model.AssistantExecutionResult{}, errors.New("acción de energía inválida")
+		}
+
+	case "update_properties":
+		serverID := strings.TrimSpace(params["serverId"])
+		props, err := a.GetProperties(serverID)
+		if err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		if props == nil {
+			props = map[string]string{}
+		}
+		applied := 0
+		for k, v := range params {
+			if !strings.HasPrefix(k, "prop:") {
+				continue
+			}
+			propKey := strings.ToLower(strings.TrimPrefix(k, "prop:"))
+			if !assistant.IsAllowedPropertyKey(propKey) {
+				continue
+			}
+			props[propKey] = strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(v)
+			applied++
+		}
+		if applied == 0 {
+			return model.AssistantExecutionResult{}, errors.New("no hay propiedades válidas para cambiar")
+		}
+		restart := params["restartIfRunning"] != "false"
+		if err := a.SavePropertiesAndRestart(serverID, props, restart); err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		lang := a.settings.Get().Language
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Se aplicaron %d cambio(s) en server.properties.",
+					"Applied %d change(s) to server.properties.",
+					"%d alteração(ões) aplicada(s) em server.properties.",
+					"%d modification(s) appliquée(s) à server.properties.",
+					"%d Änderung(en) an server.properties übernommen.",
+				),
+				applied,
+			),
+			RefreshActive: true,
+			NavigateTab:   "config",
+		}, nil
+
+	case "update_server_config":
+		serverID := strings.TrimSpace(params["serverId"])
+		inst, ok := a.store.Get(serverID)
+		if !ok {
+			return model.AssistantExecutionResult{}, errors.New("servidor no encontrado")
+		}
+		sys := a.GetSystemInfo()
+		maxRAM := sys.RecommendedMaxMB
+		if maxRAM < 1024 {
+			maxRAM = 4096
+		}
+		if rawRAM, exists := params["memoryMB"]; exists {
+			if ram, err := strconv.Atoi(rawRAM); err == nil && ram >= 512 && ram <= maxRAM {
+				inst.MemoryMB = ram
+			}
+		}
+		if rawPort, exists := params["port"]; exists {
+			if p, err := strconv.Atoi(rawPort); err == nil && p >= 1024 && p <= 65535 {
+				inst.Port = p
+			}
+		}
+		if preset := strings.ToLower(strings.TrimSpace(params["jvmPreset"])); preset == "default" || preset == "aikar" {
+			inst.JvmPreset = preset
+		}
+		updated, err := a.UpdateServerConfig(inst)
+		if err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		lang := a.settings.Get().Language
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Configuración de %q actualizada.",
+					"Configuration for %q updated.",
+					"Configuração de %q atualizada.",
+					"Configuration de %q mise à jour.",
+					"Konfiguration für %q aktualisiert.",
+				),
+				updated.Name,
+			),
+			RefreshServers: true,
+			RefreshActive:  true,
+		}, nil
+
+	case "manage_player":
+		serverID := strings.TrimSpace(params["serverId"])
+		player := strings.TrimSpace(params["player"])
+		reason := strings.TrimSpace(params["reason"])
+		act := strings.ToLower(strings.TrimSpace(params["action"]))
+		var err error
+		switch act {
+		case "op":
+			err = a.AddOp(serverID, player, 4)
+		case "deop":
+			err = a.RemoveOp(serverID, player)
+		case "whitelist_add":
+			err = a.AddWhitelist(serverID, player)
+		case "whitelist_remove":
+			err = a.RemoveWhitelist(serverID, player)
+		case "kick":
+			err = a.KickPlayer(serverID, player, reason)
+		case "ban":
+			err = a.BanPlayer(serverID, player, reason)
+		case "pardon":
+			err = a.PardonPlayer(serverID, player)
+		default:
+			return model.AssistantExecutionResult{}, errors.New("acción de jugador inválida")
+		}
+		if err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		lang := a.settings.Get().Language
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Acción %s aplicada a %s.",
+					"Action %s applied to %s.",
+					"Ação %s aplicada a %s.",
+					"Action %s appliquée à %s.",
+					"Aktion %s auf %s angewendet.",
+				),
+				act, player,
+			),
+			RefreshActive: true,
+			NavigateTab:   "players",
+		}, nil
+
+	case "tunnel_control":
+		lang := a.settings.Get().Language
+		serverID := strings.TrimSpace(params["serverId"])
+		act := strings.ToLower(strings.TrimSpace(params["action"]))
+		prov := strings.ToLower(strings.TrimSpace(params["provider"]))
+		if prov != "playit" {
+			prov = "pinggy"
+		}
+		if act == "stop" {
+			a.StopTunnel()
+			return model.AssistantExecutionResult{
+				OK:          true,
+				Message:     appTr(lang, "Túnel detenido.", "Tunnel stopped.", "Túnel parado.", "Tunnel arrêté.", "Tunnel gestoppt."),
+				NavigateTab: "network",
+			}, nil
+		}
+		if err := a.StartTunnel(prov, serverID); err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(lang, "Iniciando túnel %s...", "Starting %s tunnel...", "Iniciando túnel %s...", "Démarrage du tunnel %s...", "Tunnel %s wird gestartet..."),
+				prov,
+			),
+			NavigateTab: "network",
+		}, nil
+
+	case "create_backup":
+		lang := a.settings.Get().Language
+		serverID := strings.TrimSpace(params["serverId"])
+		info, err := a.CreateBackup(serverID)
+		if err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Backup creado: %s (%s).",
+					"Backup created: %s (%s).",
+					"Backup criado: %s (%s).",
+					"Sauvegarde créée : %s (%s).",
+					"Backup erstellt: %s (%s).",
+				),
+				info.Name, info.SizeDisplay,
+			),
+			RefreshActive: true,
+			NavigateTab:   "worlds",
+		}, nil
+
+	case "send_command":
+		lang := a.settings.Get().Language
+		serverID := strings.TrimSpace(params["serverId"])
+		if !a.runner.IsRunning(serverID) {
+			return model.AssistantExecutionResult{}, errors.New("el servidor debe estar encendido para enviar comandos")
+		}
+		cmd, ok := assistant.SanitizeConsoleCommand(params["command"])
+		if !ok {
+			return model.AssistantExecutionResult{}, errors.New("comando inválido")
+		}
+		if err := a.SendCommand(serverID, cmd); err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Comando /%s enviado.",
+					"Command /%s sent.",
+					"Comando /%s enviado.",
+					"Commande /%s envoyée.",
+					"Befehl /%s gesendet.",
+				),
+				cmd,
+			),
+			NavigateTab: "console",
+		}, nil
+	}
+
+	return model.AssistantExecutionResult{}, fmt.Errorf("acción no soportada: %s", prop.Kind)
+}
+
+// ── Discord Profile (OAuth2 PKCE) & Rich Presence (IPC) ──
+
+// GetDiscordStatus returns the connected Discord profile, privacy toggles, and live Rich Presence state.
+func (a *App) GetDiscordStatus() model.DiscordStatus {
+	if a.discord == nil {
+		return model.DiscordStatus{ClientID: discord.DefaultClientID}
+	}
+	return a.discord.Status()
+}
+
+// LoginWithDiscord launches a browser-based OAuth2 PKCE login and stores the user's public Discord profile.
+func (a *App) LoginWithDiscord() (model.DiscordProfile, error) {
+	if a.discord == nil {
+		return model.DiscordProfile{}, errors.New("servicio de Discord no inicializado")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.discord.Login(ctx)
+}
+
+// LogoutDiscord disconnects the stored Discord profile and clears active Rich Presence.
+func (a *App) LogoutDiscord() error {
+	if a.discord == nil {
+		return nil
+	}
+	return a.discord.Logout()
+}
+
+// SyncDiscordPresence immediately pushes the latest server activity to Discord Desktop IPC.
+func (a *App) SyncDiscordPresence() {
+	if a.discord != nil {
+		a.discord.SyncActivity()
+	}
 }

@@ -32,6 +32,7 @@ import {
 import { model } from '../wailsjs/go/models';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import { mountAddonsTab } from './components/addonsTab';
+import { AssistantDrawerHandle, mountAssistantDrawer } from './components/assistantDrawer';
 import { mountConfigTab } from './components/configTab';
 import { ConsoleTabHandle, MetricHistory, mountConsoleTab } from './components/consoleTab';
 import { renderHomeView } from './components/homeView';
@@ -65,7 +66,7 @@ const state = {
   javaList: [] as model.JavaInstallation[],
   media: {} as Record<string, string>,
   settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
-  sysInfo: new model.SystemInfo({ appVersion: '4.0.5', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.1.0', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
   appUpdate: null as model.AppUpdateInfo | null,
   selectedId: null as string | null,
   activeTab: 'console' as ActiveTab,
@@ -81,6 +82,47 @@ let workspaceEl: HTMLElement;
 let headerControlsEl: HTMLElement | null = null;
 let headerTunnelChipHost: HTMLElement | null = null;
 let tabBodyEl: HTMLElement | null = null;
+let assistantDrawer: AssistantDrawerHandle | null = null;
+
+function syncAssistantContext() {
+  if (!assistantDrawer) return;
+  const inst = getSelectedServer();
+  assistantDrawer.updateContext({
+    serverId: inst ? inst.id : null,
+    serverName: inst ? inst.name : '',
+    activeTab: inst ? state.activeTab : 'home',
+    language: state.settings.language || 'es',
+  });
+}
+
+function openGlobalSettings(initialTab: 'general' | 'appearance' | 'java' | 'assistant' = 'general') {
+  openSettingsModal(
+    state.settings,
+    state.media,
+    state.javaList,
+    state.sysInfo.appVersion || '4.1.0',
+    (next) => {
+      state.settings = next;
+      applyAppearance(state.settings, state.media);
+      redrawSidebar();
+      renderWorkspace();
+      syncAssistantContext();
+      void assistantDrawer?.refreshStatus();
+    },
+    (nextMedia) => {
+      state.media = nextMedia;
+      applyAppearance(state.settings, state.media);
+      redrawSidebar();
+      renderWorkspace();
+    },
+    (nextJdks) => {
+      state.javaList = nextJdks;
+      redrawSidebar();
+    },
+    initialTab,
+    state.sysInfo.traySupported !== false,
+  );
+}
 
 function getSelectedServer(): model.ServerInstance | null {
   if (!state.selectedId) return null;
@@ -143,6 +185,7 @@ function redrawSidebar() {
         state.selectedId = null;
         redrawSidebar();
         renderWorkspace();
+        syncAssistantContext();
       },
       onSelect: (id) => {
         if (state.selectedId === id) return;
@@ -150,35 +193,15 @@ function redrawSidebar() {
         state.activeTab = 'console';
         redrawSidebar();
         renderWorkspace();
+        syncAssistantContext();
       },
       onNewServer: () => handleNewServer(),
       onImportServer: handleImportServer,
-      onOpenSettings: (initialTab = 'general') => {
-        openSettingsModal(
-          state.settings,
-          state.media,
-          state.javaList,
-          state.sysInfo.appVersion || '4.0.5',
-          (next) => {
-            state.settings = next;
-            applyAppearance(state.settings, state.media);
-            redrawSidebar();
-            renderWorkspace();
-          },
-          (nextMedia) => {
-            state.media = nextMedia;
-            applyAppearance(state.settings, state.media);
-            redrawSidebar();
-            renderWorkspace();
-          },
-          (nextJdks) => {
-            state.javaList = nextJdks;
-            redrawSidebar();
-          },
-          initialTab,
-          state.sysInfo.traySupported !== false,
-        );
+      onToggleAssistant: () => {
+        syncAssistantContext();
+        assistantDrawer?.toggle();
       },
+      onOpenSettings: (initialTab = 'general') => openGlobalSettings(initialTab),
     },
   );
 }
@@ -656,6 +679,7 @@ function renderWorkspace() {
         tabsBar.querySelectorAll('.tab-btn').forEach((n) => n.classList.remove('active'));
         b.classList.add('active');
         renderActiveTab(inst);
+        syncAssistantContext();
       });
       return b;
     }),
@@ -798,6 +822,24 @@ async function bootstrap() {
     }
   });
 
+  EventsOn('discord:status', (ds: model.DiscordStatus) => {
+    const prevId = state.settings.discordProfile?.id || '';
+    const nextId = ds?.profile?.id || '';
+    const prevAvatar = state.settings.discordProfile?.avatarUrl || '';
+    const nextAvatar = ds?.profile?.avatarUrl || '';
+    if (ds?.profile?.id) {
+      state.settings.discordProfile = ds.profile;
+    } else if (ds && ds.loggedIn === false) {
+      state.settings.discordProfile = undefined;
+    }
+    if (prevId !== nextId || prevAvatar !== nextAvatar) {
+      redrawSidebar();
+      if (state.selectedId === null) {
+        renderWorkspace();
+      }
+    }
+  });
+
   try {
     const [servers, statuses, javaList, sysInfo, settings, media, tunnel] = await Promise.all([
       ListServers(),
@@ -836,6 +878,97 @@ async function bootstrap() {
 
   redrawSidebar();
   renderWorkspace();
+
+  assistantDrawer = mountAssistantDrawer(
+    root,
+    {
+      serverId: state.selectedId,
+      serverName: getSelectedServer()?.name || '',
+      activeTab: state.selectedId ? state.activeTab : 'home',
+      language: state.settings.language || 'es',
+    },
+    {
+      onOpenWizard: () => handleNewServer(),
+      onNavigateTab: (tab) => {
+        const inst = getSelectedServer();
+        if (!inst) {
+          if (state.servers.length > 0) {
+            state.selectedId = state.servers[0].id;
+          } else {
+            handleNewServer();
+            return;
+          }
+        }
+        const validTabs: ActiveTab[] = ['console', 'addons', 'worlds', 'players', 'network', 'config'];
+        if (validTabs.includes(tab as ActiveTab)) {
+          state.activeTab = tab as ActiveTab;
+          redrawSidebar();
+          renderWorkspace();
+          syncAssistantContext();
+        }
+      },
+      onOpenSettings: (tab) => openGlobalSettings(tab),
+      onInstallJava: (major) => {
+        openGlobalSettings('java');
+        showToast(t('assistant.installingJavaToast', { major }), 'info', 2800);
+        void InstallPortableJava(major)
+          .then(async (installed) => {
+            state.javaList = await DetectJavaInstallations();
+            redrawSidebar();
+            showToast(t('settings.javaInstalled', { major: installed.majorVersion }), 'success');
+          })
+          .catch((err) => showToast(errorMessage(err), 'error', 5000));
+      },
+      onRunDiagnostics: () => {
+        const inst = getSelectedServer();
+        if (!inst) return;
+        state.activeTab = 'console';
+        redrawSidebar();
+        renderWorkspace();
+        syncAssistantContext();
+        window.setTimeout(() => {
+          state.consoleHandle?.refreshDiagnostics();
+        }, 120);
+      },
+      onProposalExecuted: async (res) => {
+        try {
+          if (res.refreshServers || res.selectServerId) {
+            const [servers, statuses, javaList] = await Promise.all([
+              ListServers(),
+              GetAllStatuses(),
+              DetectJavaInstallations().catch(() => state.javaList),
+            ]);
+            state.servers = servers || [];
+            state.statuses = statuses || {};
+            state.javaList = javaList || state.javaList;
+          } else if (res.refreshActive) {
+            state.statuses = (await GetAllStatuses().catch(() => state.statuses)) || state.statuses;
+          }
+          if (res.selectServerId) {
+            state.selectedId = res.selectServerId;
+          }
+          const validTabs: ActiveTab[] = ['console', 'addons', 'worlds', 'players', 'network', 'config'];
+          if (res.navigateTab && validTabs.includes(res.navigateTab as ActiveTab) && state.selectedId) {
+            state.activeTab = res.navigateTab as ActiveTab;
+          }
+        } finally {
+          redrawSidebar();
+          renderWorkspace();
+          syncAssistantContext();
+        }
+      },
+    },
+  );
+
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+      e.preventDefault();
+      syncAssistantContext();
+      assistantDrawer?.toggle();
+    } else if (e.key === 'Escape' && assistantDrawer?.isOpen()) {
+      assistantDrawer.close();
+    }
+  });
 }
 
 bootstrap();

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,9 +15,12 @@ import (
 	"minecraft-server-manager/internal/paths"
 )
 
-const SettingsSchemaVersion = 3
+const SettingsSchemaVersion = 6
 
-var hexColorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+var (
+	hexColorRe     = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+	cfCloudModelRe = regexp.MustCompile(`^@cf/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$`)
+)
 
 type persistedSettings struct {
 	SchemaVersion int `json:"schemaVersion"`
@@ -58,25 +62,30 @@ func DefaultSettingsPath() (string, error) {
 // DefaultSettings returns sane defaults for first-time users.
 func DefaultSettings() model.AppSettings {
 	return model.AppSettings{
-		Language:           "es",
-		Theme:              "emerald",
-		MinimizeToTray:     true,
-		CheckUpdates:       true,
-		CustomAccent:       "",
-		WallpaperFile:      "",
-		WallpaperBlur:      8,
-		WallpaperOpacity:   30,
-		CornerStyle:        "rounded",
-		Density:            "comfortable",
-		ConsoleFontSize:    13,
-		ReduceMotion:       false,
-		UserNickname:       "",
-		DashboardTitle:     "",
-		SoundEnabled:       true,
-		NotifyOnStart:      true,
-		NotifyOnPlayerJoin: true,
-		NotifyOnCrash:      true,
-		GlobalMacros:       nil,
+		Language:               DetectDefaultLanguage(),
+		Theme:                  "emerald",
+		MinimizeToTray:         true,
+		CheckUpdates:           true,
+		CustomAccent:           "",
+		WallpaperFile:          "",
+		WallpaperBlur:          8,
+		WallpaperOpacity:       30,
+		CornerStyle:            "rounded",
+		Density:                "comfortable",
+		ConsoleFontSize:        13,
+		ReduceMotion:           false,
+		UserNickname:           "",
+		DashboardTitle:         "",
+		SoundEnabled:           true,
+		NotifyOnStart:          true,
+		NotifyOnPlayerJoin:     true,
+		NotifyOnCrash:          true,
+		GlobalMacros:           nil,
+		AssistantMode:          "cloud",
+		AssistantModelID:       "@cf/meta/llama-4-scout-17b-16e-instruct",
+		DiscordEnabled:         true,
+		DiscordShowServerName:  true,
+		DiscordShowPlayerCount: true,
 	}
 }
 
@@ -143,7 +152,9 @@ func SanitizeQuickCommands(list []model.QuickCommand) []model.QuickCommand {
 }
 
 func sanitizeSettings(s *model.AppSettings) {
-	if s.Language != "es" && s.Language != "en" {
+	switch s.Language {
+	case "es", "en", "pt", "fr", "de":
+	default:
 		s.Language = "es"
 	}
 	switch s.Theme {
@@ -198,6 +209,84 @@ func sanitizeSettings(s *model.AppSettings) {
 		s.CurseForgeAPIKey = s.CurseForgeAPIKey[:256]
 	}
 	s.GlobalMacros = SanitizeQuickCommands(s.GlobalMacros)
+
+	switch s.AssistantMode {
+	case "cloud", "instant", "external":
+	default:
+		// Migrate legacy "local" or empty mode to lightweight cloud mode (0 MB RAM).
+		s.AssistantMode = "cloud"
+	}
+	modelID := strings.TrimSpace(s.AssistantModelID)
+	if cfCloudModelRe.MatchString(modelID) {
+		s.AssistantModelID = modelID
+	} else {
+		s.AssistantModelID = "@cf/meta/llama-4-scout-17b-16e-instruct"
+	}
+	s.AssistantExternalURL = SanitizeLoopbackURL(s.AssistantExternalURL)
+	s.AssistantExternalModel = strings.TrimSpace(ctrlReplacer.Replace(s.AssistantExternalModel))
+	if len(s.AssistantExternalModel) > 128 {
+		s.AssistantExternalModel = s.AssistantExternalModel[:128]
+	}
+	if s.DiscordProfile != nil {
+		p := *s.DiscordProfile
+		p.ID = strings.TrimSpace(ctrlReplacer.Replace(p.ID))
+		p.Username = strings.TrimSpace(ctrlReplacer.Replace(p.Username))
+		p.GlobalName = strings.TrimSpace(ctrlReplacer.Replace(p.GlobalName))
+		p.AvatarHash = strings.TrimSpace(ctrlReplacer.Replace(p.AvatarHash))
+		p.AvatarURL = strings.TrimSpace(ctrlReplacer.Replace(p.AvatarURL))
+		p.ConnectedVia = strings.TrimSpace(ctrlReplacer.Replace(p.ConnectedVia))
+		p.ConnectedAt = strings.TrimSpace(ctrlReplacer.Replace(p.ConnectedAt))
+		if len(p.ID) > 32 {
+			p.ID = p.ID[:32]
+		}
+		if len(p.Username) > 64 {
+			p.Username = p.Username[:64]
+		}
+		if len(p.GlobalName) > 64 {
+			p.GlobalName = p.GlobalName[:64]
+		}
+		if len(p.AvatarHash) > 128 {
+			p.AvatarHash = p.AvatarHash[:128]
+		}
+		if p.AvatarURL != "" && !strings.HasPrefix(p.AvatarURL, "https://cdn.discordapp.com/") {
+			p.AvatarURL = ""
+		}
+		if p.ConnectedVia != "oauth" && p.ConnectedVia != "ipc" {
+			p.ConnectedVia = ""
+		}
+		if p.ID == "" || p.Username == "" {
+			s.DiscordProfile = nil
+		} else {
+			s.DiscordProfile = &p
+		}
+	}
+}
+
+// SanitizeLoopbackURL ensures an external local AI endpoint URL strictly targets loopback (127.0.0.1, localhost, or ::1).
+func SanitizeLoopbackURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if u.User != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return ""
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func (ss *SettingsStore) load() error {

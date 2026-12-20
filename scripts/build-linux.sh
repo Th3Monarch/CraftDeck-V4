@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-4.0.5}"
+VERSION="${1:-4.1.0}"
 SKIP_FRONTEND="${SKIP_FRONTEND:-0}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${ROOT_DIR}/build/bin"

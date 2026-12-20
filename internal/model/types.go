@@ -60,7 +60,7 @@ type AutomationConfig struct {
 
 // AppSettings stores global user preferences in %APPDATA%/MinecraftServerManager/settings.json.
 type AppSettings struct {
-	Language           string         `json:"language"`           // "es" | "en"
+	Language           string         `json:"language"`           // "es" | "en" | "pt" | "fr" | "de"
 	Theme              string         `json:"theme"`              // "emerald" | "amethyst" | "redstone" | "diamond" | "netherite" | "oled" | "light"
 	MinimizeToTray     bool           `json:"minimizeToTray"`     // true by default
 	CheckUpdates       bool           `json:"checkUpdates"`
@@ -78,8 +78,52 @@ type AppSettings struct {
 	NotifyOnStart      bool           `json:"notifyOnStart"`
 	NotifyOnPlayerJoin bool           `json:"notifyOnPlayerJoin"`
 	NotifyOnCrash      bool           `json:"notifyOnCrash"`
-	CurseForgeAPIKey   string         `json:"curseForgeApiKey,omitempty"`
-	GlobalMacros       []QuickCommand `json:"globalMacros,omitempty"`
+	CurseForgeAPIKey       string         `json:"curseForgeApiKey,omitempty"`
+	GlobalMacros           []QuickCommand `json:"globalMacros,omitempty"`
+	AssistantMode          string         `json:"assistantMode,omitempty"`          // "cloud" | "instant" | "external"
+	AssistantModelID       string         `json:"assistantModelId,omitempty"`       // Cloudflare Workers AI model ID (default "@cf/meta/llama-4-scout-17b-16e-instruct")
+	AssistantExternalURL   string          `json:"assistantExternalUrl,omitempty"`   // Strictly loopback URL, e.g. http://127.0.0.1:11434
+	AssistantExternalModel string          `json:"assistantExternalModel,omitempty"` // Model name for Ollama/LM Studio
+	DiscordEnabled         bool            `json:"discordEnabled"`
+	DiscordShowServerName  bool            `json:"discordShowServerName"`
+	DiscordShowPlayerCount bool            `json:"discordShowPlayerCount"`
+	DiscordProfile         *DiscordProfile `json:"discordProfile,omitempty"`
+}
+
+// DiscordProfile stores public profile info retrieved from Discord OAuth2 PKCE or local IPC (never stores access tokens).
+type DiscordProfile struct {
+	ID           string `json:"id"`
+	Username     string `json:"username"`
+	GlobalName   string `json:"globalName,omitempty"`
+	AvatarHash   string `json:"avatarHash,omitempty"`
+	AvatarURL    string `json:"avatarUrl,omitempty"`
+	AccentColor  int    `json:"accentColor,omitempty"`
+	ConnectedVia string `json:"connectedVia,omitempty"` // "oauth" | "ipc"
+	ConnectedAt  string `json:"connectedAt,omitempty"`
+}
+
+// DiscordPresenceState reflects the live Rich Presence payload sent to Discord Desktop via local IPC.
+type DiscordPresenceState struct {
+	IPCConnected   bool   `json:"ipcConnected"`
+	Enabled        bool   `json:"enabled"`
+	Details        string `json:"details,omitempty"`
+	State          string `json:"state,omitempty"`
+	LargeImageText string `json:"largeImageText,omitempty"`
+	StartTimestamp int64  `json:"startTimestamp,omitempty"`
+	ServerName     string `json:"serverName,omitempty"`
+	PlayersOnline  int    `json:"playersOnline,omitempty"`
+	MaxPlayers     int    `json:"maxPlayers,omitempty"`
+}
+
+// DiscordStatus bundles the user's connected Discord profile, privacy toggles, and live Rich Presence state.
+type DiscordStatus struct {
+	ClientID        string               `json:"clientId"`
+	LoggedIn        bool                 `json:"loggedIn"`
+	Profile         *DiscordProfile      `json:"profile,omitempty"`
+	Presence        DiscordPresenceState `json:"presence"`
+	Enabled         bool                 `json:"enabled"`
+	ShowServerName  bool                 `json:"showServerName"`
+	ShowPlayerCount bool                 `json:"showPlayerCount"`
 }
 
 // ServerInstance represents a managed local Minecraft server profile.
@@ -472,36 +516,52 @@ type FileEntry struct {
 
 // ── v4.0 Modpacks ─────────────────────────────────────────
 
-// ModpackMeta summarizes an inspected local (.mrpack/.zip) or remote Modrinth/CurseForge modpack.
-type ModpackMeta struct {
-	Name          string     `json:"name"`
-	Version       string     `json:"version"`
+// ModpackVersionOption represents one selectable published release of a remote Modpack.
+type ModpackVersionOption struct {
+	ID            string     `json:"id"`
+	VersionNumber string     `json:"versionNumber"`
 	MCVersion     string     `json:"mcVersion"`
 	ServerType    ServerType `json:"serverType"`
-	LoaderVersion string     `json:"loaderVersion"`
-	ModCount      int        `json:"modCount"`
-	Source        string     `json:"source"` // "modrinth" | "curseforge" | "local"
-	Format        string     `json:"format"` // "mrpack" | "cf-manifest" | "cf-serverpack"
-	HasServerPack bool       `json:"hasServerPack"`
-	Summary       string     `json:"summary"`
-	IconURL       string     `json:"iconUrl"`
-	WebsiteURL    string     `json:"websiteUrl"`
-	ManualWarning string     `json:"manualWarning,omitempty"`
+	DatePublished string     `json:"datePublished,omitempty"`
+	HasServerPack bool       `json:"hasServerPack,omitempty"`
+	FileName      string     `json:"fileName,omitempty"`
+}
+
+// ModpackMeta summarizes an inspected local (.mrpack/.zip) or remote Modrinth/CurseForge modpack.
+type ModpackMeta struct {
+	Name              string                 `json:"name"`
+	Version           string                 `json:"version"`
+	VersionID         string                 `json:"versionId,omitempty"`
+	MCVersion         string                 `json:"mcVersion"`
+	ServerType        ServerType             `json:"serverType"`
+	LoaderVersion     string                 `json:"loaderVersion"`
+	ModCount          int                    `json:"modCount"`
+	Source            string                 `json:"source"` // "modrinth" | "curseforge" | "local"
+	Format            string                 `json:"format"` // "mrpack" | "cf-manifest" | "cf-serverpack"
+	HasServerPack     bool                   `json:"hasServerPack"`
+	Summary           string                 `json:"summary"`
+	IconURL           string                 `json:"iconUrl"`
+	WebsiteURL        string                 `json:"websiteUrl"`
+	ManualWarning     string                 `json:"manualWarning,omitempty"`
+	AvailableVersions []ModpackVersionOption `json:"availableVersions,omitempty"`
 }
 
 // CreateFromModpackRequest configures creating a brand new server instance from a modpack.
 type CreateFromModpackRequest struct {
-	Name          string `json:"name"`
-	Dir           string `json:"dir"`
-	Icon          string `json:"icon"`
-	Source        string `json:"source"` // "modrinth" | "curseforge" | "local"
-	ProjectID     string `json:"projectId"`
-	LocalFilePath string `json:"localFilePath"`
-	MemoryMB      int    `json:"memoryMB"`
-	Port          int    `json:"port"`
-	OnlineMode    bool   `json:"onlineMode"`
-	AcceptEULA    bool   `json:"acceptEula"`
-	JavaPath      string `json:"javaPath"`
+	Name            string `json:"name"`
+	Dir             string `json:"dir"`
+	Icon            string `json:"icon"`
+	Source          string `json:"source"` // "modrinth" | "curseforge" | "local"
+	ProjectID       string `json:"projectId"`
+	VersionID       string `json:"versionId,omitempty"`
+	TargetMCVersion string `json:"targetMcVersion,omitempty"`
+	TargetLoader    string `json:"targetLoader,omitempty"`
+	LocalFilePath   string `json:"localFilePath"`
+	MemoryMB        int    `json:"memoryMB"`
+	Port            int    `json:"port"`
+	OnlineMode      bool   `json:"onlineMode"`
+	AcceptEULA      bool   `json:"acceptEula"`
+	JavaPath        string `json:"javaPath"`
 }
 
 // ModpackInstallResult reports the result of creating or applying a modpack.
@@ -519,4 +579,102 @@ type ModpackSearchPage struct {
 	Total   int            `json:"total"`
 	Offset  int            `json:"offset"`
 	HasMore bool           `json:"hasMore"`
+}
+
+// ── v4.1 Lightweight AI Assistant (Cloudflare Workers AI + Instant Guide) ──
+
+// AssistantFreeModel describes a Cloudflare Workers AI model selectable in CraftDeck's assistant.
+type AssistantFreeModel struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Provider      string `json:"provider"`
+	ContextLength int    `json:"contextLength"`
+	Recommended   bool   `json:"recommended"`
+}
+
+// AssistantAction represents a safe, structured UI action pill attached to an assistant reply.
+type AssistantAction struct {
+	Type   string `json:"type"` // "open_wizard" | "navigate_tab" | "open_settings" | "install_java" | "run_diagnostics"
+	Label  string `json:"label"`
+	Target string `json:"target,omitempty"`
+	Value  string `json:"value,omitempty"`
+}
+
+// AssistantChatMessage represents one turn in the conversation history.
+type AssistantChatMessage struct {
+	Role    string `json:"role"` // "user" | "assistant"
+	Content string `json:"content"`
+}
+
+// AssistantChatRequest carries a user prompt and lightweight UI context to the assistant backend.
+type AssistantChatRequest struct {
+	RequestID    string                 `json:"requestId"`
+	Message      string                 `json:"message"`
+	History      []AssistantChatMessage `json:"history,omitempty"`
+	ServerID     string                 `json:"serverId,omitempty"`
+	ActiveTab    string                 `json:"activeTab,omitempty"`
+	Language     string                 `json:"language,omitempty"`
+	ModeOverride string                 `json:"modeOverride,omitempty"` // Optional "cloud" | "instant" | "external"
+	ModelID      string                 `json:"modelId,omitempty"`      // Optional Cloudflare Workers AI model override
+}
+
+// AssistantProposalDetail is one human-readable key/value row shown inside a confirmation card.
+type AssistantProposalDetail struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// AssistantProposal represents a validated, user-confirmable action proposed by the assistant.
+type AssistantProposal struct {
+	ID           string                    `json:"id"`
+	Kind         string                    `json:"kind"` // "create_server"|"server_power"|"update_properties"|"update_server_config"|"manage_player"|"tunnel_control"|"create_backup"|"send_command"
+	Title        string                    `json:"title"`
+	Summary      string                    `json:"summary"`
+	ConfirmLabel string                    `json:"confirmLabel"`
+	Danger       bool                      `json:"danger,omitempty"`
+	ServerID     string                    `json:"serverId,omitempty"`
+	ServerName   string                    `json:"serverName,omitempty"`
+	Details      []AssistantProposalDetail `json:"details,omitempty"`
+	Params       map[string]string         `json:"params,omitempty"`
+}
+
+// AssistantExecutionResult reports the outcome of an executed AssistantProposal.
+type AssistantExecutionResult struct {
+	OK             bool            `json:"ok"`
+	Message        string          `json:"message"`
+	CreatedServer  *ServerInstance `json:"createdServer,omitempty"`
+	RefreshServers bool            `json:"refreshServers,omitempty"`
+	RefreshActive  bool            `json:"refreshActive,omitempty"`
+	SelectServerID string          `json:"selectServerId,omitempty"`
+	NavigateTab    string          `json:"navigateTab,omitempty"`
+}
+
+// AssistantChunkEvent streams incremental assistant response text and final actions over Wails events.
+type AssistantChunkEvent struct {
+	RequestID string             `json:"requestId"`
+	Delta     string             `json:"delta"`
+	Done      bool               `json:"done"`
+	ModeUsed  string             `json:"modeUsed"` // "cloud" | "instant" | "external"
+	ModelUsed string             `json:"modelUsed,omitempty"`
+	Actions   []AssistantAction  `json:"actions,omitempty"`
+	Proposal  *AssistantProposal `json:"proposal,omitempty"`
+	Error     string             `json:"error,omitempty"`
+	Warning   string             `json:"warning,omitempty"`
+}
+
+// AssistantLocalProvider describes a detected loopback OpenAI-compatible server (Ollama / LM Studio).
+type AssistantLocalProvider struct {
+	Name      string   `json:"name"`
+	BaseURL   string   `json:"baseUrl"`
+	Reachable bool     `json:"reachable"`
+	Models    []string `json:"models,omitempty"`
+}
+
+// AssistantStatus reports the active mode, selected Cloudflare AI model, and legacy cache size.
+type AssistantStatus struct {
+	Mode             string `json:"mode"` // "cloud" | "instant" | "external"
+	ModelID          string `json:"modelId"`
+	ExternalURL      string `json:"externalUrl,omitempty"`
+	ExternalModel    string `json:"externalModel,omitempty"`
+	LegacyCacheBytes int64  `json:"legacyCacheBytes"`
 }

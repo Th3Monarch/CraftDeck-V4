@@ -10,6 +10,7 @@ import {
   getServerTypeMeta,
 } from '../utils/dom';
 import { createPlayerAvatar, createServerVisual, icon } from '../utils/icons';
+import { createDiscordAvatarEl } from '../utils/socialLinks';
 import { resolveWallpaperUrl } from '../utils/theme';
 import { showToast } from './toast';
 
@@ -52,13 +53,17 @@ export function renderHomeView(
   const serverCountLabel =
     servers.length === 1 ? t('home.serverCountOne') : t('home.serverCountMany', { count: servers.length });
 
+  const discordProfile = settings.discordProfile?.id ? settings.discordProfile : null;
   const nick = (settings.userNickname || '').trim();
-  const eyebrowNode = nick
+  const heroName = discordProfile ? discordProfile.globalName || discordProfile.username : nick;
+  const eyebrowNode = heroName
     ? el(
         'div',
         { className: 'hero-profile-row' },
-        createPlayerAvatar(nick, 24),
-        el('div', { className: 'hero-eyebrow' }, t('home.welcomeUser', { name: nick })),
+        discordProfile
+          ? createDiscordAvatarEl(discordProfile.avatarUrl, heroName, 24, discordProfile.accentColor)
+          : createPlayerAvatar(nick, 24),
+        el('div', { className: 'hero-eyebrow' }, t('home.welcomeUser', { name: heroName })),
       )
     : el('div', { className: 'hero-eyebrow' }, icon('sparkles', 14), t('home.eyebrow'));
 

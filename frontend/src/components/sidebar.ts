@@ -2,13 +2,15 @@ import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import { clearChildren, el, formatMemoryMB, getServerTypeMeta } from '../utils/dom';
 import { createBrandLogo, createPlayerAvatar, createServerVisual, icon } from '../utils/icons';
+import { buildSocialLinksRow, createDiscordAvatarEl } from '../utils/socialLinks';
 
 export interface SidebarCallbacks {
   onGoHome: () => void;
   onSelect: (id: string) => void;
   onNewServer: () => void;
   onImportServer: () => void;
-  onOpenSettings: (tab?: 'general' | 'appearance' | 'java') => void;
+  onToggleAssistant: () => void;
+  onOpenSettings: (tab?: 'general' | 'appearance' | 'java' | 'assistant') => void;
 }
 
 export function renderSidebar(
@@ -37,17 +39,28 @@ export function renderSidebar(
   );
   brand.addEventListener('click', cb.onGoHome);
 
+  const discordProfile = settings.discordProfile?.id ? settings.discordProfile : null;
   const nick = (settings.userNickname || '').trim();
-  const profileChip = nick
+  const displayName = discordProfile
+    ? discordProfile.globalName || discordProfile.username
+    : nick;
+  const subLabel = discordProfile
+    ? `@${discordProfile.username}`
+    : t('nav.profileTag');
+  const avatarNode = discordProfile
+    ? createDiscordAvatarEl(discordProfile.avatarUrl, displayName, 28, discordProfile.accentColor)
+    : createPlayerAvatar(nick, 28);
+
+  const profileChip = displayName
     ? el(
         'div',
         { className: 'profile-chip', style: 'cursor:pointer;', title: t('nav.settings') },
-        createPlayerAvatar(nick, 28),
+        avatarNode,
         el(
           'div',
           { style: 'min-width:0;flex:1;' },
-          el('div', { className: 'profile-chip-name' }, nick),
-          el('div', { className: 'profile-chip-sub' }, t('nav.profileTag')),
+          el('div', { className: 'profile-chip-name' }, displayName),
+          el('div', { className: 'profile-chip-sub' }, subLabel),
         ),
       )
     : null;
@@ -133,6 +146,14 @@ export function renderSidebar(
     ? `${topJava.vendor} · ${formatMemoryMB(sysInfo.totalRamMB)}`
     : t('nav.installJavaHint');
 
+  const assistantBtn = el(
+    'button',
+    { className: 'nav-item sidebar-assistant-btn', style: 'width:100%;margin-bottom:3px;', title: t('nav.assistantTooltip') },
+    icon('sparkles', 15),
+    t('nav.assistant'),
+  );
+  assistantBtn.addEventListener('click', cb.onToggleAssistant);
+
   const appearanceBtn = el('button', { className: 'nav-item', style: 'width:100%;margin-bottom:3px;' }, icon('palette', 15), t('nav.appearance'));
   appearanceBtn.addEventListener('click', () => cb.onOpenSettings('appearance'));
 
@@ -152,7 +173,8 @@ export function renderSidebar(
   );
   healthCard.addEventListener('click', () => cb.onOpenSettings('java'));
 
-  const footer = el('div', { className: 'sidebar-footer' }, appearanceBtn, settingsBtn, healthCard);
+  const socialRow = buildSocialLinksRow(true);
+  const footer = el('div', { className: 'sidebar-footer' }, assistantBtn, appearanceBtn, settingsBtn, healthCard, socialRow);
   if (profileChip) {
     container.append(brand, profileChip, navPrimary, sectionLabel, list, footer);
   } else {

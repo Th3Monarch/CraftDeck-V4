@@ -1,5 +1,5 @@
 import {
-  ApplyModpackToServer,
+  ApplyModpackVersionToServer,
   InspectLocalModpack,
   InspectRemoteModpackFor,
   OpenExternalURL,
@@ -38,6 +38,41 @@ function formatCompactCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
+}
+
+export function buildModpackVersionSelect(
+  meta: model.ModpackMeta,
+  selectedVersionId: string,
+  onSelect: (opt: model.ModpackVersionOption) => void,
+  disabled = false,
+): HTMLElement | null {
+  const options = meta.availableVersions || [];
+  if (options.length <= 1) return null;
+
+  const sel = el('select', { className: 'select input-sm', disabled }) as HTMLSelectElement;
+  for (const opt of options) {
+    const parts: string[] = [];
+    if (opt.mcVersion) parts.push(`MC ${opt.mcVersion}`);
+    if (opt.serverType) parts.push(getServerTypeMeta(opt.serverType).label);
+    if (opt.versionNumber) parts.push(opt.versionNumber);
+    if (opt.hasServerPack) parts.push(t('modpacks.serverPackBadge'));
+    const label = parts.join(' · ') || opt.id;
+    sel.appendChild(
+      el('option', { value: opt.id, selected: opt.id === selectedVersionId }, label),
+    );
+  }
+  sel.addEventListener('change', () => {
+    const chosen = options.find((o) => o.id === sel.value);
+    if (chosen) onSelect(chosen);
+  });
+
+  return el(
+    'div',
+    { className: 'field', style: 'margin-top:10px;' },
+    el('label', { className: 'field-label' }, t('modpacks.versionSelectLabel')),
+    sel,
+    el('span', { className: 'field-hint' }, t('modpacks.versionCountHint', { count: options.length })),
+  );
 }
 
 export function buildModpackMetaCard(meta: model.ModpackMeta): HTMLElement {
@@ -207,6 +242,7 @@ export function openApplyModpackModal(
   let catalogSeq = 0;
 
   let selectedProjectId = '';
+  let selectedVersionId = '';
   let selectedLocalPath = '';
   let selectedMeta: model.ModpackMeta | null = null;
   let progress: ModpackProgressEvent | null = null;
@@ -461,9 +497,11 @@ export function openApplyModpackModal(
     render();
     try {
       selectedMeta = await InspectRemoteModpackFor(source, projectId, expectedLoader || inst.type, inst.mcVersion);
+      selectedVersionId = selectedMeta.versionId || '';
     } catch (err) {
       showToast(errorMessage(err), 'error', 5000);
       selectedProjectId = '';
+      selectedVersionId = '';
     } finally {
       inspecting = false;
       render();
@@ -521,10 +559,11 @@ export function openApplyModpackModal(
     };
     render();
     try {
-      const res = await ApplyModpackToServer(
+      const res = await ApplyModpackVersionToServer(
         inst.id,
         source,
         selectedProjectId,
+        selectedVersionId,
         selectedLocalPath,
       );
       result = res;
@@ -632,6 +671,7 @@ export function openApplyModpackModal(
       backPickBtn.addEventListener('click', () => {
         selectedMeta = null;
         selectedProjectId = '';
+        selectedVersionId = '';
         selectedLocalPath = '';
         render();
       });
@@ -645,6 +685,26 @@ export function openApplyModpackModal(
         ),
       );
       body.appendChild(buildModpackMetaCard(selectedMeta));
+
+      const verPicker = buildModpackVersionSelect(
+        selectedMeta,
+        selectedVersionId,
+        (opt) => {
+          if (!selectedMeta) return;
+          selectedVersionId = opt.id;
+          selectedMeta = new model.ModpackMeta({
+            ...selectedMeta,
+            versionId: opt.id,
+            version: opt.versionNumber || selectedMeta.version,
+            mcVersion: opt.mcVersion || selectedMeta.mcVersion,
+            serverType: opt.serverType || selectedMeta.serverType,
+            hasServerPack: Boolean(opt.hasServerPack),
+          });
+          render();
+        },
+        applying,
+      );
+      if (verPicker) body.appendChild(verPicker);
 
       const mismatch = hasCompatMismatch(selectedMeta);
       if (mismatch) {
