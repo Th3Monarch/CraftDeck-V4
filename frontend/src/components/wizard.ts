@@ -114,6 +114,7 @@ export function openCreateWizard(
     selectedBuild: '' as string,
     javaCheck: null as model.JavaCheckResult | null,
     name: '',
+    nameCustom: false,
     dir: '',
     dirCustom: false,
     memoryMB: Math.min(4096, sysInfo.recommendedMaxMB || 4096),
@@ -124,6 +125,8 @@ export function openCreateWizard(
     javaPath: '',
     loadingVersions: false,
     loadingBuilds: false,
+    versionsLoadSeq: 0,
+    versionSelectSeq: 0,
     installing: false,
     progress: null as DownloadProgressEvent | null,
     mode: (opts?.initialMode || 'standard') as 'standard' | 'modpack',
@@ -151,6 +154,7 @@ export function openCreateWizard(
   let modpackResultsEl: HTMLElement | null = null;
   let setModpackSearchBusy: ((busy: boolean) => void) | null = null;
   let cancelModpackDebounce: (() => void) | null = null;
+  let restoreSearchFocus = false;
 
   const modal = el('div', { className: 'modal' });
   const headerTitle = el('h3', {}, t('wizard.title'));
@@ -226,6 +230,8 @@ export function openCreateWizard(
   }
 
   async function loadVersions(forceRefresh = false) {
+    const seq = ++state.versionsLoadSeq;
+    const reqType = state.type;
     state.loadingVersions = true;
     state.versions = [];
     state.selectedVersion = '';
@@ -235,9 +241,11 @@ export function openCreateWizard(
     render();
     try {
       if (forceRefresh) await RefreshVersionCache();
-      state.versions = await GetVersions(state.type);
+      const loaded = await GetVersions(reqType);
+      if (seq !== state.versionsLoadSeq || state.type !== reqType) return;
+      state.versions = loaded;
       const pool =
-        state.type === 'arclight'
+        reqType === 'arclight'
           ? state.versions.filter((v) => versionSupportsArclightSubLoader(v.id, state.arclightSubLoader))
           : state.versions;
       const firstRel = pool.find((v) => v.type === 'release') || pool[0] || state.versions[0];
@@ -245,42 +253,61 @@ export function openCreateWizard(
         await selectVersion(firstRel.id);
       }
     } catch (err) {
+      if (seq !== state.versionsLoadSeq || state.type !== reqType) return;
       showToast(errorMessage(err), 'error');
     } finally {
-      state.loadingVersions = false;
-      render();
+      if (seq === state.versionsLoadSeq && state.type === reqType) {
+        state.loadingVersions = false;
+        render();
+      }
     }
   }
 
-  async function selectVersion(verId: string) {
+  async function selectVersion(verId: string, preserveSearchFocus = false) {
+    const seq = ++state.versionSelectSeq;
+    const reqType = state.type;
+    if (state.selectedVersion !== verId && !state.nameCustom) {
+      state.name = '';
+    }
     state.selectedVersion = verId;
     state.selectedBuild = '';
     state.builds = [];
-    state.loadingBuilds = state.type !== 'vanilla';
+    state.loadingBuilds = reqType !== 'vanilla';
+    if (preserveSearchFocus) {
+      restoreSearchFocus = true;
+    }
     render();
 
     const javaPromise = CheckJavaForVersion(verId, state.javaPath)
       .then((res) => {
+        if (seq !== state.versionSelectSeq || state.type !== reqType) return;
         state.javaCheck = res;
       })
       .catch(() => {
+        if (seq !== state.versionSelectSeq || state.type !== reqType) return;
         state.javaCheck = null;
       });
 
     const buildsPromise =
-      state.type === 'vanilla'
+      reqType === 'vanilla'
         ? Promise.resolve()
-        : GetBuilds(state.type, verId)
+        : GetBuilds(reqType, verId)
             .then((list) => {
+              if (seq !== state.versionSelectSeq || state.type !== reqType) return;
               state.builds = list || [];
               pickBestBuild();
             })
             .catch((err) => {
+              if (seq !== state.versionSelectSeq || state.type !== reqType) return;
               showToast(t('wizard.errBuilds', { error: errorMessage(err) }), 'error');
             });
 
     await Promise.all([javaPromise, buildsPromise]);
+    if (seq !== state.versionSelectSeq || state.type !== reqType) return;
     state.loadingBuilds = false;
+    if (preserveSearchFocus || document.activeElement?.classList.contains('wizard-version-search')) {
+      restoreSearchFocus = true;
+    }
     render();
   }
 
@@ -667,6 +694,7 @@ export function openCreateWizard(
         if (state.arclightSubLoader === opt.id) return;
         state.arclightSubLoader = opt.id;
         state.name = '';
+        state.nameCustom = false;
         state.dirCustom = false;
         onSwitch();
       });
@@ -935,6 +963,7 @@ export function openCreateWizard(
         state.versions = [];
         state.selectedVersion = '';
         state.name = '';
+        state.nameCustom = false;
         state.dirCustom = false;
         render();
       });
@@ -993,16 +1022,78 @@ export function openCreateWizard(
       topBar.appendChild(fGroup);
     }
 
+    const getFilteredVersions = () => {
+      const q = state.versionSearch.trim().toLowerCase();
+      return state.versions.filter((v) => {
+        if (state.type === 'arclight' && !versionSupportsArclightSubLoader(v.id, state.arclightSubLoader)) return false;
+        if (hasSnapshots && state.versionFilter === 'release' && v.type !== 'release') return false;
+        if (hasSnapshots && state.versionFilter === 'snapshot' && v.type === 'release') return false;
+        if (q && !v.id.toLowerCase().includes(q)) return false;
+        return true;
+      });
+    };
+
     const search = el('input', {
       type: 'text',
-      className: 'input',
+      className: 'input wizard-version-search',
       placeholder: t('wizard.searchVersion'),
       value: state.versionSearch,
     }) as HTMLInputElement;
+
+    const selectedVerBadgeEl = el(
+      'span',
+      { className: state.selectedVersion ? 'badge badge-ok' : 'badge badge-neutral' },
+      state.selectedVersion
+        ? t('wizard.selectedVersionBadge', { version: state.selectedVersion })
+        : '—',
+    );
+    const hiddenWarnEl = el('div', { className: 'alert alert-warn' });
+    const updateHiddenWarn = () => {
+      const q = state.versionSearch.trim();
+      const filtered = getFilteredVersions();
+      const isHidden = Boolean(
+        q && state.selectedVersion && !filtered.some((v) => v.id === state.selectedVersion),
+      );
+      hiddenWarnEl.style.display = isHidden ? '' : 'none';
+      if (isHidden) {
+        clearChildren(hiddenWarnEl);
+        hiddenWarnEl.appendChild(
+          el('span', {}, t('wizard.selectedVersionHiddenWarn', { version: state.selectedVersion })),
+        );
+      }
+    };
+
     search.addEventListener('input', () => {
       state.versionSearch = search.value;
       renderVersionItems(verList);
+      updateHiddenWarn();
+      const q = state.versionSearch.trim().toLowerCase();
+      if (q) {
+        const filtered = getFilteredVersions();
+        const exact = filtered.find((v) => v.id.toLowerCase() === q);
+        if (exact && exact.id !== state.selectedVersion) {
+          void selectVersion(exact.id, true);
+        }
+      }
     });
+    search.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const q = state.versionSearch.trim().toLowerCase();
+      const filtered = getFilteredVersions();
+      const match = filtered.find((v) => v.id.toLowerCase() === q) || (filtered.length === 1 ? filtered[0] : undefined);
+      if (match && match.id !== state.selectedVersion) {
+        e.preventDefault();
+        void selectVersion(match.id);
+      }
+    });
+    if (restoreSearchFocus) {
+      restoreSearchFocus = false;
+      requestAnimationFrame(() => {
+        search.focus();
+        const len = search.value.length;
+        search.setSelectionRange(len, len);
+      });
+    }
 
     const refreshBtn = el('button', { className: 'btn btn-ghost btn-sm', disabled: state.loadingVersions }, icon('refresh', 13), t('common.refresh'));
     refreshBtn.addEventListener('click', () => loadVersions(true));
@@ -1018,13 +1109,7 @@ export function openCreateWizard(
         return;
       }
       const q = state.versionSearch.trim().toLowerCase();
-      const filtered = state.versions.filter((v) => {
-        if (state.type === 'arclight' && !versionSupportsArclightSubLoader(v.id, state.arclightSubLoader)) return false;
-        if (hasSnapshots && state.versionFilter === 'release' && v.type !== 'release') return false;
-        if (hasSnapshots && state.versionFilter === 'snapshot' && v.type === 'release') return false;
-        if (q && !v.id.toLowerCase().includes(q)) return false;
-        return true;
-      });
+      const filtered = getFilteredVersions();
       if (filtered.length === 0) {
         container.appendChild(el('div', { className: 'empty-box' }, t('wizard.noVersions')));
         return;
@@ -1050,7 +1135,21 @@ export function openCreateWizard(
       });
     };
     renderVersionItems(verList);
-    nodes.push(el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.versionLabel')), verList));
+    updateHiddenWarn();
+    nodes.push(
+      el(
+        'div',
+        { className: 'field' },
+        el(
+          'div',
+          { className: 'card-header' },
+          el('label', { className: 'field-label' }, t('wizard.versionLabel')),
+          selectedVerBadgeEl,
+        ),
+        verList,
+      ),
+      hiddenWarnEl,
+    );
 
     const isExperimentalChannel = (ch?: string): boolean => {
       const low = (ch || '').trim().toLowerCase();
@@ -1122,6 +1221,34 @@ export function openCreateWizard(
       if (javaAlert) {
         nodes.push(javaAlert);
       }
+    } else if (state.mode === 'standard') {
+      const meta = getServerTypeMeta(state.type);
+      const loaderLabel =
+        state.type === 'arclight'
+          ? `${meta.label} (${arclightSubLoaderLabel(state.arclightSubLoader)})`
+          : meta.label;
+      const buildLabel = state.type === 'vanilla' ? 'official' : state.selectedBuild || '—';
+      nodes.push(
+        el(
+          'div',
+          { className: 'alert alert-ok' },
+          el(
+            'span',
+            {},
+            t('wizard.installSummary', {
+              loader: loaderLabel,
+              version: state.selectedVersion || '—',
+              build: buildLabel,
+            }),
+          ),
+        ),
+      );
+      if (state.javaCheck && !state.javaCheck.compatible) {
+        const javaAlert = renderJavaAlert();
+        if (javaAlert) {
+          nodes.push(javaAlert);
+        }
+      }
     }
 
     const nameInput = el('input', {
@@ -1133,6 +1260,7 @@ export function openCreateWizard(
     }) as HTMLInputElement;
     nameInput.addEventListener('input', () => {
       state.name = nameInput.value;
+      state.nameCustom = nameInput.value.trim().length > 0;
       if (!state.dirCustom) {
         const slug = state.name.replace(/[^a-zA-Z0-9._ -]/g, '').replace(/\s+/g, '-') || 'server';
         const sep = sysInfo.defaultBaseDir.includes('\\') ? '\\' : '/';

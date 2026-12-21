@@ -165,7 +165,7 @@ func DetectAll() []model.JavaInstallation {
 
 // ProbeBinary executes `<javaPath> -version` and parses its version metadata.
 func ProbeBinary(javaPath string) (model.JavaInstallation, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, javaPath, "-version")

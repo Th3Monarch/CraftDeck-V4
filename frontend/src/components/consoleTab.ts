@@ -18,7 +18,7 @@ export interface ConsoleTabHandle {
 }
 
 export interface DiagnosticCallbacks {
-  onAction: (issue: model.DiagnosticIssue) => void;
+  onAction: (issue: model.DiagnosticIssue) => void | Promise<void>;
   onServerUpdated?: (updated: model.ServerInstance) => void;
   onSettingsUpdated?: (updated: model.AppSettings) => void;
 }
@@ -556,10 +556,20 @@ export function mountConsoleTab(
       for (const issue of issues) {
         const actionBtn =
           issue.actionType && issue.actionType !== 'none'
-            ? el('button', { className: 'btn btn-primary btn-sm' }, icon('wrench', 13), issue.actionLabel || t('console.fixBtn'))
+            ? (el('button', { className: 'btn btn-primary btn-sm' }, icon('wrench', 13), issue.actionLabel || t('console.fixBtn')) as HTMLButtonElement)
             : null;
         if (actionBtn && diagCb) {
-          actionBtn.addEventListener('click', () => diagCb.onAction(issue));
+          actionBtn.addEventListener('click', async () => {
+            if (actionBtn.disabled) return;
+            actionBtn.disabled = true;
+            try {
+              await diagCb.onAction(issue);
+            } finally {
+              if (actionBtn.isConnected) {
+                actionBtn.disabled = false;
+              }
+            }
+          });
         }
         diagStack.appendChild(
           el(

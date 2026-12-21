@@ -370,6 +370,10 @@ func (s *Service) installFromMCJars(ctx context.Context, req model.CreateServerR
 		}
 	}
 
+	if err := validateMCJarsBuildVersion(chosen, req.MCVersion); err != nil {
+		return installResult{}, err
+	}
+
 	if err := s.executeMCJarsInstallation(ctx, req.Dir, chosen, onProgress); err != nil {
 		return installResult{}, err
 	}
@@ -382,6 +386,12 @@ func (s *Service) installFromMCJars(ctx context.Context, req model.CreateServerR
 	// Determine launch mode cleanly after installation
 	serverJarPath := filepath.Join(req.Dir, "server.jar")
 	if st, err := os.Stat(serverJarPath); err == nil && !st.IsDir() && st.Size() > 0 {
+		if req.Type == model.TypeFabric {
+			if err := verifyFabricLauncherJarVersion(serverJarPath, req.MCVersion); err != nil {
+				_ = os.Remove(serverJarPath)
+				return installResult{}, err
+			}
+		}
 		return installResult{
 			LaunchMode: model.LaunchModeJar,
 			JarFile:    "server.jar",
@@ -398,6 +408,13 @@ func (s *Service) installFromMCJars(ctx context.Context, req model.CreateServerR
 	}
 
 	if jarFile := store.FindServerJar(req.Dir); jarFile != "" {
+		if req.Type == model.TypeFabric {
+			jarPath := filepath.Join(req.Dir, jarFile)
+			if err := verifyFabricLauncherJarVersion(jarPath, req.MCVersion); err != nil {
+				_ = os.Remove(jarPath)
+				return installResult{}, err
+			}
+		}
 		return installResult{
 			LaunchMode: model.LaunchModeJar,
 			JarFile:    jarFile,
@@ -406,6 +423,61 @@ func (s *Service) installFromMCJars(ctx context.Context, req model.CreateServerR
 	}
 
 	return installResult{}, errors.New("la instalación desde MCJars terminó pero no se encontró server.jar ni win_args.txt")
+}
+
+func validateMCJarsBuildVersion(chosen mcjarsBuild, expectedMCVersion string) error {
+	got := strings.TrimSpace(chosen.VersionID)
+	want := strings.TrimSpace(expectedMCVersion)
+	if got != "" && want != "" && !strings.EqualFold(got, want) {
+		return fmt.Errorf("MCJars devolvió versión %q en lugar de %q", got, want)
+	}
+	return nil
+}
+
+func verifyFabricLauncherJarVersion(jarPath, expectedMCVersion string) error {
+	want := strings.TrimSpace(expectedMCVersion)
+	if want == "" {
+		return nil
+	}
+	zr, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return nil
+	}
+	defer zr.Close()
+
+	for _, f := range zr.File {
+		if !strings.EqualFold(strings.TrimSpace(f.Name), "install.properties") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(rc, 64*1024))
+		_ = rc.Close()
+		if rerr != nil {
+			return nil
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			k, v, ok := strings.Cut(trimmed, "=")
+			if !ok {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(k), "game-version") {
+				got := strings.TrimSpace(v)
+				if got != "" && !strings.EqualFold(got, want) {
+					return fmt.Errorf("el JAR de Fabric descargado corresponde a Minecraft %s en lugar de %s", got, want)
+				}
+				return nil
+			}
+		}
+		return nil
+	}
+	return nil
 }
 
 func (s *Service) executeMCJarsInstallation(ctx context.Context, serverDir string, build mcjarsBuild, onProgress ProgressFn) error {

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"minecraft-server-manager/internal/model"
 )
@@ -119,5 +120,111 @@ func TestAnalyzeDetectsThirdPartyPluginAndModIncompatibility(t *testing.T) {
 	}
 	if got := Analyze(spoof, "26.4", ""); len(got) != 0 {
 		t.Fatalf("expected 0 issues from spoofed chat lines, got %+v", got)
+	}
+}
+
+func TestReadLatestCrashReportSkipsStaleWhenLatestLogNewer(t *testing.T) {
+	dir := t.TempDir()
+	crashDir := filepath.Join(dir, "crash-reports")
+	logsDir := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(crashDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	crashFile := filepath.Join(crashDir, "crash-2026-01-01.txt")
+	logFile := filepath.Join(logsDir, "latest.log")
+	if err := os.WriteFile(crashFile, []byte("java.lang.UnsupportedClassVersionError: class file version 69.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logFile, []byte("Starting minecraft server"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Now().Add(-5 * time.Minute)
+	if err := os.Chtimes(crashFile, base, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(logFile, base.Add(5*time.Second), base.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLatestCrashReport(dir); got == "" {
+		t.Fatal("expected recent crash report to be returned when latest.log is within 15s")
+	}
+
+	if err := os.Chtimes(logFile, base.Add(60*time.Second), base.Add(60*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLatestCrashReport(dir); got != "" {
+		t.Fatalf("expected stale crash report to be ignored, got %q", got)
+	}
+}
+
+func TestAnalyzeSkipsCrashReportAfterCleanBoot(t *testing.T) {
+	dir := t.TempDir()
+	crashDir := filepath.Join(dir, "crash-reports")
+	if err := os.MkdirAll(crashDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	crashFile := filepath.Join(crashDir, "crash-2026-01-01.txt")
+	if err := os.WriteFile(crashFile, []byte("java.lang.UnsupportedClassVersionError: compiled by a more recent version (class file version 69.0)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := []model.ConsoleLine{
+		{Level: "info", Text: `[12:00:05] [Server thread/INFO]: Done (3.214s)! For help, type "help"`},
+	}
+	issues := Analyze(lines, "26.4", dir)
+	for _, iss := range issues {
+		if iss.ID == "java_version_mismatch" {
+			t.Fatalf("expected stale crash report java_version_mismatch to be ignored after clean boot, got %+v", issues)
+		}
+	}
+}
+
+func TestReconcileJavaMismatch(t *testing.T) {
+	base := []model.DiagnosticIssue{
+		{
+			ID:          "java_version_mismatch",
+			Severity:    "error",
+			Title:       "Versión de Java incompatible (se necesita Java 25+)",
+			Explanation: "desc",
+			ActionType:  "install_java",
+			ActionLabel: "Instalar Java 25 ahora",
+			ActionValue: "25",
+		},
+		{
+			ID:       "port_in_use",
+			Severity: "error",
+			Title:    "port",
+		},
+	}
+
+	// Case 1: Active Java already >= 25 -> omit java_version_mismatch
+	resolved := ReconcileJavaMismatch(base, model.JavaCheckResult{
+		SelectedMajor: 25,
+		Installations: []model.JavaInstallation{{MajorVersion: 25, Path: "/java25"}},
+	})
+	if len(resolved) != 1 || resolved[0].ID != "port_in_use" {
+		t.Fatalf("expected java_version_mismatch to be dropped when SelectedMajor=25, got %+v", resolved)
+	}
+
+	// Case 2: Active Java is 21, but Java 25 is installed -> switch label to assign existing Java
+	assign := ReconcileJavaMismatch(base, model.JavaCheckResult{
+		SelectedMajor: 21,
+		Installations: []model.JavaInstallation{{MajorVersion: 21}, {MajorVersion: 25}},
+	})
+	if len(assign) != 2 || assign[0].ActionLabel != "Usar Java 25 en este servidor" {
+		t.Fatalf("expected assign existing Java 25 prompt, got %+v", assign)
+	}
+
+	// Case 3: Active Java is 21 and no Java 25 installed -> keep install prompt
+	install := ReconcileJavaMismatch(base, model.JavaCheckResult{
+		SelectedMajor: 21,
+		Installations: []model.JavaInstallation{{MajorVersion: 21}},
+	})
+	if len(install) != 2 || install[0].ActionLabel != "Instalar Java 25 ahora" {
+		t.Fatalf("expected install Java 25 prompt to remain, got %+v", install)
 	}
 }

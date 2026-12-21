@@ -373,10 +373,25 @@ export async function mountConfigTab(
         btn.disabled = true;
         btn.textContent = t('config.downloadingJava', { major: target });
         try {
-          await InstallPortableJava(target);
+          const installed = await InstallPortableJava(target);
           const refreshed = await DetectJavaInstallations();
           if (onJavaInstalled) onJavaInstalled(refreshed);
-          const recheck = await CheckJavaForVersion(inst.mcVersion || '1.21', '');
+          clearChildren(javaSelect);
+          javaSelect.appendChild(el('option', { value: '' }, t('config.javaAuto')));
+          for (const j of refreshed) {
+            javaSelect.appendChild(
+              el('option', { value: j.path, selected: j.path === installed.path }, `Java ${j.majorVersion} (${j.version}) — ${j.vendor}`),
+            );
+          }
+          javaSelect.value = installed.path;
+          const updated = await UpdateServerConfig(
+            new model.ServerInstance({
+              ...inst,
+              javaPath: installed.path,
+            }),
+          );
+          onUpdated(updated);
+          const recheck = await CheckJavaForVersion(inst.mcVersion || '1.21', installed.path);
           renderJavaBanner(recheck);
           showToast(t('config.javaReadyToast', { major: target }), 'success');
         } catch (err) {
@@ -497,10 +512,20 @@ export async function mountConfigTab(
       if (info.hasUpdate) {
         const applyBtn = el('button', { className: 'btn btn-primary btn-sm' }, icon('download', 13), t('config.applyUpdateBtn', { version: info.latestVersion, build: info.latestBuild })) as HTMLButtonElement;
         applyBtn.addEventListener('click', async () => {
+          const isMcVersionChange = Boolean(
+            inst.mcVersion && info.latestVersion && info.latestVersion !== inst.mcVersion,
+          );
           const ok = await showConfirmDialog({
             title: t('config.updateConfirmTitle', { name: inst.name }),
-            message: t('config.updateConfirmMsg', { version: info.latestVersion, build: info.latestBuild }),
+            message: isMcVersionChange
+              ? t('config.updateConfirmMajorMsg', {
+                  fromVersion: inst.mcVersion,
+                  version: info.latestVersion,
+                  build: info.latestBuild,
+                })
+              : t('config.updateConfirmMsg', { version: info.latestVersion, build: info.latestBuild }),
             confirmText: t('config.updateConfirmBtn'),
+            danger: isMcVersionChange,
           });
           if (!ok.confirmed) return;
           applyBtn.disabled = true;

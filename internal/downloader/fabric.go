@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 
 	"minecraft-server-manager/internal/model"
@@ -147,6 +148,10 @@ func (s *Service) installFabric(ctx context.Context, req model.CreateServerReque
 	// Fabric Meta API provides a direct executable server launcher JAR without a published digest
 	directURL := fmt.Sprintf("%s/versions/loader/%s/%s/%s/server/jar", fabricMetaURL, url.PathEscape(safeVer), url.PathEscape(safeLoaderVer), url.PathEscape(safeInstVer))
 	if err := s.client.DownloadFileUnverifiedSize(ctx, directURL, destPath, jarName, 0, onProgress); err != nil {
+		return installResult{}, err
+	}
+	if err := verifyFabricLauncherJarVersion(destPath, safeVer); err != nil {
+		_ = os.Remove(destPath)
 		return installResult{}, err
 	}
 

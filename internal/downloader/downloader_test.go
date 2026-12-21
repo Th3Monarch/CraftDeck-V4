@@ -256,3 +256,69 @@ func TestExtractEmbeddedHashFromURL(t *testing.T) {
 		t.Fatalf("expected sha1 from piston-data URL, got %+v", m)
 	}
 }
+
+func TestValidateMCJarsBuildVersion(t *testing.T) {
+	if err := validateMCJarsBuildVersion(mcjarsBuild{VersionID: "1.21.1"}, "1.21.1"); err != nil {
+		t.Fatalf("expected matching version to pass, got %v", err)
+	}
+	if err := validateMCJarsBuildVersion(mcjarsBuild{VersionID: ""}, "1.21.1"); err != nil {
+		t.Fatalf("expected empty VersionID to pass, got %v", err)
+	}
+	if err := validateMCJarsBuildVersion(mcjarsBuild{VersionID: "26.3"}, "1.21.1"); err == nil {
+		t.Fatal("expected mismatched MCJars version 26.3 vs 1.21.1 to fail")
+	}
+}
+
+func TestVerifyFabricLauncherJarVersion(t *testing.T) {
+	dir := t.TempDir()
+
+	writeFakeJar := func(name string, props string, includeProps bool) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		if includeProps {
+			w, err := zw.Create("install.properties")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(props)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			w, err := zw.Create("META-INF/MANIFEST.MF")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = w.Write([]byte("Manifest-Version: 1.0\n"))
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	jar1211 := writeFakeJar("fabric-1.21.1.jar", "# comment\nfabric-loader-version=0.20.1\ngame-version=1.21.1\n", true)
+	if err := verifyFabricLauncherJarVersion(jar1211, "1.21.1"); err != nil {
+		t.Fatalf("expected 1.21.1 jar to pass for 1.21.1, got %v", err)
+	}
+	if err := verifyFabricLauncherJarVersion(jar1211, "26.3"); err == nil {
+		t.Fatal("expected 1.21.1 jar to fail for 26.3")
+	}
+
+	jar263 := writeFakeJar("fabric-26.3.jar", "fabric-loader-version=0.20.1\ngame-version=26.3\n", true)
+	if err := verifyFabricLauncherJarVersion(jar263, "1.21.1"); err == nil {
+		t.Fatal("expected 26.3 jar to fail for 1.21.1")
+	}
+
+	jarNoProps := writeFakeJar("legacy.jar", "", false)
+	if err := verifyFabricLauncherJarVersion(jarNoProps, "1.21.1"); err != nil {
+		t.Fatalf("expected jar without install.properties to pass, got %v", err)
+	}
+}

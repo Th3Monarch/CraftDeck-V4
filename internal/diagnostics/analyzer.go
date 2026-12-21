@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/version"
@@ -49,6 +50,7 @@ func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.Dia
 		issues = append(issues, issue)
 	}
 
+	hasCleanStart := false
 	candidates := make([]diagCandidate, 0, len(lines)+64)
 	for _, l := range lines {
 		if l.Level == "command" {
@@ -57,12 +59,16 @@ func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.Dia
 		if playerChatLineRe.MatchString(l.Text) || strings.Contains(strings.ToLower(l.Text), "async chat thread") {
 			continue
 		}
+		low := strings.ToLower(l.Text)
+		if strings.Contains(low, "done (") && strings.Contains(low, "for help") {
+			hasCleanStart = true
+		}
 		infoOnly := l.Level == "info" || (l.Level == "" && isStructuredInfoLine(l.Text))
 		candidates = append(candidates, diagCandidate{text: l.Text, infoOnlyEULA: infoOnly})
 	}
 
-	// Also inspect the most recent crash report (first 6000 bytes) if present
-	if serverDir != "" {
+	// Also inspect the most recent crash report (first 6000 bytes) if present and not superseded by a clean boot
+	if serverDir != "" && !hasCleanStart {
 		if crashText := readLatestCrashReport(serverDir); crashText != "" {
 			for _, ln := range strings.Split(crashText, "\n") {
 				candidates = append(candidates, diagCandidate{text: ln, infoOnlyEULA: false})
@@ -277,6 +283,43 @@ func Analyze(lines []model.ConsoleLine, mcVersion, serverDir string) []model.Dia
 	return issues
 }
 
+// ReconcileJavaMismatch drops stale java_version_mismatch issues once the server's active Java
+// satisfies the required major version, or switches the prompt to "use existing Java" when a
+// compatible runtime is already installed on disk but not yet assigned to this server.
+func ReconcileJavaMismatch(issues []model.DiagnosticIssue, check model.JavaCheckResult) []model.DiagnosticIssue {
+	out := make([]model.DiagnosticIssue, 0, len(issues))
+	for _, iss := range issues {
+		if iss.ID != "java_version_mismatch" {
+			out = append(out, iss)
+			continue
+		}
+		targetMajor, _ := strconv.Atoi(strings.TrimSpace(iss.ActionValue))
+		if targetMajor > 0 && check.SelectedMajor >= targetMajor {
+			continue
+		}
+		hasCompatible := false
+		for _, inst := range check.Installations {
+			if targetMajor > 0 && inst.MajorVersion >= targetMajor {
+				hasCompatible = true
+				break
+			}
+		}
+		if hasCompatible && targetMajor > 0 {
+			iss.Title = fmt.Sprintf("Este servidor aún no usa Java %d", targetMajor)
+			if check.SelectedMajor > 0 {
+				iss.Explanation = fmt.Sprintf("Java %d ya está instalado en tu equipo, pero este servidor está usando Java %d. Haz clic para asignarle Java %d.", targetMajor, check.SelectedMajor, targetMajor)
+			} else {
+				iss.Explanation = fmt.Sprintf("Java %d ya está instalado en tu equipo. Haz clic para asignarlo a este servidor.", targetMajor)
+			}
+			iss.ActionLabel = fmt.Sprintf("Usar Java %d en este servidor", targetMajor)
+			iss.ActionType = "install_java"
+			iss.ActionValue = strconv.Itoa(targetMajor)
+		}
+		out = append(out, iss)
+	}
+	return out
+}
+
 func snapJavaMajor(v int) int {
 	switch {
 	case v >= 22:
@@ -319,6 +362,14 @@ func readLatestCrashReport(serverDir string) string {
 	}
 	sort.Strings(names)
 	latest := filepath.Join(dir, names[len(names)-1])
+	if crashInfo, err := os.Stat(latest); err == nil {
+		latestLog := filepath.Join(serverDir, "logs", "latest.log")
+		if logInfo, lerr := os.Stat(latestLog); lerr == nil {
+			if logInfo.ModTime().Sub(crashInfo.ModTime()) > 15*time.Second {
+				return ""
+			}
+		}
+	}
 	f, err := os.Open(latest)
 	if err != nil {
 		return ""

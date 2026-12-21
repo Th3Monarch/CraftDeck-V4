@@ -66,7 +66,7 @@ const state = {
   javaList: [] as model.JavaInstallation[],
   media: {} as Record<string, string>,
   settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
-  sysInfo: new model.SystemInfo({ appVersion: '4.1.0', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.1.1', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
   appUpdate: null as model.AppUpdateInfo | null,
   selectedId: null as string | null,
   activeTab: 'console' as ActiveTab,
@@ -100,7 +100,7 @@ function openGlobalSettings(initialTab: 'general' | 'appearance' | 'java' | 'ass
     state.settings,
     state.media,
     state.javaList,
-    state.sysInfo.appVersion || '4.1.0',
+    state.sysInfo.appVersion || '4.1.1',
     (next) => {
       state.settings = next;
       applyAppearance(state.settings, state.media);
@@ -399,12 +399,45 @@ async function handleDiagnosticAction(inst: model.ServerInstance, issue: model.D
       break;
     case 'install_java': {
       const major = Number(issue.actionValue) || 21;
-      showToast(t('console.installingJavaDiag', { major }), 'info', 4000);
       try {
-        await InstallPortableJava(major);
         state.javaList = await DetectJavaInstallations();
+        const exactManaged = state.javaList.find((j) => j.majorVersion === major && j.isManaged);
+        const exactAny = state.javaList.find((j) => j.majorVersion === major);
+        const higherCompat = state.javaList
+          .filter((j) => j.majorVersion > major)
+          .sort((a, b) => a.majorVersion - b.majorVersion)[0];
+        const existing = exactManaged || exactAny || higherCompat;
+
+        let targetJava: model.JavaInstallation;
+        let reusedExisting = false;
+        if (existing) {
+          targetJava = existing;
+          reusedExisting = true;
+        } else {
+          showToast(t('console.installingJavaDiag', { major }), 'info', 4000);
+          targetJava = await InstallPortableJava(major);
+          state.javaList = await DetectJavaInstallations();
+        }
+
+        const updated = await UpdateServerConfig(
+          new model.ServerInstance({
+            ...inst,
+            javaPath: targetJava.path,
+          }),
+        );
+        const idx = state.servers.findIndex((s) => s.id === updated.id);
+        if (idx >= 0) {
+          state.servers[idx] = updated;
+        }
         redrawSidebar();
-        showToast(t('console.installedJavaDiag', { major }), 'success', 5000);
+        state.consoleHandle?.refreshDiagnostics();
+        showToast(
+          reusedExisting
+            ? t('console.assignedJavaDiag', { major: targetJava.majorVersion || major })
+            : t('console.installedJavaDiag', { major: targetJava.majorVersion || major }),
+          'success',
+          5000,
+        );
       } catch (err) {
         showToast(errorMessage(err), 'error', 5000);
       }

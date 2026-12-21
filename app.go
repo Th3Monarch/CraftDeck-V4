@@ -222,7 +222,7 @@ func NewApp() *App {
 					snap.Running = st.Running
 					snap.ExitMessage = st.ExitMessage
 					lines := a.runner.GetConsoleLines(serverID)
-					snap.Diagnostics = diagnostics.Analyze(lines, inst.MCVersion, inst.Dir)
+					snap.Diagnostics = a.analyzeInstanceDiagnostics(inst, lines)
 					snap.RecentErrorLines = assistant.SanitizeConsoleExcerpts(lines, 20)
 				}
 			}
@@ -1041,6 +1041,22 @@ func (a *App) ClearConsole(serverID string) {
 	a.runner.ClearConsole(serverID)
 }
 
+func (a *App) analyzeInstanceDiagnostics(inst model.ServerInstance, lines []model.ConsoleLine) []model.DiagnosticIssue {
+	crashDir := inst.Dir
+	if a.runner.IsRunning(inst.ID) {
+		crashDir = ""
+	}
+	issues := diagnostics.Analyze(lines, inst.MCVersion, crashDir)
+	for _, iss := range issues {
+		if iss.ID == "java_version_mismatch" {
+			jc := java.CheckCompatibility(inst.MCVersion, inst.JavaPath)
+			issues = diagnostics.ReconcileJavaMismatch(issues, jc)
+			break
+		}
+	}
+	return issues
+}
+
 // AnalyzeServerDiagnostics scans console output and crash-reports for actionable issues.
 func (a *App) AnalyzeServerDiagnostics(serverID string) []model.DiagnosticIssue {
 	inst, ok := a.store.Get(serverID)
@@ -1048,7 +1064,7 @@ func (a *App) AnalyzeServerDiagnostics(serverID string) []model.DiagnosticIssue 
 		return []model.DiagnosticIssue{}
 	}
 	lines := a.runner.GetConsoleLines(serverID)
-	return diagnostics.Analyze(lines, inst.MCVersion, inst.Dir)
+	return a.analyzeInstanceDiagnostics(inst, lines)
 }
 
 // ── Modrinth & CurseForge Mods / Plugins ──────────────────

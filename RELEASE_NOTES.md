@@ -1,51 +1,45 @@
-# 🚀 CraftDeck v4.1.0 — Patch Log
+# 🚀 CraftDeck v4.1.1 — Hotfix Patch Log
 
-Actualización mayor de CraftDeck con **Asistente IA integrado (Cloudflare Workers AI · 0 MB RAM) y propuestas de acción 1-clic**, **internacionalización completa en 5 idiomas (`ES`, `EN`, `PT`, `FR`, `DE`)**, **Login con Discord (OAuth2 PKCE) + Rich Presence**, **fix de selección multi-versión de modpacks** y **botones oficiales de redes sociales**.
-
----
-
-## 🤖 Asistente IA Integrado (Cloudflare Workers AI · 0 MB RAM) y Acciones 1-Clic
-
-- **7 modelos gratuitos y rápidos en la nube** (sin descargar gigas, sin consumir RAM de tu PC y sin pedir API key):
-  - `Meta: Llama 4 Scout 17B` *(predeterminado)*
-  - `Meta: Llama 3.3 70B FP8 Fast`
-  - `Mistral: Small 3.1 24B`
-  - `Qwen: Qwen 3.8 27B`
-  - `Google: Gemma 4 26B A4B`
-  - `IBM: Granite 4.0 Micro`
-  - `Meta: Llama 3.1 8B FP8 Fast`
-- **Escritura suave estilo Gemini**: animación fluida a 60 fps (`requestAnimationFrame`), indicador shimmer de carga y soporte completo para `Reducir animaciones`.
-- **Propuestas de acción seguras con confirmación 1-clic**: pídele cosas como *"Crea un servidor 1.20.1 Paper"*, *"dale op a Steve"*, *"haz un backup"* o *"abre el túnel Pinggy"* y CraftDeck muestra una tarjeta de confirmación antes de ejecutar (`create_server`, `server_power`, `update_properties`, `update_server_config`, `manage_player`, `tunnel_control`, `create_backup`, `send_command`).
-- **Respaldo automático 100% offline**: Guía Instantánea integrada cuando no hay conexión o se alcanza el límite diario gratuito (reinicio a las `00:00 UTC`), más soporte opcional para servidores locales **Ollama / LM Studio** en `127.0.0.1`.
-- **Barra de progreso sin parpadeos**: al crear un servidor desde el chat, la barra de descarga se actualiza suavemente en el sitio sin repetir animaciones de entrada.
-- **Limpieza de caché antiguo**: botón en **Ajustes → Asistente IA** para liberar espacio de pruebas locales previas en `tools/ai`.
+Actualización de correcciones enfocada en **precisión de selección/verificación de versiones (Fabric `1.21.1` vs `26.x`)**, **advertencia al cambiar de versión mayor en el actualizador 1-clic** y **eliminación del bucle del aviso de Java incompatible (Java 25+)**.
 
 ---
 
-## 🌍 Soporte Completo en 5 Idiomas (`ES`, `EN`, `PT`, `FR`, `DE`)
+## 🛠️ Selección de Versiones y Verificación de Fabric (`1.21.1` vs `26.x`)
 
-- **Interfaz traducida al 100% (989 claves sincronizadas)** en:
-  - **Español (`es`)**
-  - **English (`en`)**
-  - **Português (`pt`)**
-  - **Français (`fr`)**
-  - **Deutsch (`de`)**
-- **Sincronización en vivo con IA, Java y descargas**: al cambiar de idioma en **Ajustes → General**, el Asistente IA, sus botones rápidos, los mensajes de compatibilidad de Java, el progreso de descarga de `.jar`/modpacks, las propuestas de acción y los avisos de bandeja/cierre se actualizan automáticamente al idioma elegido.
-- **Instalador Windows NSIS multilenguaje**: ahora soporta **Spanish**, **English**, **Portuguese (BR & PT)**, **French** y **German**, y CraftDeck inicia automáticamente en el idioma elegido durante el Setup (o `$LANG` en Linux) en el primer arranque.
-
----
-
-## 🎮 Integración con Discord (OAuth2 PKCE + Rich Presence + Perfil)
-
-- **Panel de Login con Discord (OAuth2 PKCE)**: inicio de sesión seguro en el navegador sin `client_secret` y sin guardar tokens en disco; muestra tu **avatar y nombre real de Discord** en el **Sidebar** y en la pantalla de **Inicio**.
-- **Discord Rich Presence nativo (Windows + Linux)**: conecta por IPC local (Windows Named Pipe y Linux Unix Socket / Flatpak / Snap) para mostrar en tu perfil de Discord el servidor que estás administrando, motor, versión y jugadores en línea, con vista previa en vivo y controles de privacidad (nunca expone IPs ni túneles).
+- **Validación estricta en el backend** (`internal/downloader/mcjars.go`, `fabric.go`):
+  - Ahora se verifica que `chosen.VersionID` coincida con la versión de Minecraft solicitada antes de descargar.
+  - Se inspecciona `game-version` dentro de `install.properties` en el JAR lanzador de Fabric descargado; si detecta una discrepancia, elimina el archivo y hace *fallback* automático al endpoint oficial de `meta.fabricmc.net`.
+- **Asistente de creación más claro y sin condiciones de carrera** (`wizard.ts`):
+  - Nuevo badge persistente **`Seleccionada: <versión>`** en el Paso 2 y alerta amarilla si la versión seleccionada queda oculta por el filtro de búsqueda.
+  - Autoselección segura al escribir una versión exacta (preservando el foco y el cursor) o al pulsar `Enter`.
+  - Protección con contadores de secuencia en `loadVersions()` y `selectVersion()` para que respuestas tardías no sobrescriban tu selección.
+  - Actualización automática del nombre/carpeta sugeridos al cambiar de versión (si aún no personalizaste el nombre).
+  - Nuevo resumen de confirmación en el Paso 3 con **motor, versión de Minecraft y build** exactos antes de instalar.
+- **Advertencia en cambios de versión mayor** (`configTab.ts`):
+  - El actualizador 1-clic ahora muestra una confirmación en estilo de peligro cuando una actualización cambia la versión de Minecraft (p. ej. de `1.21.1` a `26.x`), advirtiendo que los mods o plugins existentes pueden dejar de funcionar hasta actualizarse.
 
 ---
 
-## 📦 Modpacks Multi-Versión y Redes Sociales
+## ☕ Corrección del Aviso Persistente de Java Incompatible (Java 25+)
 
-- **Fix de versiones en Modpacks (Modrinth y CurseForge)**: los modpacks con varias versiones de Minecraft (p. ej. `26.4` y `1.20.1`) ahora incluyen un **selector explícito de versión** con cascada correcta (`loader + mc` → `mc` → `loader` → todas) y re-verificación automática de Java al cambiar de versión.
-- **Botones de comunidad y redes sociales**: barra compacta en el pie del **Sidebar** y sección en **Ajustes → General** con acceso directo a **Discord**, **TikTok**, **Instagram** y **YouTube**.
+- **Asignación automática y sin descargas repetidas** (`main.ts`, `consoleTab.ts`):
+  - El botón del diagnóstico comprueba primero si ya existe una instalación compatible de Java (`>= requerido`) antes de volver a descargarla.
+  - Tras detectar o instalar Java portable, **asigna y guarda automáticamente `javaPath`** en el servidor vía `UpdateServerConfig` y refresca el diagnóstico al instante para ocultar el aviso.
+  - El botón de acción en la tarjeta de diagnóstico ahora se deshabilita mientras se ejecuta para evitar clics duplicados.
+- **Diagnósticos reconciliados y sin falsos positivos antiguos** (`internal/diagnostics/analyzer.go`, `app.go`):
+  - `readLatestCrashReport()` ignora reportes antiguos cuando `logs/latest.log` es más de 15 s más reciente.
+  - `Analyze()` omite crash reports previos cuando la consola actual ya tuvo un arranque limpio (`Done (...)! For help`).
+  - Nueva reconciliación `ReconcileJavaMismatch()` (usada también por el asistente IA): si el servidor ya usa Java compatible, el aviso desaparece; si Java ya está instalado pero no asignado a ese servidor, cambia el botón a **«Usar Java X en este servidor»**.
+- **Configuración → Motor, RAM y Java** (`configTab.ts`):
+  - Al instalar Java portable desde Configuración ahora se reconstruye el selector, se selecciona el nuevo runtime, se guarda en el perfil del servidor y se revalida con la ruta instalada.
+- **Detección más tolerante en Windows** (`internal/java/detector.go`):
+  - Timeout de `ProbeBinary` ampliado de `4s` a `8s` para evitar que Windows Defender descarte un `java.exe` portable recién extraído.
+
+---
+
+## 🌍 Internacionalización (`ES`, `EN`, `PT`, `FR`, `DE`)
+
+- **994 claves y placeholders sincronizados** en los 5 idiomas (`es`, `en`, `pt`, `fr`, `de`) incluyendo los nuevos avisos del wizard, del actualizador y de asignación de Java.
 
 ---
 
@@ -59,30 +53,23 @@ Actualización mayor de CraftDeck con **Asistente IA integrado (Cloudflare Worke
 ## ⬇️ Descarga y Verificación
 
 ### Windows
-1. **Recomendado:** descarga e instala **`CraftDeck-Setup-v4.1.0.exe`** (o **`CraftDeck-Portable-v4.1.0.exe`** si prefieres no instalar) desde los *Assets* de esta Release.
+1. **Recomendado:** descarga e instala **`CraftDeck-Setup-v4.1.1.exe`** (o **`CraftDeck-Portable-v4.1.1.exe`** si prefieres no instalar) desde los *Assets* de esta Release.
 2. Verifica su integridad opcionalmente con **`SHA256SUMS.txt`**:
    ```powershell
-   Get-FileHash ".\CraftDeck-Setup-v4.1.0.exe" -Algorithm SHA256
+   Get-FileHash ".\CraftDeck-Setup-v4.1.1.exe" -Algorithm SHA256
    ```
 
 ### Linux (x86_64 · Beta)
 1. **AppImage (universal):**
    ```bash
-   chmod +x CraftDeck-v4.1.0-linux-x86_64.AppImage
-   ./CraftDeck-v4.1.0-linux-x86_64.AppImage
+   chmod +x CraftDeck-v4.1.1-linux-x86_64.AppImage
+   ./CraftDeck-v4.1.1-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`):**
    ```bash
-   sudo apt install ./CraftDeck-v4.1.0-linux-amd64.deb
+   sudo apt install ./CraftDeck-v4.1.1-linux-amd64.deb
    ```
 3. Verifica la integridad con **`SHA256SUMS.txt`**:
    ```bash
    sha256sum -c SHA256SUMS.txt --ignore-missing
    ```
-
-### Enlaces Oficiales
-- Web oficial: **https://craftdeck-minecraft.vercel.app/**
-- Discord: **https://dsc.gg/craftdeckv4**
-- TikTok: **https://www.tiktok.com/@craftdeck.v4**
-- Instagram: **https://www.instagram.com/craftdeckv4/**
-- YouTube: **https://www.youtube.com/@craftdeckv4**
