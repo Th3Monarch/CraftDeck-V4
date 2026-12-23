@@ -30,7 +30,7 @@ var (
 	cmdDeopRe         = regexp.MustCompile(`(?i)\b(?:quitar?\s+op\s+a|deop)\s+([a-zA-Z0-9_]{2,16})\b`)
 	cmdWhitelistAddRe = regexp.MustCompile(`(?i)\b(?:anad(?:e|ir)|agreg(?:a|ar)|add|whitelist)\s+(?:a\s+)?([a-zA-Z0-9_]{2,16})\b`)
 	cmdWinPathRe      = regexp.MustCompile(`(?i)([a-z]:\\[^\r\n"'<>|*?]*)`)
-	cmdUnixPathRe     = regexp.MustCompile(`(~/[^\r\n"']+)`)
+	cmdUnixPathRe     = regexp.MustCompile(`(?:^|[\s"'])(~/[^\r\n"']+|/[A-Za-z0-9._-]+(?:/[^\r\n"']*)*)`)
 	cmdPortRe         = regexp.MustCompile(`(?i)\b(?:puerto|port|porta)\s+(?:a\s+|to\s+|para\s+|auf\s+)?(\d{4,5})\b`)
 	cmdMaxPlayersRe   = regexp.MustCompile(`(?i)\b(?:max[- ]?players|maximo\s+de\s+jugadores|jugadores\s+maximos|limite\s+de\s+jugadores)\s*(?:a|to|=|:|en)?\s*(\d{1,4})\b`)
 	cmdViewDistRe     = regexp.MustCompile(`(?i)\b(?:view[- ]?distance|distancia\s+de\s+visi[oó]n|chunks?\s+de\s+visi[oó]n)\s*(?:a|to|=|:|en)?\s*(\d{1,2})\b`)
