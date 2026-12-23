@@ -10,9 +10,9 @@ import (
 	"runtime"
 	"strings"
 
-	"minecraft-server-manager/internal/media"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/serverfiles"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/media"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/serverfiles"
 )
 
 func validateLevelName(raw string) (string, error) {

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/safenet"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safenet"
 )
 
 var (

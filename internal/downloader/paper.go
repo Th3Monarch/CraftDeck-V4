@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"strings"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/safenet"
-	"minecraft-server-manager/internal/version"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safenet"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/version"
 )
 
 // PaperMC Fill v3 API (v2 was sunset on July 1, 2026)

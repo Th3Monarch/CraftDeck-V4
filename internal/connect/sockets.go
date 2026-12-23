@@ -13,7 +13,7 @@ import (
 	psnet "github.com/shirou/gopsutil/v4/net"
 	"github.com/shirou/gopsutil/v4/process"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 // SocketRecord represents a normalized OS socket entry for unit testing and PID ownership verification.

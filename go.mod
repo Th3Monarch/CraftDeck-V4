@@ -1,4 +1,4 @@
-module minecraft-server-manager
+module github.com/Th3Monarch/CraftDeck-V4/v4
 
 go 1.26.0
 

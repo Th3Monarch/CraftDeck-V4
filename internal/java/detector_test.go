@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -160,5 +161,36 @@ func TestExtractTarGzSafeValidAndBlocksTarSlip(t *testing.T) {
 	})
 	if err := extractTarGzSafe(symPath, filepath.Join(dir, "out-sym")); err == nil {
 		t.Fatal("expected escaping symlink in tar.gz to be blocked")
+	}
+}
+
+func TestDetectAllInIgnoresGlobalCraftDeckHome(t *testing.T) {
+	javaPath, err := exec.LookPath("java")
+	if err != nil {
+		t.Skip("no system java on PATH")
+	}
+	raw, err := os.ReadFile(javaPath)
+	if err != nil || len(raw) == 0 {
+		t.Skip("could not read system java binary")
+	}
+
+	globalHome := t.TempDir()
+	t.Setenv("CRAFTDECK_HOME", globalHome)
+	fakeGlobalDir := filepath.Join(globalHome, "runtimes", "temurin-global", "bin")
+	if err := os.MkdirAll(fakeGlobalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeGlobalExe := filepath.Join(fakeGlobalDir, filepath.Base(javaPath))
+	if err := os.WriteFile(fakeGlobalExe, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	isolatedRuntimes := filepath.Join(t.TempDir(), "runtimes")
+	found := DetectAllIn(isolatedRuntimes)
+	globalPrefix := strings.ToLower(filepath.Join(globalHome, "runtimes"))
+	for _, j := range found {
+		if strings.HasPrefix(strings.ToLower(j.Path), globalPrefix) {
+			t.Fatalf("DetectAllIn leaked runtime from CRAFTDECK_HOME: %s", j.Path)
+		}
 	}
 }

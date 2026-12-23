@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -17,9 +18,9 @@ import (
 
 	"github.com/shirou/gopsutil/v4/process"
 
-	"minecraft-server-manager/internal/java"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/safefs"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/java"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safefs"
 )
 
 // EULARequiredPrefix marks errors returned when a server cannot start because eula.txt is not accepted.
@@ -99,14 +100,57 @@ type runningServer struct {
 	console     *ConsoleBuffer
 	exitMessage string
 	doneCh      chan struct{}
+	leaseLock   *safefs.FileLock
+	leasePath   string
 }
 
 // Manager supervises multiple Minecraft server processes concurrently.
 type Manager struct {
 	mu           sync.RWMutex
 	servers      map[string]*runningServer
+	starting     map[string]bool
 	cb           EventCallbacks
 	windowHidden atomic.Bool
+	leaseDir     string
+	runtimesDir  string
+	ownerApp     string
+	inspector    ProcessInspector
+}
+
+// SetRuntimesDir isolates managed Java runtime discovery during server launch
+// so Options.DataDir controls the runtime directory instead of global CRAFTDECK_HOME.
+func (m *Manager) SetRuntimesDir(dir string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.runtimesDir = strings.TrimSpace(dir)
+}
+
+// RuntimesDir returns the configured managed Java runtimes directory (empty means global default).
+func (m *Manager) RuntimesDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.runtimesDir
+}
+
+// SetLeaseConfig enables cross-process exclusive ServerLease locks and metadata files.
+func (m *Manager) SetLeaseConfig(leaseDir, ownerApp string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.leaseDir = strings.TrimSpace(leaseDir)
+	if strings.TrimSpace(ownerApp) != "" {
+		m.ownerApp = strings.TrimSpace(ownerApp)
+	}
+}
+
+// SetProcessInspector overrides OS process inspection (primarily for unit tests).
+func (m *Manager) SetProcessInspector(insp ProcessInspector) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if insp == nil {
+		m.inspector = gopsutilInspector{}
+		return
+	}
+	m.inspector = insp
 }
 
 // SetWindowHidden throttles background telemetry polling when minimized to System Tray to save CPU & battery.
@@ -131,8 +175,11 @@ func (m *Manager) Forget(serverID string) {
 // NewManager creates a multi-instance process manager.
 func NewManager(cb EventCallbacks) *Manager {
 	return &Manager{
-		servers: make(map[string]*runningServer),
-		cb:      cb,
+		servers:   make(map[string]*runningServer),
+		starting:  make(map[string]bool),
+		cb:        cb,
+		ownerApp:  "core",
+		inspector: gopsutilInspector{},
 	}
 }
 
@@ -297,43 +344,92 @@ func (m *Manager) Start(inst model.ServerInstance) error {
 // StartWithExtraArgs launches a Minecraft server instance with optional extra JVM flags (e.g. Geyser properties).
 func (m *Manager) StartWithExtraArgs(inst model.ServerInstance, extraArgs []string) error {
 	m.mu.Lock()
+	if m.starting == nil {
+		m.starting = make(map[string]bool)
+	}
+	if m.starting[inst.ID] {
+		m.mu.Unlock()
+		return ErrAlreadyRunning
+	}
 	if existing, ok := m.servers[inst.ID]; ok {
 		existing.mu.RLock()
 		isRunning := existing.running
 		existing.mu.RUnlock()
 		if isRunning {
 			m.mu.Unlock()
-			return errors.New("el servidor ya está en ejecución")
+			return ErrAlreadyRunning
+		}
+	}
+	m.starting[inst.ID] = true
+	leaseDir := m.leaseDir
+	runtimesDir := m.runtimesDir
+	ownerApp := m.ownerApp
+	insp := m.inspector
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.starting, inst.ID)
+		m.mu.Unlock()
+	}()
+
+	var (
+		acquiredLock *safefs.FileLock
+		leasePath    string
+		canonDir     = canonicalServerDir(inst.Dir)
+	)
+	if leaseDir != "" && canonDir != "" {
+		fl, lerr := safefs.TryAcquireFileLock(dirLockPath(leaseDir, canonDir))
+		if lerr != nil {
+			if errors.Is(lerr, safefs.ErrLockBusy) {
+				return fmt.Errorf("%w: administrado por otra instancia de CraftDeck", ErrAlreadyRunning)
+			}
+			return fmt.Errorf("no se pudo adquirir bloqueo del servidor: %w", lerr)
+		}
+		acquiredLock = fl
+		if existingPath, existingLease, ok := findMatchingLease(leaseDir, inst.ID, canonDir); ok {
+			if snap, alive := insp.Inspect(existingLease.JavaPID); alive &&
+				VerifyProcessIdentity(snap, existingLease.JavaCreateTimeMs, existingLease.JavaExe, existingLease.CmdlineHash) {
+				_ = acquiredLock.Unlock()
+				return fmt.Errorf("%w: proceso Java activo (PID %d)", ErrAlreadyRunning, existingLease.JavaPID)
+			}
+			_ = os.Remove(existingPath)
+		}
+		leasePath = leaseFilePath(leaseDir, inst.ID)
+	}
+	unlockOnErr := func() {
+		if acquiredLock != nil {
+			_ = acquiredLock.Unlock()
+			acquiredLock = nil
 		}
 	}
 
 	if _, err := os.Stat(inst.Dir); err != nil {
-		m.mu.Unlock()
+		unlockOnErr()
 		return errors.New("la carpeta del servidor no existe")
 	}
 
 	// Require explicit EULA acceptance (never silently overwrite eula.txt to eula=true).
 	eulaOK, eulaErr := IsEULAAccepted(inst.Dir)
 	if eulaErr != nil {
-		m.mu.Unlock()
+		unlockOnErr()
 		return fmt.Errorf("error verificando eula.txt: %w", eulaErr)
 	}
 	if !eulaOK {
-		m.mu.Unlock()
+		unlockOnErr()
 		return ErrEULANotAccepted
 	}
 
 	// Validate launch mode, jar/args file containment (no symlinks), and custom JVM args before exec.
 	validatedInst, lerr := ValidateLaunchInstance(inst)
 	if lerr != nil {
-		m.mu.Unlock()
+		unlockOnErr()
 		return fmt.Errorf("configuración de lanzamiento inválida: %w", lerr)
 	}
 	inst = validatedInst
 
-	javaCheck := java.CheckCompatibility(inst.MCVersion, inst.JavaPath)
+	javaCheck := checkJavaForLaunch(inst.MCVersion, inst.JavaPath, runtimesDir)
 	if javaCheck.SelectedPath == "" {
-		m.mu.Unlock()
+		unlockOnErr()
 		return errors.New("no se encontró Java instalado en el sistema")
 	}
 
@@ -345,22 +441,54 @@ func (m *Manager) StartWithExtraArgs(inst model.ServerInstance, extraArgs []stri
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		m.mu.Unlock()
+		unlockOnErr()
 		return err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		m.mu.Unlock()
+		unlockOnErr()
 		return err
 	}
 	cmd.Stderr = cmd.Stdout
 
 	if err := cmd.Start(); err != nil {
-		m.mu.Unlock()
+		unlockOnErr()
 		return fmt.Errorf("error al iniciar Java: %w", err)
 	}
 
 	proc, _ := process.NewProcess(int32(cmd.Process.Pid))
+	startedAt := time.Now()
+	if leasePath != "" {
+		javaPID := int32(cmd.Process.Pid)
+		javaSnap, _ := insp.Inspect(javaPID)
+		ownerSnap, _ := insp.Inspect(int32(os.Getpid()))
+		createMs := javaSnap.CreateTimeMs
+		if createMs <= 0 {
+			createMs = startedAt.UnixMilli()
+		}
+		exe := javaSnap.Exe
+		if exe == "" {
+			exe = javaCheck.SelectedPath
+		}
+		cmdHash := ""
+		if javaSnap.Cmdline != "" {
+			cmdHash = sha256Hex(javaSnap.Cmdline)
+		}
+		_ = writeLeaseAtomic(leasePath, ServerLease{
+			SchemaVersion:     LeaseSchemaVersion,
+			ServerID:          inst.ID,
+			CanonicalDir:      canonDir,
+			OwnerApp:          ownerApp,
+			OwnerPID:          int32(os.Getpid()),
+			OwnerCreateTimeMs: ownerSnap.CreateTimeMs,
+			JavaPID:           javaPID,
+			JavaCreateTimeMs:  createMs,
+			JavaExe:           exe,
+			CmdlineHash:       cmdHash,
+			StartedAt:         startedAt.UTC().Format(time.RFC3339),
+			LogFile:           filepath.Join(inst.Dir, "logs", "latest.log"),
+		})
+	}
 
 	rs := &runningServer{
 		instance:  inst,
@@ -368,11 +496,14 @@ func (m *Manager) StartWithExtraArgs(inst model.ServerInstance, extraArgs []stri
 		stdin:     stdin,
 		proc:      proc,
 		running:   true,
-		startedAt: time.Now(),
+		startedAt: startedAt,
 		players:   make(map[string]bool),
 		console:   NewConsoleBuffer(5000),
 		doneCh:    make(chan struct{}),
+		leaseLock: acquiredLock,
+		leasePath: leasePath,
 	}
+	m.mu.Lock()
 	m.servers[inst.ID] = rs
 	m.mu.Unlock()
 
@@ -437,7 +568,16 @@ func (m *Manager) readLoop(rs *runningServer, r io.Reader) {
 		rs.exitMessage = "Servidor detenido correctamente"
 	}
 	exitMsg := rs.exitMessage
+	leasePath := rs.leasePath
+	leaseLock := rs.leaseLock
+	rs.leaseLock = nil
 	rs.mu.Unlock()
+	if leasePath != "" {
+		_ = os.Remove(leasePath)
+	}
+	if leaseLock != nil {
+		_ = leaseLock.Unlock()
+	}
 	close(rs.doneCh)
 
 	endLine := rs.console.Append(exitMsg, "info")
@@ -477,8 +617,23 @@ func (m *Manager) metricsLoop(rs *runningServer) {
 	}
 }
 
+func checkJavaForLaunch(mcVersion, preferredPath, runtimesDir string) model.JavaCheckResult {
+	if runtimesDir != "" {
+		return java.CheckCompatibilityIn(mcVersion, preferredPath, runtimesDir)
+	}
+	return java.CheckCompatibility(mcVersion, preferredPath)
+}
+
 // Stop requests a graceful shutdown ("stop" command) with a 30s timeout, or kills immediately if force is true.
 func (m *Manager) Stop(serverID string, force bool) error {
+	return m.StopContext(context.Background(), serverID, force)
+}
+
+// StopContext requests a graceful shutdown respecting ctx cancellation/deadlines.
+func (m *Manager) StopContext(ctx context.Context, serverID string, force bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	rs, ok := m.getRunning(serverID)
 	if !ok {
 		return errors.New("el servidor no está en ejecución")
@@ -501,21 +656,33 @@ func (m *Manager) Stop(serverID string, force bool) error {
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		<-doneCh
-		return nil
+		select {
+		case <-doneCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	_ = m.SendCommand(serverID, "stop")
 
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-doneCh:
 		return nil
-	case <-time.After(30 * time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		<-doneCh
-		return nil
+		select {
+		case <-doneCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -537,6 +704,14 @@ func (m *Manager) RestartWithExtraArgs(inst model.ServerInstance, extraArgs []st
 
 // StopAll gracefully stops every running server (called on application exit).
 func (m *Manager) StopAll() {
+	_ = m.StopAllContext(context.Background())
+}
+
+// StopAllContext gracefully stops every running server while respecting ctx cancellation/deadlines.
+func (m *Manager) StopAllContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.servers))
 	for id, rs := range m.servers {
@@ -547,16 +722,30 @@ func (m *Manager) StopAll() {
 		rs.mu.RUnlock()
 	}
 	m.mu.RUnlock()
+	if len(ids) == 0 {
+		return ctx.Err()
+	}
 
+	done := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		wg.Add(1)
 		go func(sid string) {
 			defer wg.Done()
-			_ = m.Stop(sid, false)
+			_ = m.StopContext(ctx, sid, false)
 		}(id)
 	}
-	wg.Wait()
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // SendCommand writes a single-line command to a running server's stdin.
@@ -617,17 +806,99 @@ func (m *Manager) IsRunning(serverID string) bool {
 
 // GetStatus returns current live metrics and status for a server.
 func (m *Manager) GetStatus(serverID string, allocMB int) model.ServerStatus {
-	rs, ok := m.getRunning(serverID)
-	if !ok {
-		return model.ServerStatus{
+	return m.ObserveStatus(serverID, "", allocMB).ServerStatus
+}
+
+// ObserveStatus reports live status plus cross-process ownership using ServerLease
+// and multi-factor OS process verification (never PID alone).
+func (m *Manager) ObserveStatus(serverID, serverDir string, allocMB int) ObservedStatus {
+	if rs, ok := m.getRunning(serverID); ok {
+		st := m.buildStatus(rs)
+		if st.Running {
+			m.mu.RLock()
+			owner := m.ownerApp
+			m.mu.RUnlock()
+			return ObservedStatus{
+				ServerStatus: st,
+				Ownership:    OwnerManaged,
+				OwnerApp:     owner,
+			}
+		}
+		return ObservedStatus{
+			ServerStatus: st,
+			Ownership:    OwnerStopped,
+		}
+	}
+
+	m.mu.RLock()
+	leaseDir := m.leaseDir
+	insp := m.inspector
+	m.mu.RUnlock()
+
+	if leaseDir != "" {
+		canonDir := canonicalServerDir(serverDir)
+		if lp, lease, ok := findMatchingLease(leaseDir, serverID, canonDir); ok {
+			lockDir := lease.CanonicalDir
+			if lockDir == "" {
+				lockDir = canonDir
+			}
+			snap, alive := insp.Inspect(lease.JavaPID)
+			if alive && VerifyProcessIdentity(snap, lease.JavaCreateTimeMs, lease.JavaExe, lease.CmdlineHash) {
+				ownership := OwnerOrphaned
+				if lockDir != "" {
+					if fl, lerr := safefs.TryAcquireFileLock(dirLockPath(leaseDir, lockDir)); errors.Is(lerr, safefs.ErrLockBusy) {
+						ownership = OwnerExternal
+					} else if fl != nil {
+						_ = fl.Unlock()
+					}
+				}
+				uptime := int64(0)
+				uptimeDisp := "-"
+				if started, perr := time.Parse(time.RFC3339, lease.StartedAt); perr == nil {
+					uptime = int64(time.Since(started).Seconds())
+					if uptime < 0 {
+						uptime = 0
+					}
+					uptimeDisp = formatUptime(uptime)
+				}
+				return ObservedStatus{
+					ServerStatus: model.ServerStatus{
+						ServerID:      serverID,
+						Running:       true,
+						PID:           lease.JavaPID,
+						UptimeSec:     uptime,
+						UptimeDisplay: uptimeDisp,
+						CPUPercent:    snap.CPUPercent,
+						MemoryUsedMB:  float64(snap.MemoryRSSBytes) / (1024 * 1024),
+						MemoryAllocMB: allocMB,
+						Players:       []string{},
+					},
+					Ownership: ownership,
+					OwnerApp:  lease.OwnerApp,
+				}
+			}
+			// Stale lease: remove only if no live controller holds the directory lock.
+			if lockDir != "" {
+				if fl, lerr := safefs.TryAcquireFileLock(dirLockPath(leaseDir, lockDir)); lerr == nil {
+					_ = os.Remove(lp)
+					_ = fl.Unlock()
+				}
+			} else {
+				_ = os.Remove(lp)
+			}
+		}
+	}
+
+	return ObservedStatus{
+		ServerStatus: model.ServerStatus{
 			ServerID:      serverID,
 			Running:       false,
 			UptimeDisplay: "-",
 			MemoryAllocMB: allocMB,
 			Players:       []string{},
-		}
+		},
+		Ownership: OwnerStopped,
 	}
-	return m.buildStatus(rs)
 }
 
 // GetConsoleLines returns buffered console lines for a server.

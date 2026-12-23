@@ -27,31 +27,34 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
-	"minecraft-server-manager/internal/account"
-	"minecraft-server-manager/internal/assistant"
-	"minecraft-server-manager/internal/connect"
-	"minecraft-server-manager/internal/craftdeckpkg"
-	"minecraft-server-manager/internal/curseforge"
-	"minecraft-server-manager/internal/discord"
-	"minecraft-server-manager/internal/downloader"
-	"minecraft-server-manager/internal/gdrive"
-	"minecraft-server-manager/internal/java"
-	"minecraft-server-manager/internal/media"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/modpacks"
-	"minecraft-server-manager/internal/modrinth"
-	"minecraft-server-manager/internal/network"
-	"minecraft-server-manager/internal/runner"
-	"minecraft-server-manager/internal/scheduler"
-	"minecraft-server-manager/internal/serverfiles"
-	"minecraft-server-manager/internal/store"
-	"minecraft-server-manager/internal/tray"
-	"minecraft-server-manager/internal/updater"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/account"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/assistant"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/buildinfo"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/connect"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/core"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/craftdeckpkg"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/curseforge"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/discord"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/downloader"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/gdrive"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/java"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/media"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/modpacks"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/modrinth"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/network"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/runner"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/scheduler"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/serverfiles"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/store"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/tray"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/updater"
 )
 
 // App is the Wails-bound backend facade exposed to the TypeScript frontend.
 type App struct {
 	ctx        context.Context
+	engine     *core.Engine
 	store      *store.Store
 	settings   *store.SettingsStore
 	media      *media.Store
@@ -106,42 +109,81 @@ func (a *App) beginOp(key, busyMsg string) (func(), error) {
 
 // NewApp constructs the application backend.
 func NewApp() *App {
-	storePath, err := store.DefaultStorePath()
-	if err != nil {
-		storePath = "instances.json"
-	}
-	st, err := store.New(storePath)
-	if err != nil {
-		st, _ = store.New(storePath + ".recovered")
+	a := &App{
+		pendingPkgPath: craftdeckpkg.FindPackageArg(os.Args[1:]),
 	}
 
-	settingsPath, err := store.DefaultSettingsPath()
-	if err != nil {
-		settingsPath = "settings.json"
+	runnerCB := runner.EventCallbacks{
+		OnConsole: func(ev model.ConsoleEvent) {
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "server:console", ev)
+			}
+		},
+		OnStatus: func(st model.ServerStatus) {
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "server:status", st)
+			}
+			if a.network != nil {
+				a.network.RefreshServerListening()
+			}
+			if a.discord != nil {
+				a.discord.SyncActivity()
+			}
+		},
+		OnExit: func(serverID string, intentional bool, exitErr error) {
+			if a.connect != nil {
+				a.connect.OnServerExited(serverID)
+			}
+			if a.scheduler != nil {
+				a.scheduler.OnServerExited(serverID, intentional, exitErr)
+			}
+		},
 	}
-	settingsStore := store.NewSettingsStore(settingsPath)
-	defaultProfileID := settingsStore.EnsureProfilesReady()
-	_ = st.AssignOrphanServers(defaultProfileID)
+
+	eng, err := core.New(context.Background(), core.Config{
+		OwnerApp:        "desktop",
+		ReadOnly:        false,
+		RunnerCallbacks: runnerCB,
+	})
+	if err == nil {
+		a.engine = eng
+		a.store = eng.Store()
+		a.settings = eng.Settings()
+		a.runner = eng.Runner()
+	} else {
+		storePath, serr := store.DefaultStorePath()
+		if serr != nil {
+			storePath = "instances.json"
+		}
+		st, lerr := store.New(storePath)
+		if lerr != nil {
+			st, _ = store.New(storePath + ".recovered")
+		}
+		settingsPath, serr := store.DefaultSettingsPath()
+		if serr != nil {
+			settingsPath = "settings.json"
+		}
+		a.store = st
+		a.settings = store.NewSettingsStore(settingsPath)
+		a.runner = runner.NewManager(runnerCB)
+	}
+
+	defaultProfileID := a.settings.EnsureProfilesReady()
+	_ = a.store.AssignOrphanServers(defaultProfileID)
 
 	mediaDir, err := media.DefaultMediaDir()
 	if err != nil {
 		mediaDir = "media"
 	}
-	mediaStore := media.NewStore(mediaDir)
+	a.media = media.NewStore(mediaDir)
 
-	cfSvc := curseforge.NewService(func() string { return settingsStore.Get().CurseForgeAPIKey })
+	cfSvc := curseforge.NewService(func() string { return a.settings.Get().CurseForgeAPIKey })
 	mrSvc := modrinth.NewService()
 	dlSvc := downloader.NewService()
-	a := &App{
-		store:          st,
-		settings:       settingsStore,
-		media:          mediaStore,
-		downloader:     dlSvc,
-		modrinth:       mrSvc,
-		curseforge:     cfSvc,
-		modpacks:       modpacks.NewService(mrSvc, cfSvc, dlSvc),
-		pendingPkgPath: craftdeckpkg.FindPackageArg(os.Args[1:]),
-	}
+	a.downloader = dlSvc
+	a.modrinth = mrSvc
+	a.curseforge = cfSvc
+	a.modpacks = modpacks.NewService(mrSvc, cfSvc, dlSvc)
 
 	a.network = network.NewManager(func(ts model.TunnelStatus) {
 		if a.ctx != nil {
@@ -181,29 +223,6 @@ func NewApp() *App {
 		},
 	})
 
-	a.runner = runner.NewManager(runner.EventCallbacks{
-		OnConsole: func(ev model.ConsoleEvent) {
-			if a.ctx != nil {
-				wailsRuntime.EventsEmit(a.ctx, "server:console", ev)
-			}
-		},
-		OnStatus: func(st model.ServerStatus) {
-			if a.ctx != nil {
-				wailsRuntime.EventsEmit(a.ctx, "server:status", st)
-			}
-			a.network.RefreshServerListening()
-			if a.discord != nil {
-				a.discord.SyncActivity()
-			}
-		},
-		OnExit: func(serverID string, intentional bool, exitErr error) {
-			if a.connect != nil {
-				a.connect.OnServerExited(serverID)
-			}
-			a.scheduler.OnServerExited(serverID, intentional, exitErr)
-		},
-	})
-
 	a.assistant = assistant.NewService(assistant.Hooks{
 		GetSettings:  a.settings.Get,
 		SaveSettings: a.settings.Save,
@@ -222,7 +241,7 @@ func NewApp() *App {
 				snap.AvailRAMMB = int(vm.Available / (1024 * 1024))
 			}
 			seenMajors := make(map[int]bool)
-			for _, j := range java.DetectAll() {
+			for _, j := range a.DetectJavaInstallations() {
 				if j.MajorVersion > 0 && !seenMajors[j.MajorVersion] {
 					seenMajors[j.MajorVersion] = true
 					snap.JavaMajors = append(snap.JavaMajors, j.MajorVersion)
@@ -504,7 +523,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	return false
 }
 
-func (a *App) shutdown(_ context.Context) {
+func (a *App) shutdown(ctx context.Context) {
 	a.CancelInstall()
 	a.CancelPackageOp()
 	if a.assistant != nil {
@@ -524,7 +543,11 @@ func (a *App) shutdown(_ context.Context) {
 		a.connect.Shutdown()
 	}
 	a.network.Shutdown()
-	a.runner.StopAll()
+	if a.engine != nil {
+		_ = a.engine.Close(ctx)
+	} else {
+		a.runner.StopAll()
+	}
 	if a.trayCtrl != nil {
 		a.trayCtrl.Stop()
 	}
@@ -968,6 +991,12 @@ func (a *App) OpenExternalURL(rawURL string) error {
 
 // GetSystemInfo returns host memory limits, app version, and default base folder.
 func (a *App) GetSystemInfo() model.SystemInfo {
+	if a.engine != nil {
+		info := a.engine.SystemInfo()
+		info.TraySupported = a.trayCtrl != nil && a.trayCtrl.IsSupported()
+		info.ConnectLabEnabled = a.isConnectEnabled()
+		return info
+	}
 	totalMB := 8192
 	if vm, err := mem.VirtualMemory(); err == nil && vm.Total > 0 {
 		totalMB = int(vm.Total / (1024 * 1024))
@@ -986,10 +1015,10 @@ func (a *App) GetSystemInfo() model.SystemInfo {
 	home, _ := os.UserHomeDir()
 	baseDir := filepath.Join(home, "MinecraftServers")
 	return model.SystemInfo{
-		AppVersion:       updater.AppVersion,
-		TotalRAMMB:       totalMB,
-		RecommendedMaxMB: recMax,
-		DefaultBaseDir:   baseDir,
+		AppVersion:        buildinfo.Version,
+		TotalRAMMB:        totalMB,
+		RecommendedMaxMB:  recMax,
+		DefaultBaseDir:    baseDir,
 		Platform:          goruntime.GOOS,
 		TraySupported:     a.trayCtrl != nil && a.trayCtrl.IsSupported(),
 		ConnectLabEnabled: a.isConnectEnabled(),
@@ -1047,11 +1076,17 @@ func (a *App) OpenServerFolder(serverID string) error {
 
 // DetectJavaInstallations lists all local Java binaries detected on the machine (including CraftDeck portable JREs).
 func (a *App) DetectJavaInstallations() []model.JavaInstallation {
+	if a.engine != nil {
+		return a.engine.DetectJava()
+	}
 	return java.DetectAll()
 }
 
 // CheckJavaForVersion checks whether the selected or best local Java meets a Minecraft version's requirement.
 func (a *App) CheckJavaForVersion(mcVersion, preferredPath string) model.JavaCheckResult {
+	if a.engine != nil {
+		return a.engine.CheckJavaCompatibility(mcVersion, preferredPath)
+	}
 	return java.CheckCompatibility(mcVersion, preferredPath)
 }
 

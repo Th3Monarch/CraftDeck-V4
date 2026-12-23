@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"minecraft-server-manager/internal/connect"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/connect"
 )
 
 func main() {

@@ -19,9 +19,9 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/paths"
-	"minecraft-server-manager/internal/safenet"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/paths"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safenet"
 )
 
 const (

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,32 +12,51 @@ import (
 	"strings"
 	"testing"
 
-	"minecraft-server-manager/internal/connect"
-	"minecraft-server-manager/internal/media"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/runner"
-	"minecraft-server-manager/internal/store"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/connect"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/core"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/media"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/runner"
 )
 
 func newTestApp(t *testing.T) (*App, string) {
 	t.Helper()
 	cfgDir := t.TempDir()
-	st, err := store.New(filepath.Join(cfgDir, "instances.json"))
+	eng, err := core.New(context.Background(), core.Config{
+		DataDir:    cfgDir,
+		ServersDir: t.TempDir(),
+		OwnerApp:   "desktop",
+	})
 	if err != nil {
-		t.Fatalf("store.New: %v", err)
+		t.Fatalf("core.New: %v", err)
 	}
-	ss := store.NewSettingsStore(filepath.Join(cfgDir, "settings.json"))
 	ms := media.NewStore(filepath.Join(cfgDir, "media"))
-	rm := runner.NewManager(runner.EventCallbacks{})
 	cs := connect.NewService(connect.Hooks{})
 	return &App{
-		store:     st,
-		settings:  ss,
+		engine:    eng,
+		store:     eng.Store(),
+		settings:  eng.Settings(),
 		media:     ms,
-		runner:    rm,
+		runner:    eng.Runner(),
 		connect:   cs,
 		activeOps: make(map[string]bool),
 	}, cfgDir
+}
+
+func TestDesktopUsesSingleCoreEngineInstance(t *testing.T) {
+	a, _ := newTestApp(t)
+	if a.engine == nil {
+		t.Fatal("expected non-nil Core Engine")
+	}
+	if a.store != a.engine.Store() {
+		t.Fatal("Desktop store does not match Engine.Store()")
+	}
+	if a.settings != a.engine.Settings() {
+		t.Fatal("Desktop settings does not match Engine.Settings()")
+	}
+	if a.runner != a.engine.Runner() {
+		t.Fatal("Desktop runner does not match Engine.Runner()")
+	}
 }
 
 func TestConnectBackendGating(t *testing.T) {
@@ -211,5 +231,54 @@ func TestUpdateServerConfigRejectsUnsafeCustomArgs(t *testing.T) {
 	}
 	if updated.CustomArgs != "-Xmx4G -XX:+UseG1GC" {
 		t.Fatalf("unexpected CustomArgs: %q", updated.CustomArgs)
+	}
+}
+
+func TestAnalyzeServerDiagnosticsContract(t *testing.T) {
+	a, _ := newTestApp(t)
+	if got := a.AnalyzeServerDiagnostics("does-not-exist"); len(got) != 0 {
+		t.Fatalf("expected empty diagnostics for missing server, got %+v", got)
+	}
+
+	srvDir := t.TempDir()
+	crashDir := filepath.Join(srvDir, "crash-reports")
+	if err := os.MkdirAll(crashDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(crashDir, "crash-2026-01-01_00.00.00-server.txt"), []byte("failed to bind to port 25565\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := a.store.Add(model.ServerInstance{
+		Name:      "DiagSrv",
+		Dir:       srvDir,
+		Type:      model.TypePaperMC,
+		MCVersion: "1.21.4",
+		Port:      25565,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	issues := a.AnalyzeServerDiagnostics(inst.ID)
+	found := false
+	for _, iss := range issues {
+		if iss.ID == "port_in_use" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected port_in_use issue, got %+v", issues)
+	}
+}
+
+func TestGetSystemInfoContract(t *testing.T) {
+	a, _ := newTestApp(t)
+	info := a.GetSystemInfo()
+	if info.TotalRAMMB <= 0 || info.RecommendedMaxMB <= 0 {
+		t.Fatalf("expected positive RAM values, got %+v", info)
+	}
+	if info.DefaultBaseDir == "" || info.Platform == "" || info.AppVersion == "" {
+		t.Fatalf("expected populated metadata in SystemInfo, got %+v", info)
 	}
 }

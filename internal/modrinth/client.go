@@ -23,10 +23,10 @@ import (
 	"testing"
 	"time"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/safenet"
-	"minecraft-server-manager/internal/version"
-	"minecraft-server-manager/internal/worlds"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safenet"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/version"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/worlds"
 )
 
 const (

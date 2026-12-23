@@ -13,7 +13,7 @@ import (
 
 	"github.com/huin/goupnp/dcps/internetgateway2"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 // Manager handles LAN IP discovery, Virtual LAN/VPN detection, port checks, UPnP mappings,

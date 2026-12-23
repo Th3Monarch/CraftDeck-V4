@@ -15,8 +15,8 @@ import (
 	"strings"
 	"sync"
 
-	"minecraft-server-manager/internal/paths"
-	"minecraft-server-manager/internal/safefs"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/paths"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safefs"
 )
 
 const (

@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"minecraft-server-manager/internal/safefs"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safefs"
 )
 
 // ValidateLaunchMode ensures mode belongs to the allowed server launch modes.

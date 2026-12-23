@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/safenet"
-	"minecraft-server-manager/internal/store"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safenet"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/store"
 )
 
 func newTestService(proxyURL, directBase string, keyProvider func() string, client *http.Client) *Service {

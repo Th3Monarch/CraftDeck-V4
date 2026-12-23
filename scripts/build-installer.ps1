@@ -45,7 +45,7 @@ New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $wailsArgs = @("build")
 if ($Clean) { $wailsArgs += "-clean" }
 if ($SkipFrontend) { $wailsArgs += "-s" }
-$ldflags = "-X minecraft-server-manager/internal/updater.AppVersion=$Version"
+$ldflags = "-X github.com/Th3Monarch/CraftDeck-V4/v4/internal/buildinfo.Version=$Version"
 $wailsArgs += @("-ldflags", $ldflags)
 
 Write-Host "Compilando CraftDeck v$Version con Wails..." -ForegroundColor Cyan

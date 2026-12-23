@@ -13,14 +13,21 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/version"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/version"
 )
 
 var versionLineRe = regexp.MustCompile(`version "([^"]+)"`)
 
-// DetectAll scans PATH, JAVA_HOME, and standard JDK directories for installed Java runtimes.
+// DetectAll scans PATH, JAVA_HOME, CraftDeck managed runtimes, and standard JDK directories.
 func DetectAll() []model.JavaInstallation {
+	managedDir, _ := ManagedRuntimesDir()
+	return DetectAllIn(managedDir)
+}
+
+// DetectAllIn scans PATH, JAVA_HOME, the provided managed runtimes directory (when non-empty),
+// and standard OS JDK directories without falling back to global CRAFTDECK_HOME.
+func DetectAllIn(runtimesDir string) []model.JavaInstallation {
 	candidates := make([]string, 0, 16)
 	seen := make(map[string]bool)
 
@@ -70,8 +77,8 @@ func DetectAll() []model.JavaInstallation {
 		addCandidate(filepath.Join(javaHome, "bin", exeName))
 	}
 
-	// Scan CraftDeck's own portable runtimes directory first
-	managedDir, _ := ManagedRuntimesDir()
+	// Scan the explicitly provided managed runtimes directory (if any).
+	managedDir := strings.TrimSpace(runtimesDir)
 	managedLower := ""
 	if managedDir != "" {
 		if absM, err := filepath.Abs(managedDir); err == nil {
@@ -133,6 +140,24 @@ func DetectAll() []model.JavaInstallation {
 			for _, e := range entries {
 				if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 					addCandidate(filepath.Join(root, e.Name(), "bin", exeName))
+				}
+			}
+		}
+	} else if runtime.GOOS == "darwin" {
+		roots := []string{
+			"/Library/Java/JavaVirtualMachines",
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			roots = append(roots, filepath.Join(home, "Library", "Java", "JavaVirtualMachines"))
+		}
+		for _, root := range roots {
+			entries, err := os.ReadDir(root)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+					addCandidate(filepath.Join(root, e.Name(), "Contents", "Home", "bin", exeName))
 				}
 			}
 		}
@@ -251,8 +276,15 @@ func detectVendor(output string) string {
 
 // CheckCompatibility checks installed Java runtimes against a Minecraft version.
 func CheckCompatibility(mcVersion string, preferredPath string) model.JavaCheckResult {
+	managedDir, _ := ManagedRuntimesDir()
+	return CheckCompatibilityIn(mcVersion, preferredPath, managedDir)
+}
+
+// CheckCompatibilityIn checks Java runtimes using an explicit managed runtimes directory
+// (when empty, global CRAFTDECK_HOME is not scanned).
+func CheckCompatibilityIn(mcVersion, preferredPath, runtimesDir string) model.JavaCheckResult {
 	minJava, recJava := version.JavaRequirement(mcVersion)
-	installs := DetectAll()
+	installs := DetectAllIn(runtimesDir)
 
 	res := model.JavaCheckResult{
 		MCVersion:     mcVersion,

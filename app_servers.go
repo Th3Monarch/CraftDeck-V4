@@ -22,20 +22,20 @@ import (
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
-	"minecraft-server-manager/internal/backup"
-	"minecraft-server-manager/internal/diagnostics"
-	"minecraft-server-manager/internal/files"
-	"minecraft-server-manager/internal/java"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/modrinth"
-	"minecraft-server-manager/internal/network"
-	"minecraft-server-manager/internal/paths"
-	"minecraft-server-manager/internal/runner"
-	"minecraft-server-manager/internal/safefs"
-	"minecraft-server-manager/internal/serverfiles"
-	"minecraft-server-manager/internal/store"
-	"minecraft-server-manager/internal/updater"
-	"minecraft-server-manager/internal/worlds"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/backup"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/diagnostics"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/files"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/java"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/modrinth"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/network"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/paths"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/runner"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safefs"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/serverfiles"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/store"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/updater"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/worlds"
 )
 
 // ── Instances CRUD & Updater ──────────────────────────────
@@ -428,6 +428,9 @@ func (a *App) SendCommand(serverID, command string) error {
 }
 
 func (a *App) GetServerStatus(serverID string) model.ServerStatus {
+	if a.engine != nil {
+		return a.engine.ServerStatus(serverID)
+	}
 	alloc := 2048
 	if inst, ok := a.store.Get(serverID); ok {
 		alloc = inst.MemoryMB
@@ -436,6 +439,9 @@ func (a *App) GetServerStatus(serverID string) model.ServerStatus {
 }
 
 func (a *App) GetAllStatuses() map[string]model.ServerStatus {
+	if a.engine != nil {
+		return a.engine.AllServerStatuses()
+	}
 	list := a.store.List()
 	res := make(map[string]model.ServerStatus, len(list))
 	for _, inst := range list {
@@ -453,19 +459,12 @@ func (a *App) ClearConsole(serverID string) {
 }
 
 func (a *App) analyzeInstanceDiagnostics(inst model.ServerInstance, lines []model.ConsoleLine) []model.DiagnosticIssue {
-	crashDir := inst.Dir
-	if a.runner.IsRunning(inst.ID) {
-		crashDir = ""
+	if a.engine != nil {
+		return a.engine.AnalyzeInstance(inst, lines)
 	}
-	issues := diagnostics.Analyze(lines, inst.MCVersion, crashDir)
-	for _, iss := range issues {
-		if iss.ID == "java_version_mismatch" {
-			jc := java.CheckCompatibility(inst.MCVersion, inst.JavaPath)
-			issues = diagnostics.ReconcileJavaMismatch(issues, jc)
-			break
-		}
-	}
-	return issues
+	return diagnostics.AnalyzeServer(lines, inst.MCVersion, inst.Dir, a.runner.IsRunning(inst.ID), func() model.JavaCheckResult {
+		return java.CheckCompatibility(inst.MCVersion, inst.JavaPath)
+	})
 }
 
 // AnalyzeServerDiagnostics scans console output and crash-reports for actionable issues.

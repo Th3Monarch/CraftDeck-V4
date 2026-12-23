@@ -18,12 +18,12 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/connect"
-	"minecraft-server-manager/internal/java"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/network"
-	"minecraft-server-manager/internal/scheduler"
-	"minecraft-server-manager/internal/serverfiles"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/connect"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/java"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/network"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/scheduler"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/serverfiles"
 )
 
 // ── Network, UPnP, playit.gg & Discord ────────────────────
