@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -157,35 +158,45 @@ func TestTwoManagersPreventDuplicateStart(t *testing.T) {
 	}
 }
 
-func TestStartWithExtraArgsUsesConfiguredRuntimesDir(t *testing.T) {
-	javaPath, err := exec.LookPath("java")
-	if err != nil {
-		t.Skip("no system java on PATH")
+func writeFakeJavaBinary(t *testing.T, binDir string) string {
+	t.Helper()
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(javaPath)
-	if err != nil || len(raw) == 0 {
-		t.Skip("could not read system java binary")
+	if runtime.GOOS == "windows" {
+		javaPath, err := exec.LookPath("java")
+		if err != nil {
+			t.Skip("no system java on PATH")
+		}
+		raw, err := os.ReadFile(javaPath)
+		if err != nil || len(raw) == 0 {
+			t.Skip("could not read system java binary")
+		}
+		dst := filepath.Join(binDir, filepath.Base(javaPath))
+		if err := os.WriteFile(dst, raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dst
 	}
+	// On Linux/macOS, copying a bare java binary breaks dynamic linking ($ORIGIN/../lib).
+	// Use a minimal executable shell stub that emits standard Temurin -version output.
+	dst := filepath.Join(binDir, "java")
+	script := "#!/bin/sh\necho 'openjdk version \"21.0.5\" 2024-10-15' >&2\necho 'OpenJDK Runtime Environment Temurin-21.0.5+11' >&2\n"
+	if err := os.WriteFile(dst, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
 
+func TestStartWithExtraArgsUsesConfiguredRuntimesDir(t *testing.T) {
 	globalHome := t.TempDir()
 	t.Setenv("CRAFTDECK_HOME", globalHome)
 	globalBin := filepath.Join(globalHome, "runtimes", "temurin-global", "bin")
-	if err := os.MkdirAll(globalBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(globalBin, filepath.Base(javaPath)), raw, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeJavaBinary(t, globalBin)
 
 	isolated := t.TempDir()
 	localBin := filepath.Join(isolated, "temurin-local", "bin")
-	if err := os.MkdirAll(localBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	localExe := filepath.Join(localBin, filepath.Base(javaPath))
-	if err := os.WriteFile(localExe, raw, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeJavaBinary(t, localBin)
 
 	mgr := NewManager(EventCallbacks{})
 	mgr.SetRuntimesDir(isolated)

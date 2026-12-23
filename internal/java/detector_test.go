@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -165,24 +166,29 @@ func TestExtractTarGzSafeValidAndBlocksTarSlip(t *testing.T) {
 }
 
 func TestDetectAllInIgnoresGlobalCraftDeckHome(t *testing.T) {
-	javaPath, err := exec.LookPath("java")
-	if err != nil {
-		t.Skip("no system java on PATH")
-	}
-	raw, err := os.ReadFile(javaPath)
-	if err != nil || len(raw) == 0 {
-		t.Skip("could not read system java binary")
-	}
-
 	globalHome := t.TempDir()
 	t.Setenv("CRAFTDECK_HOME", globalHome)
 	fakeGlobalDir := filepath.Join(globalHome, "runtimes", "temurin-global", "bin")
 	if err := os.MkdirAll(fakeGlobalDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fakeGlobalExe := filepath.Join(fakeGlobalDir, filepath.Base(javaPath))
-	if err := os.WriteFile(fakeGlobalExe, raw, 0o755); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "windows" {
+		javaPath, err := exec.LookPath("java")
+		if err != nil {
+			t.Skip("no system java on PATH")
+		}
+		raw, err := os.ReadFile(javaPath)
+		if err != nil || len(raw) == 0 {
+			t.Skip("could not read system java binary")
+		}
+		if err := os.WriteFile(filepath.Join(fakeGlobalDir, filepath.Base(javaPath)), raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		script := "#!/bin/sh\necho 'openjdk version \"21.0.5\" 2024-10-15' >&2\necho 'OpenJDK Runtime Environment Temurin-21.0.5+11' >&2\n"
+		if err := os.WriteFile(filepath.Join(fakeGlobalDir, "java"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	isolatedRuntimes := filepath.Join(t.TempDir(), "runtimes")
