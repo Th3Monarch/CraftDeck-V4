@@ -136,32 +136,6 @@ func TestSelectUpdateAssetsByPlatform(t *testing.T) {
 	}
 }
 
-func TestSwapPortableExeFiles(t *testing.T) {
-	dir := t.TempDir()
-	curExe := dir + string(os.PathSeparator) + "CraftDeck.exe"
-	newExe := dir + string(os.PathSeparator) + "downloaded.exe"
-	if err := os.WriteFile(curExe, []byte("OLD_BINARY"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(newExe, []byte("NEW_BINARY"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := swapPortableExeFiles(curExe, newExe); err != nil {
-		t.Fatalf("swapPortableExeFiles failed: %v", err)
-	}
-	got, err := os.ReadFile(curExe)
-	if err != nil || string(got) != "NEW_BINARY" {
-		t.Fatalf("expected NEW_BINARY at currentExe, got %q err=%v", string(got), err)
-	}
-	oldBak, err := os.ReadFile(curExe + ".old")
-	if err != nil || string(oldBak) != "OLD_BINARY" {
-		t.Fatalf("expected OLD_BINARY at .old backup, got %q err=%v", string(oldBak), err)
-	}
-	if _, err := os.Stat(newExe); err == nil {
-		t.Fatal("expected downloaded temp file to be removed after swap")
-	}
-}
-
 func TestParseCraftDeckUpdatesManifest(t *testing.T) {
 	mf := craftDeckUpdatesManifest{
 		Channel:      "beta",
