@@ -1,9 +1,10 @@
 import {
+  ApplyServerWorldIcon,
   BrowseDirectory,
+  ClearServerWorldIcon,
   CloneServer,
   GetWorldSummary,
   ListServerFiles,
-  PickAndSetServerIcon,
   ReadServerFile,
   ResetWorldDimension,
   WriteServerFile,
@@ -14,6 +15,7 @@ import { clearChildren, el, errorMessage } from '../utils/dom';
 import { icon } from '../utils/icons';
 import { mountBackupsTab } from './backupsTab';
 import { mountDataPacksSection } from './datapacksSection';
+import { openIconConverterFlow } from './iconConverterModal';
 import { showConfirmDialog, showPromptDialog, showToast } from './toast';
 
 export async function mountWorldsFilesTab(
@@ -22,6 +24,7 @@ export async function mountWorldsFilesTab(
   sysInfo: model.SystemInfo,
   isRunning: () => boolean,
   onCloned: (cloned: model.ServerInstance) => void,
+  onExportPackage?: () => void,
 ): Promise<void> {
   clearChildren(container);
   container.appendChild(el('div', { className: 'empty-box' }, t('worlds.loading')));
@@ -43,13 +46,33 @@ export async function mountWorldsFilesTab(
       : el('div', { className: 'server-icon-preview', style: 'display:flex;align-items:center;justify-content:center;color:var(--text-dim);font-size:0.7rem;' }, '64×64');
 
     const pickIconBtn = el('button', { className: 'btn btn-sm' }, icon('palette', 13), t('worlds.changeIconBtn'));
-    pickIconBtn.addEventListener('click', async () => {
+    pickIconBtn.addEventListener('click', () => {
+      void openIconConverterFlow({
+        mode: 'minecraft',
+        onConfirm: async (sel) => {
+          const nextUrl = await ApplyServerWorldIcon(inst.id, sel.srcPath, sel.fitMode, sel.pixelArt, sel.rotateDeg, sel.flipH, sel.flipV);
+          if (nextUrl) {
+            renderIconPreview(nextUrl);
+            showToast(t('worlds.iconSaved'), 'success');
+            if (isRunning()) {
+              showToast(t('iconConv.restartHintToast'), 'info', 5500);
+            }
+          }
+        },
+      });
+    });
+
+    const clearIconBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-ghost btn-sm', disabled: !dataUrl },
+      icon('trash', 13),
+      t('common.remove'),
+    ) as HTMLButtonElement;
+    clearIconBtn.addEventListener('click', async () => {
       try {
-        const nextUrl = await PickAndSetServerIcon(inst.id);
-        if (nextUrl) {
-          renderIconPreview(nextUrl);
-          showToast(t('worlds.iconSaved'), 'success');
-        }
+        await ClearServerWorldIcon(inst.id);
+        renderIconPreview('');
+        showToast(t('iconConv.worldIconCleared'), 'info');
       } catch (err) {
         showToast(errorMessage(err), 'error');
       }
@@ -62,7 +85,7 @@ export async function mountWorldsFilesTab(
         { className: 'field' },
         el('strong', {}, t('worlds.officialIconTitle')),
         el('span', { className: 'field-hint' }, t('worlds.officialIconHint')),
-        el('div', {}, pickIconBtn),
+        el('div', { className: 'input-row' }, pickIconBtn, clearIconBtn),
       ),
     );
   };
@@ -88,7 +111,7 @@ export async function mountWorldsFilesTab(
     try {
       await ResetWorldDimension(inst.id, 'nether', res.checked);
       showToast(t('worlds.resetNetherDone'), 'success');
-      await mountWorldsFilesTab(container, inst, sysInfo, isRunning, onCloned);
+      await mountWorldsFilesTab(container, inst, sysInfo, isRunning, onCloned, onExportPackage);
     } catch (err) {
       showToast(errorMessage(err), 'error');
     }
@@ -112,7 +135,7 @@ export async function mountWorldsFilesTab(
     try {
       await ResetWorldDimension(inst.id, 'end', res.checked);
       showToast(t('worlds.resetEndDone'), 'success');
-      await mountWorldsFilesTab(container, inst, sysInfo, isRunning, onCloned);
+      await mountWorldsFilesTab(container, inst, sysInfo, isRunning, onCloned, onExportPackage);
     } catch (err) {
       showToast(errorMessage(err), 'error');
     }
@@ -139,6 +162,18 @@ export async function mountWorldsFilesTab(
     }
   });
 
+  const exportPkgBtn = onExportPackage
+    ? el(
+        'button',
+        { className: 'btn btn-primary btn-sm', disabled: runningNow },
+        icon('package', 13),
+        t('pkg.exportButtonShort'),
+      )
+    : null;
+  if (exportPkgBtn && onExportPackage) {
+    exportPkgBtn.addEventListener('click', onExportPackage);
+  }
+
   const worldCard = el(
     'div',
     { className: 'card' },
@@ -146,7 +181,7 @@ export async function mountWorldsFilesTab(
       'div',
       { className: 'card-header' },
       el('div', { className: 'card-title' }, icon('globe', 14), t('worlds.title', { name: summary?.levelName || 'world' })),
-      el('div', { className: 'input-row' }, cloneBtn, resetNetherBtn, resetEndBtn),
+      el('div', { className: 'input-row' }, exportPkgBtn, cloneBtn, resetNetherBtn, resetEndBtn),
     ),
     el(
       'div',

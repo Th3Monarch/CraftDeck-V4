@@ -1,6 +1,7 @@
 package modrinth
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -877,6 +878,7 @@ func (s *Service) InstallGeyserCrossplay(ctx context.Context, inst model.ServerI
 	}
 
 	installed := make([]string, 0, len(projects))
+	geyserJarPath := ""
 	for _, proj := range projects {
 		metaURL := fmt.Sprintf("%s/projects/%s/versions/latest/builds/latest", geyserAPIBaseURL, proj.id)
 		var info geyserBuildInfo
@@ -899,9 +901,115 @@ func (s *Service) InstallGeyserCrossplay(ctx context.Context, inst model.ServerI
 		if err := s.downloadVerified(ctx, dlURL, destPath, "sha256", dlInfo.SHA256); err != nil {
 			return installed, fmt.Errorf("error descargando %s: %w", proj.id, err)
 		}
+		if proj.id == "geyser" {
+			geyserJarPath = destPath
+		}
 		installed = append(installed, fileName)
 	}
+
+	// Inspect the downloaded Geyser JAR dynamically to detect its targeted Minecraft Java Edition version
+	// (distinct from the JDK version running Paper). Never hardcode a permanent version threshold like "26.3".
+	mcTrim := strings.TrimSpace(inst.MCVersion)
+	targetJavaMC := ""
+	if geyserJarPath != "" {
+		targetJavaMC = detectGeyserTargetJavaMC(geyserJarPath)
+	}
+	needsVia := false
+	if mcTrim != "" && targetJavaMC != "" {
+		needsVia = compareMCVersions(mcTrim, targetJavaMC) < 0
+	} else if mcTrim != "" && strings.HasPrefix(mcTrim, "1.") {
+		// Conservative fallback only when the JAR does not expose its target protocol version explicitly.
+		needsVia = true
+	}
+	if needsVia && (FolderForType(inst.Type) == "plugins" || inst.Type == model.TypeArclight || inst.Type == model.TypeMohist) {
+		hasVia := false
+		if entries, err := os.ReadDir(pluginsDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.Contains(strings.ToLower(e.Name()), "viaversion") && strings.HasSuffix(strings.ToLower(e.Name()), ".jar") {
+					hasVia = true
+					break
+				}
+			}
+		}
+		if !hasVia {
+			if viaRes, verr := s.InstallByKind(ctx, inst, "plugins", "viaversion"); verr == nil && viaRes.FileName != "" {
+				installed = append(installed, viaRes.FileName)
+			}
+		}
+	}
 	return installed, nil
+}
+
+var geyserJavaMCVerRe = regexp.MustCompile(`(?:\b1\.\d{1,2}(?:\.\d{1,2})?\b|\b2[5-9]\.\d{1,2}(?:\.\d{1,2})?\b)`)
+
+func detectGeyserTargetJavaMC(jarPath string) string {
+	zr, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return ""
+	}
+	defer zr.Close()
+	best := ""
+	for _, f := range zr.File {
+		if f.Name != "org/geysermc/geyser/network/java/GameProtocol.class" &&
+			f.Name != "org/geysermc/geyser/network/GameProtocol.class" &&
+			!(strings.HasSuffix(f.Name, ".class") && strings.Contains(f.Name, "MinecraftCodec")) {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		data, rerr := io.ReadAll(io.LimitReader(rc, 512*1024))
+		_ = rc.Close()
+		if rerr != nil {
+			continue
+		}
+		for _, m := range geyserJavaMCVerRe.FindAllString(string(data), -1) {
+			if best == "" || compareMCVersions(m, best) > 0 {
+				best = m
+			}
+		}
+	}
+	return best
+}
+
+func compareMCVersions(a, b string) int {
+	parse := func(raw string) []int {
+		s := strings.TrimSpace(raw)
+		if idx := strings.IndexAny(s, "-+ "); idx > 0 {
+			s = s[:idx]
+		}
+		var out []int
+		for _, f := range strings.Split(s, ".") {
+			n, err := strconv.Atoi(f)
+			if err != nil {
+				break
+			}
+			out = append(out, n)
+		}
+		return out
+	}
+	pa, pb := parse(a), parse(b)
+	maxLen := len(pa)
+	if len(pb) > maxLen {
+		maxLen = len(pb)
+	}
+	for i := 0; i < maxLen; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va = pa[i]
+		}
+		if i < len(pb) {
+			vb = pb[i]
+		}
+		if va < vb {
+			return -1
+		}
+		if va > vb {
+			return 1
+		}
+	}
+	return 0
 }
 
 func (s *Service) waitRateLimit(ctx context.Context) error {

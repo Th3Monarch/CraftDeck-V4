@@ -20,6 +20,7 @@ type Hooks struct {
 	GetSettings    func() model.AppSettings
 	SaveSettings   func(model.AppSettings) (model.AppSettings, error)
 	BuildContext   func(serverID, activeTab string) RuntimeSnapshot
+	GetAuthToken   func(ctx context.Context) string
 	OnChunk        func(model.AssistantChunkEvent)
 	OnStatusChange func(model.AssistantStatus)
 }
@@ -27,13 +28,16 @@ type Hooks struct {
 // Service orchestrates Layer 1 (Instant Offline Guide), Layer 2 (Cloudflare Workers AI via CraftDeck Vercel Proxy),
 // and Layer 3 (optional loopback Ollama / LM Studio). Zero extra RAM or local downloads.
 type Service struct {
-	hooks        Hooks
-	cloudClient  *http.Client
-	proxyURL     string
+	hooks       Hooks
+	cloudClient *http.Client
+	proxyURL    string
 
 	modelsMu    sync.Mutex
 	modelsCache []model.AssistantFreeModel
 	modelsExp   time.Time
+
+	quotaMu   sync.Mutex
+	lastQuota *model.AssistantQuotaInfo
 
 	genMu     sync.Mutex
 	genCancel context.CancelFunc
@@ -54,7 +58,15 @@ func (s *Service) emitStatus() {
 	}
 }
 
-// Status returns the current mode, selected Cloudflare Workers AI model, and legacy cache bytes.
+// ClearQuotaCache clears the cached AI quota tier (e.g. on account login/logout) and notifies listeners.
+func (s *Service) ClearQuotaCache() {
+	s.quotaMu.Lock()
+	s.lastQuota = nil
+	s.quotaMu.Unlock()
+	s.emitStatus()
+}
+
+// Status returns the current mode, selected Cloudflare Workers AI model, legacy cache bytes, and last known quota info.
 func (s *Service) Status() model.AssistantStatus {
 	var cfg model.AppSettings
 	if s.hooks.GetSettings != nil {
@@ -68,12 +80,20 @@ func (s *Service) Status() model.AssistantStatus {
 	if !IsValidFreeModelID(modelID) {
 		modelID = DefaultFreeModelID
 	}
+	var quotaCopy *model.AssistantQuotaInfo
+	s.quotaMu.Lock()
+	if s.lastQuota != nil {
+		q := *s.lastQuota
+		quotaCopy = &q
+	}
+	s.quotaMu.Unlock()
 	return model.AssistantStatus{
 		Mode:             mode,
 		ModelID:          modelID,
 		ExternalURL:      cfg.AssistantExternalURL,
 		ExternalModel:    cfg.AssistantExternalModel,
 		LegacyCacheBytes: LegacyCacheSizeBytes(),
+		Quota:            quotaCopy,
 	}
 }
 
@@ -285,8 +305,15 @@ func (s *Service) runCloud(ctx context.Context, req model.AssistantChatRequest, 
 	rag := BuildRAGSnippet(msg, lang)
 	sysContext := BuildSystemPrompt(lang, snap, rag)
 
+	bearerToken := ""
+	if s.hooks.GetAuthToken != nil {
+		tokCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		bearerToken = strings.TrimSpace(s.hooks.GetAuthToken(tokCtx))
+		cancel()
+	}
+
 	// Official CraftDeck free proxy on Vercel backed by Cloudflare Workers AI (0 MB RAM, no user API key required).
-	reply, usedModel, err := CallProxyChat(ctx, s.cloudClient, s.proxyURL, modelID, lang, sysContext, req.History, msg)
+	reply, usedModel, quota, err := CallProxyChat(ctx, s.cloudClient, s.proxyURL, modelID, lang, sysContext, req.History, msg, bearerToken)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			s.emitChunk(model.AssistantChunkEvent{RequestID: req.RequestID, Done: true, ModeUsed: "cloud"})
@@ -331,6 +358,14 @@ func (s *Service) runCloud(ctx context.Context, req model.AssistantChatRequest, 
 		cleanReply = proposal.Summary
 	}
 
+	if quota != nil {
+		qCopy := *quota
+		s.quotaMu.Lock()
+		s.lastQuota = &qCopy
+		s.quotaMu.Unlock()
+		s.emitStatus()
+	}
+
 	s.emitChunk(model.AssistantChunkEvent{
 		RequestID: req.RequestID,
 		Delta:     cleanReply,
@@ -339,6 +374,7 @@ func (s *Service) runCloud(ctx context.Context, req model.AssistantChatRequest, 
 		ModelUsed: usedModel,
 		Actions:   ActionsForQuery(msg, lang, snap),
 		Proposal:  proposal,
+		Quota:     quota,
 	})
 }
 

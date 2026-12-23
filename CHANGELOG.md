@@ -2,6 +2,26 @@
 
 Todos los cambios notables de **CraftDeck** se documentan en este archivo.
 
+## [4.2.0] - 2026-12-23
+
+### Agregado
+- **Perfiles estilo Netflix (`internal/store/profiles.go`, `profileGate.ts`)**: hasta 8 perfiles locales con tema, idioma, colores, macros, plantillas MOTD, sonido y servidores aislados, más pantalla de carga difuminada y transiciones suaves.
+- **Cuenta CraftDeck (opcional · local-first) y Cloud Sync (`internal/account`)**: login vía Correo (OTP/contraseña/2FA), Google y Discord en `craftdeck.space`, almacenamiento cifrado con Windows DPAPI y Linux Keyring, vinculación de cuenta Minecraft y sincronización por lista blanca de preferencias.
+- **Exportación/importación `.craftdeck` local y Google Drive multi-GB (`internal/craftdeckpkg`, `internal/gdrive`)**: asociación de doble clic en Windows, subidas/descargas reanudables en bloques de `16 MiB`, verificación previa de cuota y espacio en disco, y empaquetado sin recomprimir `.jar`/`.mca` hasta 64 GB.
+- **Actualizador integrado (`internal/updater`, `updateModal.ts`)**: modal Markdown dentro de la app, barra de progreso, verificación estricta SHA-256, soporte Portable y Setup NSIS con reinicio automático limpio y canal `stable` / `beta`.
+- **20 nuevos modelos visuales Nano Banana**: 10 fondos `1600×900` WebP y 10 logos/avatares `160×160` WebP (*Abismo Sculk, Islas del Cielo, Cueva Frondosa, Monumento Abisal, Caldera Volcánica, Aurora Boreal, Oasis Dorado, Ciudadela Vapor, Fortaleza Real, Horizonte Synth*); galería ampliada a 20 fondos y 36 iconos.
+- **Conversor unificado de iconos (`internal/media`, `iconConverterModal.ts`)**: soporte `256×256` CraftDeck y `64×64` `server-icon.png` en Asistente, Configuración y Mundos, con **auto-enderezado EXIF automático** para JPEG y controles de rotación (`-90°/+90°`) y volteo (`H/V`).
+- **Plantillas editables de MOTD (`motdEditor.ts`, `internal/model`, `internal/store`)**: crear, editar, aplicar, reordenar, eliminar y restablecer hasta 30 plantillas reutilizables con `{name}` dinámico y vista previa de colores Minecraft.
+- **10 sonidos reales de consola (`ElevenLabs SFX`, `sounds.ts`)**: `ready`, `stop`, `crash`, `join`, `leave`, `chat`, `error`, `warn` (apagado por defecto), `lag` y `command`, con anti-spam, 12 s de gracia al arrancar, volumen `5–100 %`, botón rápido de silencio en Consola y vista previa `▶`.
+- **Asistente IA potenciado**: cuotas JWT por cuenta/rol, contexto en vivo (CPU, RAM, jugadores, mods/plugins, Google Drive), optimización de servidor y exportación `.craftdeck`.
+- **CraftDeck Connect (Próximamente)**: aislado detrás de *feature flag* (`CRAFTDECK_ENABLE_CONNECT=1`) con tarjeta informativa 3×2 en *Red y Auto*.
+- **i18n**: `1,399` claves y placeholders sincronizados en `es`, `en`, `pt`, `fr` y `de`.
+
+### Mejorado y Corregido
+- **Modpacks grandes (+700 mods)**: resiliencia ante `HTTP 429` de CurseForge con backoff y concurrencia adaptativa.
+- **UI**: barra segmentada en pestañas de servidor, **Configuración** reorganizada en 4 sub-pestañas, progreso visual en botones con carga, avatar de cabeza Minecraft sin recorte, encuadre circular/cuadrado corregido en perfiles y tarjeta de Google Drive alineada (corrigiendo `var(--radius-md)`, `discord-profile-head` y `discord-badges`).
+- **Instalador Windows (`craftdeck.nsi`)**: `PRODUCT_WEB_SITE` actualizado a `https://craftdeck.space` y espera limpia antes de relanzar tras actualizar.
+
 ## [4.0.3] - 2026-12-15
 
 ### Agregado y Mejorado

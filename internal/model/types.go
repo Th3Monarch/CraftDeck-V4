@@ -40,6 +40,25 @@ type MediaUploadResult struct {
 	DataURL  string `json:"dataUrl"`
 }
 
+// IconInspectResult describes an image chosen from disk before conversion.
+type IconInspectResult struct {
+	Path      string `json:"path"`
+	FileName  string `json:"fileName"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	Format    string `json:"format"`
+	SizeBytes int64  `json:"sizeBytes"`
+}
+
+// IconConvertPreview returns the live converted PNG preview and byte size for the converter modal.
+type IconConvertPreview struct {
+	TargetSize int    `json:"targetSize"`
+	FitMode    string `json:"fitMode"`
+	PixelArt   bool   `json:"pixelArt"`
+	DataURL    string `json:"dataUrl"`
+	OutBytes   int    `json:"outBytes"`
+}
+
 // AutomationConfig controls per-server auto-restart, scheduled backups, and Discord notifications.
 type AutomationConfig struct {
 	AutoRestart           bool   `json:"autoRestart"`
@@ -58,6 +77,13 @@ type AutomationConfig struct {
 	MsgBackup             string `json:"msgBackup,omitempty"`
 }
 
+// MotdTemplate stores a reusable server MOTD template (supports {name} placeholder).
+type MotdTemplate struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+}
+
 // AppSettings stores global user preferences in %APPDATA%/MinecraftServerManager/settings.json.
 type AppSettings struct {
 	Language           string         `json:"language"`           // "es" | "en" | "pt" | "fr" | "de"
@@ -74,12 +100,21 @@ type AppSettings struct {
 	ReduceMotion       bool           `json:"reduceMotion"`
 	UserNickname       string         `json:"userNickname"`       // Optional Minecraft username
 	DashboardTitle     string         `json:"dashboardTitle"`     // Optional custom Home title
-	SoundEnabled       bool           `json:"soundEnabled"`       // Subtle Web Audio UI chimes
-	NotifyOnStart      bool           `json:"notifyOnStart"`
-	NotifyOnPlayerJoin bool           `json:"notifyOnPlayerJoin"`
-	NotifyOnCrash      bool           `json:"notifyOnCrash"`
+	SoundEnabled        bool           `json:"soundEnabled"`       // Studio SFX console & event alerts
+	SoundVolume         int            `json:"soundVolume"`        // 5..100 %
+	NotifyOnStart       bool           `json:"notifyOnStart"`      // Server ready ("Done! For help")
+	NotifyOnStop        bool           `json:"notifyOnStop"`
+	NotifyOnPlayerJoin  bool           `json:"notifyOnPlayerJoin"`
+	NotifyOnPlayerLeave bool           `json:"notifyOnPlayerLeave"`
+	NotifyOnChat        bool           `json:"notifyOnChat"`
+	NotifyOnError       bool           `json:"notifyOnError"`
+	NotifyOnWarn        bool           `json:"notifyOnWarn"`
+	NotifyOnLag         bool           `json:"notifyOnLag"`
+	NotifyOnCommand     bool           `json:"notifyOnCommand"`
+	NotifyOnCrash       bool           `json:"notifyOnCrash"`
 	CurseForgeAPIKey       string         `json:"curseForgeApiKey,omitempty"`
 	GlobalMacros           []QuickCommand `json:"globalMacros,omitempty"`
+	MotdTemplates          []MotdTemplate `json:"motdTemplates,omitempty"`
 	AssistantMode          string         `json:"assistantMode,omitempty"`          // "cloud" | "instant" | "external"
 	AssistantModelID       string         `json:"assistantModelId,omitempty"`       // Cloudflare Workers AI model ID (default "@cf/meta/llama-4-scout-17b-16e-instruct")
 	AssistantExternalURL   string          `json:"assistantExternalUrl,omitempty"`   // Strictly loopback URL, e.g. http://127.0.0.1:11434
@@ -88,6 +123,133 @@ type AppSettings struct {
 	DiscordShowServerName  bool            `json:"discordShowServerName"`
 	DiscordShowPlayerCount bool            `json:"discordShowPlayerCount"`
 	DiscordProfile         *DiscordProfile `json:"discordProfile,omitempty"`
+	UpdateChannel          string             `json:"updateChannel,omitempty"`          // "stable" | "beta"
+	AccountProfile         *AccountProfile    `json:"accountProfile,omitempty"`         // Public metadata only; zero tokens
+	ShowLegacyTunnels      bool               `json:"showLegacyTunnels"`                // Feature flag keeping Pinggy/playit available as legacy optional tabs
+	ActiveProfileID        string             `json:"activeProfileId,omitempty"`        // Active Netflix-style workspace profile ID
+	Profiles               []WorkspaceProfile `json:"profiles,omitempty"`               // Family/workspace sub-profiles under the single CraftDeck Cloud account
+}
+
+// WorkspaceProfilePrefs holds the portable, per-profile UI and alert preferences.
+type WorkspaceProfilePrefs struct {
+	Language           string         `json:"language"`
+	Theme              string         `json:"theme"`
+	CustomAccent       string         `json:"customAccent,omitempty"`
+	WallpaperFile      string         `json:"wallpaperFile,omitempty"`
+	WallpaperBlur      int            `json:"wallpaperBlur"`
+	WallpaperOpacity   int            `json:"wallpaperOpacity"`
+	CornerStyle        string         `json:"cornerStyle"`
+	Density            string         `json:"density"`
+	ConsoleFontSize    int            `json:"consoleFontSize"`
+	ReduceMotion       bool           `json:"reduceMotion"`
+	DashboardTitle     string         `json:"dashboardTitle,omitempty"`
+	SoundEnabled        bool           `json:"soundEnabled"`
+	SoundVolume         int            `json:"soundVolume"`
+	NotifyOnStart       bool           `json:"notifyOnStart"`
+	NotifyOnStop        bool           `json:"notifyOnStop"`
+	NotifyOnPlayerJoin  bool           `json:"notifyOnPlayerJoin"`
+	NotifyOnPlayerLeave bool           `json:"notifyOnPlayerLeave"`
+	NotifyOnChat        bool           `json:"notifyOnChat"`
+	NotifyOnError       bool           `json:"notifyOnError"`
+	NotifyOnWarn        bool           `json:"notifyOnWarn"`
+	NotifyOnLag         bool           `json:"notifyOnLag"`
+	NotifyOnCommand     bool           `json:"notifyOnCommand"`
+	NotifyOnCrash       bool           `json:"notifyOnCrash"`
+	GlobalMacros       []QuickCommand `json:"globalMacros,omitempty"`
+	MotdTemplates      []MotdTemplate `json:"motdTemplates,omitempty"`
+}
+
+// WorkspaceProfile represents a Netflix-style sub-profile sharing a single CraftDeck Cloud account.
+type WorkspaceProfile struct {
+	ID            string                `json:"id"`
+	Name          string                `json:"name"`
+	Avatar        string                `json:"avatar"`
+	AccentColor   string                `json:"accentColor"`
+	MinecraftNick string                `json:"minecraftNick,omitempty"`
+	IsOwner       bool                  `json:"isOwner,omitempty"`
+	CreatedAt     string                `json:"createdAt"`
+	LastUsedAt    string                `json:"lastUsedAt,omitempty"`
+	Prefs         WorkspaceProfilePrefs `json:"prefs"`
+}
+
+// WorkspaceProfileSummary enriches a WorkspaceProfile with live server counts for the selector UI.
+type WorkspaceProfileSummary struct {
+	WorkspaceProfile
+	ServerCount  int `json:"serverCount"`
+	RunningCount int `json:"runningCount"`
+}
+
+// WorkspaceProfilesState describes all profiles and the shared CraftDeck Cloud account header info.
+type WorkspaceProfilesState struct {
+	ActiveProfileID string                    `json:"activeProfileId"`
+	Profiles        []WorkspaceProfileSummary `json:"profiles"`
+	AccountLoggedIn bool                      `json:"accountLoggedIn"`
+	AccountName     string                    `json:"accountName,omitempty"`
+	AccountEmail    string                    `json:"accountEmail,omitempty"`
+	AccountAvatar   string                    `json:"accountAvatar,omitempty"`
+}
+
+// CreateWorkspaceProfileRequest defines the payload to add a new workspace sub-profile.
+type CreateWorkspaceProfileRequest struct {
+	Name          string `json:"name"`
+	Avatar        string `json:"avatar"`
+	AccentColor   string `json:"accentColor"`
+	MinecraftNick string `json:"minecraftNick"`
+	Theme         string `json:"theme"`
+	Language      string `json:"language"`
+}
+
+// UpdateWorkspaceProfileRequest defines the payload to edit a workspace sub-profile.
+type UpdateWorkspaceProfileRequest struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Avatar        string `json:"avatar"`
+	AccentColor   string `json:"accentColor"`
+	MinecraftNick string `json:"minecraftNick"`
+}
+
+// WorkspaceSwitchResult is returned when switching the active workspace profile.
+type WorkspaceSwitchResult struct {
+	Profile  WorkspaceProfile       `json:"profile"`
+	Settings AppSettings            `json:"settings"`
+	Servers  []ServerInstance       `json:"servers"`
+	State    WorkspaceProfilesState `json:"state"`
+}
+
+// AccountProfile stores public CraftDeck Cloud account metadata (tokens are stored strictly in OS secure storage).
+type AccountProfile struct {
+	ID                string   `json:"id"`
+	Email             string   `json:"email,omitempty"`
+	Username          string   `json:"username,omitempty"`
+	DisplayName       string   `json:"displayName,omitempty"`
+	AvatarURL         string   `json:"avatarUrl,omitempty"`
+	MinecraftUUID     string   `json:"minecraftUuid,omitempty"`
+	MinecraftUsername string   `json:"minecraftUsername,omitempty"`
+	DiscordID         string   `json:"discordId,omitempty"`
+	DiscordUsername   string   `json:"discordUsername,omitempty"`
+	Role              string   `json:"role,omitempty"`
+	Badges            []string `json:"badges,omitempty"`
+	Plan              string   `json:"plan,omitempty"`
+	AIQuotaTier       string   `json:"aiQuotaTier,omitempty"`
+	BetaChannel       bool     `json:"betaChannel,omitempty"`
+	LastSyncAt        string   `json:"lastSyncAt,omitempty"`
+}
+
+// AccountStatus describes the desktop app's live CraftDeck Cloud authentication state.
+type AccountStatus struct {
+	LoggedIn       bool            `json:"loggedIn"`
+	LoginPending   bool            `json:"loginPending"`
+	PortalURL      string          `json:"portalUrl"`
+	Profile        *AccountProfile `json:"profile,omitempty"`
+	LastSyncAt     string          `json:"lastSyncAt,omitempty"`
+	StorageBackend string          `json:"storageBackend"`
+}
+
+// CloudSyncResult reports the outcome of a lightweight Cloud Preferences push or pull.
+type CloudSyncResult struct {
+	Direction string      `json:"direction"` // "push" | "pull"
+	SyncedAt  string      `json:"syncedAt"`
+	Settings  AppSettings `json:"settings"`
 }
 
 // DiscordProfile stores public profile info retrieved from Discord OAuth2 PKCE or local IPC (never stores access tokens).
@@ -128,8 +290,9 @@ type DiscordStatus struct {
 
 // ServerInstance represents a managed local Minecraft server profile.
 type ServerInstance struct {
-	ID            string           `json:"id"`
-	Name          string           `json:"name"`
+	ID            string               `json:"id"`
+	ProfileID     string               `json:"profileId,omitempty"`    // Owner workspace profile ID; reassigned to active profile on future .craftdeck import
+	Name          string               `json:"name"`
 	Icon          string           `json:"icon"`                   // Custom built-in icon key (e.g. "emerald", "grass")
 	CustomIcon    string           `json:"customIcon,omitempty"`   // Uploaded custom icon file in media/
 	CustomBanner  string           `json:"customBanner,omitempty"` // Uploaded custom card banner file in media/
@@ -147,9 +310,10 @@ type ServerInstance struct {
 	MemoryMB      int              `json:"memoryMB"`
 	JvmPreset     string           `json:"jvmPreset"`  // "default", "aikar", "custom"
 	CustomArgs    string           `json:"customArgs"` // Used when JvmPreset == "custom"
-	JavaPath      string           `json:"javaPath"`   // Empty = auto-select compatible JDK
-	Automation    AutomationConfig `json:"automation"`
-	CreatedAt     string           `json:"createdAt"`
+	JavaPath      string               `json:"javaPath"`   // Empty = auto-select compatible JDK
+	Automation    AutomationConfig     `json:"automation"`
+	Connect       *ConnectServerConfig `json:"connect,omitempty"`
+	CreatedAt     string               `json:"createdAt"`
 }
 
 // CreateServerRequest defines the payload from the new-server wizard.
@@ -294,8 +458,9 @@ type SystemInfo struct {
 	TotalRAMMB       int    `json:"totalRamMB"`
 	RecommendedMaxMB int    `json:"recommendedMaxMB"`
 	DefaultBaseDir   string `json:"defaultBaseDir"`
-	Platform         string `json:"platform"`
-	TraySupported    bool   `json:"traySupported"`
+	Platform          string `json:"platform"`
+	TraySupported     bool   `json:"traySupported"`
+	ConnectLabEnabled bool   `json:"connectLabEnabled"`
 }
 
 // ── v4.0 Modrinth Addons ──────────────────────────────────
@@ -487,6 +652,9 @@ type AppUpdateInfo struct {
 	InstallerName  string `json:"installerName,omitempty"`
 	ChecksumsURL   string `json:"checksumsUrl,omitempty"`
 	CanAutoUpdate  bool   `json:"canAutoUpdate"`
+	UpdateMode     string `json:"updateMode,omitempty"` // "nsis" | "portable" | "appimage" | "manual"
+	Channel        string `json:"channel,omitempty"`
+	IsPrerelease   bool   `json:"isPrerelease,omitempty"`
 }
 
 // ── v4.0 Diagnostics & File Explorer ──────────────────────
@@ -649,17 +817,28 @@ type AssistantExecutionResult struct {
 	NavigateTab    string          `json:"navigateTab,omitempty"`
 }
 
+// AssistantQuotaInfo reports the active CraftDeck AI quota tier returned by the official proxy.
+type AssistantQuotaInfo struct {
+	Authenticated  bool   `json:"authenticated"`
+	Tier           string `json:"tier"`
+	Role           string `json:"role,omitempty"`
+	Plan           string `json:"plan,omitempty"`
+	DailyLimit     int    `json:"dailyLimit,omitempty"`
+	RemainingToday int    `json:"remainingToday,omitempty"`
+}
+
 // AssistantChunkEvent streams incremental assistant response text and final actions over Wails events.
 type AssistantChunkEvent struct {
-	RequestID string             `json:"requestId"`
-	Delta     string             `json:"delta"`
-	Done      bool               `json:"done"`
-	ModeUsed  string             `json:"modeUsed"` // "cloud" | "instant" | "external"
-	ModelUsed string             `json:"modelUsed,omitempty"`
-	Actions   []AssistantAction  `json:"actions,omitempty"`
-	Proposal  *AssistantProposal `json:"proposal,omitempty"`
-	Error     string             `json:"error,omitempty"`
-	Warning   string             `json:"warning,omitempty"`
+	RequestID string              `json:"requestId"`
+	Delta     string              `json:"delta"`
+	Done      bool                `json:"done"`
+	ModeUsed  string              `json:"modeUsed"` // "cloud" | "instant" | "external"
+	ModelUsed string              `json:"modelUsed,omitempty"`
+	Actions   []AssistantAction   `json:"actions,omitempty"`
+	Proposal  *AssistantProposal  `json:"proposal,omitempty"`
+	Quota     *AssistantQuotaInfo `json:"quota,omitempty"`
+	Error     string              `json:"error,omitempty"`
+	Warning   string              `json:"warning,omitempty"`
 }
 
 // AssistantLocalProvider describes a detected loopback OpenAI-compatible server (Ollama / LM Studio).
@@ -672,9 +851,294 @@ type AssistantLocalProvider struct {
 
 // AssistantStatus reports the active mode, selected Cloudflare AI model, and legacy cache size.
 type AssistantStatus struct {
-	Mode             string `json:"mode"` // "cloud" | "instant" | "external"
-	ModelID          string `json:"modelId"`
-	ExternalURL      string `json:"externalUrl,omitempty"`
-	ExternalModel    string `json:"externalModel,omitempty"`
-	LegacyCacheBytes int64  `json:"legacyCacheBytes"`
+	Mode             string              `json:"mode"` // "cloud" | "instant" | "external"
+	ModelID          string              `json:"modelId"`
+	ExternalURL      string              `json:"externalUrl,omitempty"`
+	ExternalModel    string              `json:"externalModel,omitempty"`
+	LegacyCacheBytes int64               `json:"legacyCacheBytes"`
+	Quota            *AssistantQuotaInfo `json:"quota,omitempty"`
+}
+
+// ── CraftDeck Connect ─────────────────────────────────────
+
+// ConnectPortSpec describes one required port/protocol mapping for a Minecraft server session.
+type ConnectPortSpec struct {
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"` // "TCP" | "UDP"
+	Role     string `json:"role"`     // "java" | "bedrock_signal" | "bedrock_udp" | "bedrock_raknet"
+}
+
+// ConnectInterfaceInfo summarizes an active OS network interface.
+type ConnectInterfaceInfo struct {
+	Name         string `json:"name"`
+	IPv4         string `json:"ipv4,omitempty"`
+	IPv6         string `json:"ipv6,omitempty"`
+	IsGlobalIPv6 bool   `json:"isGlobalIpv6"`
+	IsVirtual    bool   `json:"isVirtual"`
+}
+
+// ConnectNetworkReport holds the result of local network and router protocol discovery.
+type ConnectNetworkReport struct {
+	Interfaces         []ConnectInterfaceInfo `json:"interfaces"`
+	LocalIPv4          string                 `json:"localIpv4"`
+	LocalIPv6          string                 `json:"localIpv6,omitempty"`
+	HasGlobalIPv6      bool                   `json:"hasGlobalIpv6"`
+	GatewayIPv4        string                 `json:"gatewayIpv4"`
+	WANIPv4            string                 `json:"wanIpv4,omitempty"`
+	WANClass           string                 `json:"wanClass"` // "PUBLIC_CANDIDATE" | "SHARED_POSSIBLE_CGNAT" | "PRIVATE_UPSTREAM_NAT" | "OTHER_NONPUBLIC" | "UNKNOWN"
+	PossibleCGNAT      bool                   `json:"possibleCgnat"`
+	PossibleDoubleNAT  bool                   `json:"possibleDoubleNat"`
+	UPnPAvailable      bool                   `json:"upnpAvailable"`
+	UPnPService        string                 `json:"upnpService,omitempty"`
+	NATPMPAvailable    bool                   `json:"natPmpAvailable"`
+	PCPAvailable       bool                   `json:"pcpAvailable"`
+	ActiveMappingProto string                 `json:"activeMappingProto,omitempty"` // "upnp" | "pcp" | "natpmp" | ""
+	STUNReachable      bool                   `json:"stunReachable"`
+	STUNPublicIPv4     string                 `json:"stunPublicIpv4,omitempty"`
+	STUNLocalUDPPort   int                    `json:"stunLocalUdpPort,omitempty"`
+	STUNMappedPort1    int                    `json:"stunMappedPort1,omitempty"`
+	STUNMappedPort2    int                    `json:"stunMappedPort2,omitempty"`
+	STUNUDPRemapped    bool                   `json:"stunUdpRemapped"`
+	STUNSymmetricNAT   bool                   `json:"stunSymmetricNat"`
+	STUNSocketScope    string                 `json:"stunSocketScope,omitempty"` // "ephemeral_outbound_only"
+	LatencyMs          int                    `json:"latencyMs,omitempty"`
+	Warnings           []string               `json:"warnings"`
+	InspectedAt        string                 `json:"inspectedAt"`
+}
+
+// ConnectEngineSupport describes Java/Bedrock/Crossplay/ViaVersion compatibility for one server engine.
+type ConnectEngineSupport struct {
+	ServerType            ServerType `json:"serverType"`
+	Label                 string     `json:"label"`
+	JavaSupported         bool       `json:"javaSupported"`
+	BedrockSupported      bool       `json:"bedrockSupported"`
+	CrossplaySupported    bool       `json:"crossplaySupported"`
+	GeyserMethod          string     `json:"geyserMethod"` // "plugin" | "mod" | "unsupported"
+	FloodgateSupported    bool       `json:"floodgateSupported"`
+	ViaVersionSupported   bool       `json:"viaVersionSupported"`
+	ViaBackwardsSupported bool       `json:"viaBackwardsSupported"`
+	ViaRewindSupported    bool       `json:"viaRewindSupported"`
+	Notes                 string     `json:"notes"`
+}
+
+// ConnectRelayConfig stores user-configured self-hosted FRP relay settings (never stores secret tokens in JSON).
+type ConnectRelayConfig struct {
+	Enabled       bool   `json:"enabled"`
+	ServerAddr    string `json:"serverAddr,omitempty"`
+	ServerPort    int    `json:"serverPort,omitempty"`
+	FrpcPath      string `json:"frpcPath,omitempty"`
+	ProfileDir    string `json:"profileDir,omitempty"`
+	CertExpiresAt string `json:"certExpiresAt,omitempty"`
+	CertValid     bool   `json:"certValid"`
+}
+
+// ConnectServerConfig persists per-server CraftDeck Connect preferences.
+type ConnectServerConfig struct {
+	Mode            string             `json:"mode"`                      // "auto" | "direct" | "relay" | "lan" | "advanced"
+	Edition         string             `json:"edition"`                   // "java" | "bedrock" | "crossplay"
+	BackwardsCompat bool               `json:"backwardsCompat"`
+	ForwardsCompat  bool               `json:"forwardsCompat"`
+	Transport       string             `json:"transport"`                 // "nethernet" | "both" | "raknet"
+	PreferIPv4Only  bool               `json:"preferIpv4Only"`
+	CustomGateway   string             `json:"customGateway,omitempty"`
+	SessionMinutes  int                `json:"sessionMinutes,omitempty"`
+	Relay           ConnectRelayConfig `json:"relay"`
+}
+
+// ConnectShareRequest authorizes and starts a CraftDeck Connect sharing session.
+type ConnectShareRequest struct {
+	ServerID        string `json:"serverId"`
+	Mode            string `json:"mode"`
+	Edition         string `json:"edition"`
+	AuthorizePorts  bool   `json:"authorizePorts"`
+	SessionMinutes  int    `json:"sessionMinutes"`
+	CustomGateway   string `json:"customGateway,omitempty"`
+	Transport       string `json:"transport,omitempty"`
+	PreferIPv4Only  bool   `json:"preferIpv4Only"`
+	RelayServerIP   string `json:"relayServerIp,omitempty"`
+	RelayServerPort int    `json:"relayServerPort,omitempty"`
+	RelayFrpcPath   string `json:"relayFrpcPath,omitempty"`
+}
+
+// ConnectEvent is emitted over Wails events ("connect:event") and stored in session history.
+type ConnectEvent struct {
+	Event            string            `json:"event"` // INSPECTED | PLAN | MAPPED_UNVERIFIED | PROFILES_ONLY | FRP_CONFIG_VALID | REVIEW_CLEANUP | CLOSED | ERROR | ...
+	ServerID         string            `json:"serverId"`
+	Timestamp        string            `json:"timestamp"`
+	Message          string            `json:"message"`
+	InternetVerified bool              `json:"internetVerified"`
+	Details          map[string]string `json:"details,omitempty"`
+}
+
+// ConnectSessionStatus exposes the live connectivity state of a server instance.
+type ConnectSessionStatus struct {
+	ServerID           string            `json:"serverId"`
+	Active             bool              `json:"active"`
+	Mode               string            `json:"mode"`
+	MethodUsed         string            `json:"methodUsed"` // "direct" | "relay" | "lan" | "ipv6" | ""
+	Edition            string            `json:"edition"`
+	State              string            `json:"state"` // idle | server_started | port_busy | ports_mapped_unverified | local_available | external_pending | java_verified | bedrock_verified | crossplay_verified | relay_required | failed
+	ServerRunning      bool              `json:"serverRunning"`
+	PID                int32             `json:"pid"`
+	LocalIPv4          string            `json:"localIpv4"`
+	PublicIP           string            `json:"publicIp,omitempty"`
+	PublicIPMasked     string            `json:"publicIpMasked,omitempty"`
+	GatewayIPv4        string            `json:"gatewayIpv4,omitempty"`
+	JavaPort           int               `json:"javaPort"`
+	BedrockPort        int               `json:"bedrockPort"`
+	IPv6Available      bool              `json:"ipv6Available"`
+	IPv6Address        string            `json:"ipv6Address,omitempty"`
+	UPnPStatus         string            `json:"upnpStatus"`   // "available" | "unavailable" | "active" | "unknown"
+	PCPStatus          string            `json:"pcpStatus"`    // "available" | "unavailable" | "active" | "unknown"
+	NATPMPStatus       string            `json:"natPmpStatus"` // "available" | "unavailable" | "active" | "unknown"
+	PossibleCGNAT      bool              `json:"possibleCgnat"`
+	PossibleDoubleNAT  bool              `json:"possibleDoubleNat"`
+	LatencyMs          int               `json:"latencyMs,omitempty"`
+	LastExternalCheck              string            `json:"lastExternalCheck,omitempty"`
+	ExternalVerified               bool              `json:"externalVerified"`
+	ExternalVerificationSource     string            `json:"externalVerificationSource,omitempty"` // "" | "manual_declaration"
+	SessionID                      string            `json:"sessionId,omitempty"`
+	JavaExternalConfirmed          bool              `json:"javaExternalConfirmed"`
+	BedrockExternalConfirmed       bool              `json:"bedrockExternalConfirmed"`
+	CrossplaySimultaneousConfirmed bool              `json:"crossplaySimultaneousConfirmed"`
+	STUNSummary                    string            `json:"stunSummary,omitempty"`
+	GeyserTargetMCVersion          string            `json:"geyserTargetMcVersion,omitempty"`
+	ActiveMappings                 []ConnectPortSpec `json:"activeMappings"`
+	GeyserInstalled    bool              `json:"geyserInstalled"`
+	FloodgateInstalled bool              `json:"floodgateInstalled"`
+	ViaInstalled       []string          `json:"viaInstalled"`
+	JavaFlags          []string          `json:"javaFlags"`
+	RelayConfigured    bool              `json:"relayConfigured"`
+	RelayRunning       bool              `json:"relayRunning"`
+	Warnings           []string          `json:"warnings"`
+	LastError          string            `json:"lastError,omitempty"`
+	RecentEvents       []ConnectEvent    `json:"recentEvents"`
+}
+
+// ConnectPilotMetric stores a success proportion and its Wilson 95% confidence interval.
+type ConnectPilotMetric struct {
+	Success      int       `json:"success"`
+	Eligible     int       `json:"eligible"`
+	Pct          float64   `json:"pct"`
+	Wilson95Pct  []float64 `json:"wilson95Pct,omitempty"`
+}
+
+// ConnectPilotReport summarizes a reproducible multi-household field pilot CSV.
+type ConnectPilotReport struct {
+	EligibleSites              int                 `json:"eligibleSites"`
+	DirectCrossplay            ConnectPilotMetric  `json:"directCrossplay"`
+	DirectJava                 ConnectPilotMetric  `json:"directJava"`
+	DirectBedrock              ConnectPilotMetric  `json:"directBedrock"`
+	RelayRecovery              ConnectPilotMetric  `json:"relayRecovery"`
+	RelayJava                  ConnectPilotMetric  `json:"relayJava"`
+	RelayBedrock               ConnectPilotMetric  `json:"relayBedrock"`
+	RescuedByRelay             int                 `json:"rescuedByRelay"`
+	MissingRelayTests          int                 `json:"missingRelayTests"`
+	HybridGlobal               *ConnectPilotMetric `json:"hybridGlobal,omitempty"`
+	ObservedMinimumHybridPct   float64             `json:"observedMinimumHybridPct"`
+}
+
+// ── Portable .craftdeck Server Packages & Google Drive ─────
+
+// ExportPackageOptions controls which sections of a server are packed into a .craftdeck archive.
+type ExportPackageOptions struct {
+	IncludeWorlds  bool `json:"includeWorlds"`
+	IncludeAddons  bool `json:"includeAddons"`
+	IncludeEngine  bool `json:"includeEngine"`
+	IncludeLogs    bool `json:"includeLogs"`
+	IncludeBackups bool `json:"includeBackups"`
+}
+
+// CraftDeckManifest is embedded at craftdeck-manifest.json inside every .craftdeck package.
+// Strictly excludes machine-specific paths, webhooks, tokens, API keys, and profile IDs.
+type CraftDeckManifest struct {
+	Format            string               `json:"format"`
+	Version           int                  `json:"version"`
+	AppVersion        string               `json:"appVersion"`
+	CreatedAt         string               `json:"createdAt"`
+	Name              string               `json:"name"`
+	Icon              string               `json:"icon,omitempty"`
+	AccentColor       string               `json:"accentColor,omitempty"`
+	Tags              []string             `json:"tags,omitempty"`
+	ServerType        ServerType           `json:"serverType"`
+	MCVersion         string               `json:"mcVersion"`
+	Build             string               `json:"build,omitempty"`
+	LaunchMode        LaunchMode           `json:"launchMode"`
+	JarFile           string               `json:"jarFile,omitempty"`
+	ArgsFile          string               `json:"argsFile,omitempty"`
+	Port              int                  `json:"port"`
+	MemoryMB          int                  `json:"memoryMB"`
+	JvmPreset         string               `json:"jvmPreset,omitempty"`
+	CustomArgs        string               `json:"customArgs,omitempty"`
+	QuickCommands     []QuickCommand       `json:"quickCommands,omitempty"`
+	Options           ExportPackageOptions `json:"options"`
+	FileCount         int                  `json:"fileCount"`
+	UncompressedBytes int64                `json:"uncompressedBytes"`
+}
+
+// PackageProgress streams export/import and Google Drive transfer progress to the UI.
+type PackageProgress struct {
+	Operation      string  `json:"operation"` // "export-local" | "export-drive" | "import-local" | "import-drive"
+	Phase          string  `json:"phase"`     // "scanning" | "packing" | "uploading" | "downloading" | "extracting" | "installing-engine" | "done" | "canceled" | "error"
+	Message        string  `json:"message"`
+	Percent        float64 `json:"percent"` // 0..1 or -1 for indeterminate
+	ProcessedBytes int64   `json:"processedBytes"`
+	TotalBytes     int64   `json:"totalBytes"`
+	ProcessedFiles int     `json:"processedFiles"`
+	TotalFiles     int     `json:"totalFiles"`
+	SpeedBps       float64 `json:"speedBps"`
+}
+
+// PackageExportResult summarizes a completed local or Google Drive .craftdeck export.
+type PackageExportResult struct {
+	Destination  string `json:"destination"` // "local" | "drive"
+	LocalPath    string `json:"localPath,omitempty"`
+	DriveFileID  string `json:"driveFileId,omitempty"`
+	DriveWebLink string `json:"driveWebLink,omitempty"`
+	FileName     string `json:"fileName"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	FileCount    int    `json:"fileCount"`
+}
+
+// PackageInspectResult contains preview metadata from a selected local .craftdeck archive.
+type PackageInspectResult struct {
+	Path      string            `json:"path"`
+	FileName  string            `json:"fileName"`
+	SizeBytes int64             `json:"sizeBytes"`
+	Manifest  CraftDeckManifest `json:"manifest"`
+}
+
+// GoogleDriveStatus describes the desktop app's direct Google Drive OAuth2 connection state.
+type GoogleDriveStatus struct {
+	Connected       bool   `json:"connected"`
+	LoginPending    bool   `json:"loginPending"`
+	Configured      bool   `json:"configured"`
+	AuthMode        string `json:"authMode"` // "portal" | "custom" | "none"
+	HasCustomClient bool   `json:"hasCustomClient"`
+	Email           string `json:"email,omitempty"`
+	DisplayName     string `json:"displayName,omitempty"`
+	AvatarURL       string `json:"avatarUrl,omitempty"`
+	FolderName      string `json:"folderName"`
+	StorageBackend  string `json:"storageBackend"`
+	ClientIDHint    string `json:"clientIdHint,omitempty"`
+}
+
+// DriveStorageQuota reports the authenticated user's Google Drive storage capacity and free space.
+type DriveStorageQuota struct {
+	LimitBytes     int64 `json:"limitBytes"`     // 0 means unlimited
+	UsageBytes     int64 `json:"usageBytes"`
+	AvailableBytes int64 `json:"availableBytes"` // -1 means unlimited
+}
+
+// DrivePackageFile represents a .craftdeck server package stored in the user's Google Drive folder.
+type DrivePackageFile struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	SizeBytes     int64  `json:"sizeBytes"`
+	ModifiedAt    string `json:"modifiedAt"`
+	WebViewLink   string `json:"webViewLink,omitempty"`
+	ServerName    string `json:"serverName,omitempty"`
+	ServerType    string `json:"serverType,omitempty"`
+	MCVersion     string `json:"mcVersion,omitempty"`
+	IncludeEngine bool   `json:"includeEngine"`
 }

@@ -29,6 +29,16 @@ export type ServerIconKey =
   | 'nb_glacier'
   | 'nb_sakura'
   | 'nb_cyberpunk'
+  | 'nb_deepdark'
+  | 'nb_aether'
+  | 'nb_lush'
+  | 'nb_ocean'
+  | 'nb_volcano'
+  | 'nb_aurora'
+  | 'nb_desert'
+  | 'nb_steampunk'
+  | 'nb_medieval'
+  | 'nb_synthwave'
   | 'emerald'
   | 'nether'
   | 'sword'
@@ -59,6 +69,16 @@ export const SERVER_ICONS: Array<{ key: ServerIconKey; label: string }> = [
   { key: 'nb_glacier', label: 'Glaciar' },
   { key: 'nb_sakura', label: 'Sakura' },
   { key: 'nb_cyberpunk', label: 'Neón' },
+  { key: 'nb_deepdark', label: 'Abismo' },
+  { key: 'nb_aether', label: 'Éter' },
+  { key: 'nb_lush', label: 'Frondosa' },
+  { key: 'nb_ocean', label: 'Abisal' },
+  { key: 'nb_volcano', label: 'Volcán' },
+  { key: 'nb_aurora', label: 'Aurora' },
+  { key: 'nb_desert', label: 'Oasis' },
+  { key: 'nb_steampunk', label: 'Vapor' },
+  { key: 'nb_medieval', label: 'Fortaleza' },
+  { key: 'nb_synthwave', label: 'Synth' },
   // Classic & thematic icons
   { key: 'emerald', label: 'Esmeralda' },
   { key: 'nether', label: 'Portal' },
@@ -82,6 +102,16 @@ const BUNDLED_IMAGE_ICONS: Partial<Record<ServerIconKey, string>> = {
   nb_glacier: './icons/nb_glacier.webp',
   nb_sakura: './icons/nb_sakura.webp',
   nb_cyberpunk: './icons/nb_cyberpunk.webp',
+  nb_deepdark: './icons/nb_deepdark.webp',
+  nb_aether: './icons/nb_aether.webp',
+  nb_lush: './icons/nb_lush.webp',
+  nb_ocean: './icons/nb_ocean.webp',
+  nb_volcano: './icons/nb_volcano.webp',
+  nb_aurora: './icons/nb_aurora.webp',
+  nb_desert: './icons/nb_desert.webp',
+  nb_steampunk: './icons/nb_steampunk.webp',
+  nb_medieval: './icons/nb_medieval.webp',
+  nb_synthwave: './icons/nb_synthwave.webp',
 };
 
 export function defaultIconForType(serverType: string): ServerIconKey {
@@ -341,6 +371,7 @@ export type UIIconName =
   | 'upload'
   | 'tag'
   | 'volume'
+  | 'volumeOff'
   | 'edit'
   | 'shield'
   | 'send'
@@ -387,6 +418,7 @@ const UI_PATHS: Record<UIIconName, string> = {
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17,8 12,3 7,8"/><line x1="12" y1="3" x2="12" y2="15"/>',
   tag: '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
   volume: '<polygon points="11,5 6,9 2,9 2,15 6,15 11,19"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  volumeOff: '<polygon points="11,5 6,9 2,9 2,15 6,15 11,19"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>',
   edit: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>',
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
   send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22,2 15,22 11,13 2,9"/>',

@@ -15,7 +15,7 @@ import (
 	"minecraft-server-manager/internal/paths"
 )
 
-const SettingsSchemaVersion = 6
+const SettingsSchemaVersion = 8
 
 var (
 	hexColorRe     = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
@@ -77,8 +77,16 @@ func DefaultSettings() model.AppSettings {
 		UserNickname:           "",
 		DashboardTitle:         "",
 		SoundEnabled:           true,
+		SoundVolume:            70,
 		NotifyOnStart:          true,
+		NotifyOnStop:           true,
 		NotifyOnPlayerJoin:     true,
+		NotifyOnPlayerLeave:    true,
+		NotifyOnChat:           true,
+		NotifyOnError:          true,
+		NotifyOnWarn:           false,
+		NotifyOnLag:            true,
+		NotifyOnCommand:        true,
 		NotifyOnCrash:          true,
 		GlobalMacros:           nil,
 		AssistantMode:          "cloud",
@@ -86,6 +94,8 @@ func DefaultSettings() model.AppSettings {
 		DiscordEnabled:         true,
 		DiscordShowServerName:  true,
 		DiscordShowPlayerCount: true,
+		UpdateChannel:          "stable",
+		ShowLegacyTunnels:      true,
 	}
 }
 
@@ -106,6 +116,49 @@ func SanitizeHexColor(raw string) string {
 		return strings.ToLower(s)
 	}
 	return ""
+}
+
+// SanitizeMotdTemplates cleans and bounds user-defined reusable MOTD templates.
+func SanitizeMotdTemplates(list []model.MotdTemplate) []model.MotdTemplate {
+	if len(list) == 0 {
+		return nil
+	}
+	nameRepl := strings.NewReplacer("\r", "", "\n", "", "\x00", "")
+	contentRepl := strings.NewReplacer("\r\n", "\n", "\r", "\n", "\x00", "")
+	out := make([]model.MotdTemplate, 0, len(list))
+	for i, item := range list {
+		if len(out) >= 30 {
+			break
+		}
+		name := clampUTF8(strings.TrimSpace(nameRepl.Replace(item.Name)), 36)
+		rawContent := strings.TrimSpace(contentRepl.Replace(item.Content))
+		if rawContent != "" {
+			parts := strings.Split(rawContent, "\n")
+			if len(parts) > 2 {
+				rawContent = strings.Join(parts[:2], "\n")
+			}
+		}
+		content := clampUTF8(rawContent, 300)
+		if name == "" || content == "" {
+			continue
+		}
+		id := strings.TrimSpace(nameRepl.Replace(item.ID))
+		if id == "" {
+			id = fmt.Sprintf("motd-%d", i+1)
+		}
+		if len(id) > 48 {
+			id = id[:48]
+		}
+		out = append(out, model.MotdTemplate{
+			ID:      id,
+			Name:    name,
+			Content: content,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // SanitizeQuickCommands cleans and bounds user-defined single-line console macros.
@@ -195,6 +248,13 @@ func sanitizeSettings(s *model.AppSettings) {
 	if s.ConsoleFontSize > 18 {
 		s.ConsoleFontSize = 18
 	}
+	if s.SoundVolume == 0 {
+		s.SoundVolume = 70
+	} else if s.SoundVolume < 5 {
+		s.SoundVolume = 5
+	} else if s.SoundVolume > 100 {
+		s.SoundVolume = 100
+	}
 	s.UserNickname = strings.TrimSpace(s.UserNickname)
 	if len(s.UserNickname) > 24 {
 		s.UserNickname = s.UserNickname[:24]
@@ -209,6 +269,7 @@ func sanitizeSettings(s *model.AppSettings) {
 		s.CurseForgeAPIKey = s.CurseForgeAPIKey[:256]
 	}
 	s.GlobalMacros = SanitizeQuickCommands(s.GlobalMacros)
+	s.MotdTemplates = SanitizeMotdTemplates(s.MotdTemplates)
 
 	switch s.AssistantMode {
 	case "cloud", "instant", "external":
@@ -260,6 +321,42 @@ func sanitizeSettings(s *model.AppSettings) {
 			s.DiscordProfile = &p
 		}
 	}
+	if s.AccountProfile != nil {
+		ap := *s.AccountProfile
+		ap.ID = strings.TrimSpace(ctrlReplacer.Replace(ap.ID))
+		ap.Email = strings.TrimSpace(ctrlReplacer.Replace(ap.Email))
+		ap.Username = strings.TrimSpace(ctrlReplacer.Replace(ap.Username))
+		ap.DisplayName = strings.TrimSpace(ctrlReplacer.Replace(ap.DisplayName))
+		ap.AvatarURL = strings.TrimSpace(ctrlReplacer.Replace(ap.AvatarURL))
+		ap.MinecraftUUID = strings.TrimSpace(ctrlReplacer.Replace(ap.MinecraftUUID))
+		ap.MinecraftUsername = strings.TrimSpace(ctrlReplacer.Replace(ap.MinecraftUsername))
+		ap.DiscordID = strings.TrimSpace(ctrlReplacer.Replace(ap.DiscordID))
+		ap.DiscordUsername = strings.TrimSpace(ctrlReplacer.Replace(ap.DiscordUsername))
+		ap.Role = strings.TrimSpace(ctrlReplacer.Replace(ap.Role))
+		ap.Plan = strings.TrimSpace(ctrlReplacer.Replace(ap.Plan))
+		ap.AIQuotaTier = strings.TrimSpace(ctrlReplacer.Replace(ap.AIQuotaTier))
+		ap.LastSyncAt = strings.TrimSpace(ctrlReplacer.Replace(ap.LastSyncAt))
+		if len(ap.ID) > 64 {
+			ap.ID = ap.ID[:64]
+		}
+		if len(ap.DisplayName) > 64 {
+			ap.DisplayName = ap.DisplayName[:64]
+		}
+		if ap.AvatarURL != "" && !strings.HasPrefix(ap.AvatarURL, "https://") {
+			ap.AvatarURL = ""
+		}
+		if ap.ID == "" {
+			s.AccountProfile = nil
+		} else {
+			s.AccountProfile = &ap
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(s.UpdateChannel), "beta") && s.AccountProfile != nil && s.AccountProfile.ID != "" {
+		s.UpdateChannel = "beta"
+	} else {
+		s.UpdateChannel = "stable"
+	}
+	ensureProfilesInSettings(s)
 }
 
 // SanitizeLoopbackURL ensures an external local AI endpoint URL strictly targets loopback (127.0.0.1, localhost, or ::1).
@@ -315,18 +412,12 @@ func (ss *SettingsStore) load() error {
 func (ss *SettingsStore) Get() model.AppSettings {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
-	return ss.settings
+	return cloneAppSettings(ss.settings)
 }
 
-// Save validates and persists updated settings.
-func (ss *SettingsStore) Save(next model.AppSettings) (model.AppSettings, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-
-	sanitizeSettings(&next)
-
+func (ss *SettingsStore) writeLocked(next model.AppSettings) error {
 	if err := os.MkdirAll(filepath.Dir(ss.filePath), 0o700); err != nil {
-		return ss.settings, err
+		return err
 	}
 	payload := persistedSettings{
 		SchemaVersion: SettingsSchemaVersion,
@@ -334,18 +425,41 @@ func (ss *SettingsStore) Save(next model.AppSettings) (model.AppSettings, error)
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
-		return ss.settings, err
+		return err
 	}
 	tmp := ss.filePath + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return ss.settings, err
+		return err
 	}
 	_ = os.Remove(ss.filePath)
-	if err := os.Rename(tmp, ss.filePath); err != nil {
+	return os.Rename(tmp, ss.filePath)
+}
+
+// Save validates and persists updated settings.
+func (ss *SettingsStore) Save(next model.AppSettings) (model.AppSettings, error) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+
+	if len(next.Profiles) == 0 && len(ss.settings.Profiles) > 0 {
+		next.Profiles = cloneProfiles(ss.settings.Profiles)
+		next.ActiveProfileID = ss.settings.ActiveProfileID
+	} else {
+		next.Profiles = cloneProfiles(next.Profiles)
+	}
+
+	sanitizeSettings(&next)
+
+	// Mirror top-level cosmetic/language/alert/macro/nickname fields into the active profile.
+	if idx := findProfileIndex(next.Profiles, next.ActiveProfileID); idx >= 0 {
+		next.Profiles[idx].Prefs = extractProfilePrefs(next)
+		next.Profiles[idx].MinecraftNick = strings.TrimSpace(next.UserNickname)
+	}
+
+	if err := ss.writeLocked(next); err != nil {
 		return ss.settings, err
 	}
 	ss.settings = next
-	return ss.settings, nil
+	return cloneAppSettings(ss.settings), nil
 }
 
 // ExportThemeProfileJSON builds a portable JSON profile containing appearance settings.

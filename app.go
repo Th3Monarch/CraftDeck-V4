@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -22,17 +23,22 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"minecraft-server-manager/internal/account"
 	"minecraft-server-manager/internal/assistant"
 	"minecraft-server-manager/internal/backup"
+	"minecraft-server-manager/internal/connect"
+	"minecraft-server-manager/internal/craftdeckpkg"
 	"minecraft-server-manager/internal/curseforge"
 	"minecraft-server-manager/internal/diagnostics"
 	"minecraft-server-manager/internal/discord"
 	"minecraft-server-manager/internal/downloader"
 	"minecraft-server-manager/internal/files"
+	"minecraft-server-manager/internal/gdrive"
 	"minecraft-server-manager/internal/java"
 	"minecraft-server-manager/internal/media"
 	"minecraft-server-manager/internal/model"
@@ -59,9 +65,12 @@ type App struct {
 	curseforge *curseforge.Service
 	modpacks   *modpacks.Service
 	network    *network.Manager
+	connect    *connect.Service
 	runner     *runner.Manager
 	scheduler  *scheduler.Service
 	assistant  *assistant.Service
+	account    *account.Service
+	gdrive     *gdrive.Service
 	discord    *discord.Service
 	trayCtrl        *tray.Controller
 	trayNoticeShown atomic.Bool
@@ -70,6 +79,13 @@ type App struct {
 	dlMu     sync.Mutex
 	dlCancel context.CancelFunc
 	dlActive bool
+
+	pkgMu     sync.Mutex
+	pkgCancel context.CancelFunc
+	pkgActive bool
+
+	pendingPkgMu   sync.Mutex
+	pendingPkgPath string
 
 	opMu      sync.Mutex
 	activeOps map[string]bool
@@ -109,6 +125,8 @@ func NewApp() *App {
 		settingsPath = "settings.json"
 	}
 	settingsStore := store.NewSettingsStore(settingsPath)
+	defaultProfileID := settingsStore.EnsureProfilesReady()
+	_ = st.AssignOrphanServers(defaultProfileID)
 
 	mediaDir, err := media.DefaultMediaDir()
 	if err != nil {
@@ -120,19 +138,34 @@ func NewApp() *App {
 	mrSvc := modrinth.NewService()
 	dlSvc := downloader.NewService()
 	a := &App{
-		store:      st,
-		settings:   settingsStore,
-		media:      mediaStore,
-		downloader: dlSvc,
-		modrinth:   mrSvc,
-		curseforge: cfSvc,
-		modpacks:   modpacks.NewService(mrSvc, cfSvc, dlSvc),
+		store:          st,
+		settings:       settingsStore,
+		media:          mediaStore,
+		downloader:     dlSvc,
+		modrinth:       mrSvc,
+		curseforge:     cfSvc,
+		modpacks:       modpacks.NewService(mrSvc, cfSvc, dlSvc),
+		pendingPkgPath: craftdeckpkg.FindPackageArg(os.Args[1:]),
 	}
 
 	a.network = network.NewManager(func(ts model.TunnelStatus) {
 		if a.ctx != nil {
 			wailsRuntime.EventsEmit(a.ctx, "tunnel:status", ts)
 		}
+	})
+
+	a.connect = connect.NewService(connect.Hooks{
+		GetServer:    a.store.Get,
+		SaveServer:   a.store.Update,
+		ResolvePorts: a.resolveServerPorts,
+		GetServerStatus: func(id string) model.ServerStatus {
+			return a.GetServerStatus(id)
+		},
+		OnEvent: func(ev model.ConnectEvent) {
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "connect:event", ev)
+			}
+		},
 	})
 
 	a.scheduler = scheduler.New(scheduler.Hooks{
@@ -169,6 +202,9 @@ func NewApp() *App {
 			}
 		},
 		OnExit: func(serverID string, intentional bool, exitErr error) {
+			if a.connect != nil {
+				a.connect.OnServerExited(serverID)
+			}
 			a.scheduler.OnServerExited(serverID, intentional, exitErr)
 		},
 	})
@@ -181,7 +217,12 @@ func NewApp() *App {
 			sys := a.GetSystemInfo()
 			snap.TotalRAMMB = sys.TotalRAMMB
 			snap.RecommendedMaxMB = sys.RecommendedMaxMB
+			snap.CPUCores = goruntime.NumCPU()
 			snap.DefaultBaseDir = sys.DefaultBaseDir
+			snap.DesktopDir = assistant.UserKnownFolder("desktop")
+			snap.DownloadsDir = assistant.UserKnownFolder("downloads")
+			snap.DocumentsDir = assistant.UserKnownFolder("documents")
+			snap.DriveConnected = a.gdrive != nil && a.gdrive.Status().Connected
 			if vm, verr := mem.VirtualMemory(); verr == nil && vm != nil {
 				snap.AvailRAMMB = int(vm.Available / (1024 * 1024))
 			}
@@ -197,7 +238,7 @@ func NewApp() *App {
 			snap.TunnelPublicAddr = ts.PublicAddress
 			snap.TunnelRunning = ts.Running
 
-			for _, s := range a.store.List() {
+			for _, s := range a.store.ListByProfile(a.settings.ActiveProfileID()) {
 				snap.Servers = append(snap.Servers, assistant.ServerBrief{
 					ID:        s.ID,
 					Name:      s.Name,
@@ -218,15 +259,42 @@ func NewApp() *App {
 					snap.MCVersion = inst.MCVersion
 					snap.MemoryMB = inst.MemoryMB
 					snap.Port = inst.Port
+					snap.JvmPreset = inst.JvmPreset
 					st := a.runner.GetStatus(serverID, inst.MemoryMB)
 					snap.Running = st.Running
 					snap.ExitMessage = st.ExitMessage
+					snap.CPUPercent = st.CPUPercent
+					snap.MemoryUsedMB = int(st.MemoryUsedMB)
+					snap.PlayerCount = st.PlayerCount
+					snap.Players = st.Players
+					snap.UptimeSec = st.UptimeSec
+					snap.ModCount = countJarFilesInDir(filepath.Join(inst.Dir, "mods"))
+					snap.PluginCount = countJarFilesInDir(filepath.Join(inst.Dir, "plugins"))
+					if props, perr := serverfiles.LoadProperties(inst.Dir); perr == nil && len(props) > 0 {
+						filtered := make(map[string]string, len(props))
+						for k, v := range props {
+							if assistant.IsAllowedPropertyKey(k) {
+								filtered[strings.ToLower(strings.TrimSpace(k))] = v
+							}
+						}
+						snap.Properties = filtered
+					}
 					lines := a.runner.GetConsoleLines(serverID)
 					snap.Diagnostics = a.analyzeInstanceDiagnostics(inst, lines)
 					snap.RecentErrorLines = assistant.SanitizeConsoleExcerpts(lines, 20)
 				}
 			}
 			return snap
+		},
+		GetAuthToken: func(ctx context.Context) string {
+			if a.account == nil || !a.account.IsLoggedIn() {
+				return ""
+			}
+			tok, _, err := a.account.GetAccessToken(ctx)
+			if err != nil {
+				return ""
+			}
+			return tok
 		},
 		OnChunk: func(ev model.AssistantChunkEvent) {
 			if a.ctx != nil {
@@ -285,6 +353,40 @@ func NewApp() *App {
 		},
 	})
 
+	a.account = account.NewService(account.Hooks{
+		GetSettings:  a.settings.Get,
+		SaveSettings: a.settings.Save,
+		OpenBrowser: func(url string) {
+			if a.ctx != nil {
+				wailsRuntime.BrowserOpenURL(a.ctx, url)
+			}
+		},
+		OnStatusChange: func(st model.AccountStatus) {
+			if a.assistant != nil {
+				a.assistant.ClearQuotaCache()
+			}
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "account:status", st)
+			}
+		},
+	})
+
+	a.gdrive = gdrive.NewService(gdrive.Hooks{
+		OpenBrowser: func(url string) {
+			if a.ctx != nil {
+				wailsRuntime.BrowserOpenURL(a.ctx, url)
+			}
+		},
+		GetLanguage: func() string {
+			return a.settings.Get().Language
+		},
+		OnStatusChange: func(st model.GoogleDriveStatus) {
+			if a.ctx != nil {
+				wailsRuntime.EventsEmit(a.ctx, "gdrive:status", st)
+			}
+		},
+	})
+
 	return a
 }
 
@@ -308,15 +410,33 @@ func (a *App) quitApp() {
 	}
 }
 
-func (a *App) onSecondInstanceLaunch(_ options.SecondInstanceData) {
+func (a *App) onSecondInstanceLaunch(data options.SecondInstanceData) {
 	a.showWindow()
+	if pkgPath := craftdeckpkg.FindPackageArg(data.Args); pkgPath != "" {
+		a.pendingPkgMu.Lock()
+		a.pendingPkgPath = pkgPath
+		a.pendingPkgMu.Unlock()
+		if a.ctx != nil {
+			wailsRuntime.EventsEmit(a.ctx, "package:open-file", pkgPath)
+		}
+	}
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	go updater.CleanupOldPortableExe()
+	go func() {
+		_, _ = craftdeckpkg.RegisterFileAssociation("")
+	}()
 	a.scheduler.Start()
 	if a.discord != nil {
 		a.discord.Start(ctx)
+	}
+	if a.account != nil {
+		a.account.Start(ctx)
+	}
+	if a.gdrive != nil {
+		a.gdrive.Start(ctx)
 	}
 	a.trayCtrl = tray.Start("CraftDeck — Minecraft Server Manager", tray.Callbacks{
 		OnShow: a.showWindow,
@@ -391,13 +511,23 @@ func (a *App) beforeClose(ctx context.Context) bool {
 
 func (a *App) shutdown(_ context.Context) {
 	a.CancelInstall()
+	a.CancelPackageOp()
 	if a.assistant != nil {
 		a.assistant.Shutdown()
 	}
 	if a.discord != nil {
 		a.discord.Shutdown()
 	}
+	if a.account != nil {
+		a.account.Shutdown()
+	}
+	if a.gdrive != nil {
+		a.gdrive.Shutdown()
+	}
 	a.scheduler.Stop()
+	if a.connect != nil {
+		a.connect.Shutdown()
+	}
 	a.network.Shutdown()
 	a.runner.StopAll()
 	if a.trayCtrl != nil {
@@ -419,6 +549,120 @@ func (a *App) SaveAppSettings(next model.AppSettings) (model.AppSettings, error)
 		a.discord.SyncActivity()
 	}
 	return saved, err
+}
+
+// ── Workspace Profiles (Netflix-style sub-profiles) ───────
+
+func (a *App) buildWorkspaceProfilesState() model.WorkspaceProfilesState {
+	cfg := a.settings.Get()
+	allServers := a.store.List()
+	serverCounts := make(map[string]int, len(cfg.Profiles))
+	runningCounts := make(map[string]int, len(cfg.Profiles))
+	for _, inst := range allServers {
+		serverCounts[inst.ProfileID]++
+		if a.runner != nil && a.runner.IsRunning(inst.ID) {
+			runningCounts[inst.ProfileID]++
+		}
+	}
+
+	summaries := make([]model.WorkspaceProfileSummary, 0, len(cfg.Profiles))
+	for _, p := range cfg.Profiles {
+		summaries = append(summaries, model.WorkspaceProfileSummary{
+			WorkspaceProfile: p,
+			ServerCount:      serverCounts[p.ID],
+			RunningCount:     runningCounts[p.ID],
+		})
+	}
+
+	state := model.WorkspaceProfilesState{
+		ActiveProfileID: cfg.ActiveProfileID,
+		Profiles:        summaries,
+	}
+	if a.account != nil {
+		acc := a.account.Status()
+		state.AccountLoggedIn = acc.LoggedIn
+		if acc.Profile != nil {
+			state.AccountEmail = acc.Profile.Email
+			state.AccountAvatar = acc.Profile.AvatarURL
+			if strings.TrimSpace(acc.Profile.DisplayName) != "" {
+				state.AccountName = acc.Profile.DisplayName
+			} else if strings.TrimSpace(acc.Profile.MinecraftUsername) != "" {
+				state.AccountName = acc.Profile.MinecraftUsername
+			} else if strings.TrimSpace(acc.Profile.Username) != "" {
+				state.AccountName = acc.Profile.Username
+			} else {
+				state.AccountName = acc.Profile.Email
+			}
+		}
+	}
+	return state
+}
+
+func (a *App) emitProfilesChanged() model.WorkspaceProfilesState {
+	st := a.buildWorkspaceProfilesState()
+	if a.ctx != nil {
+		wailsRuntime.EventsEmit(a.ctx, "profiles:changed", st)
+	}
+	return st
+}
+
+// GetWorkspaceProfiles returns all workspace sub-profiles with live server counts and CraftDeck Cloud header info.
+func (a *App) GetWorkspaceProfiles() model.WorkspaceProfilesState {
+	return a.buildWorkspaceProfilesState()
+}
+
+// SwitchWorkspaceProfile activates a different workspace profile and returns its settings and servers.
+func (a *App) SwitchWorkspaceProfile(profileID string) (model.WorkspaceSwitchResult, error) {
+	prof, settings, err := a.settings.SwitchProfile(profileID)
+	if err != nil {
+		return model.WorkspaceSwitchResult{}, err
+	}
+	if a.discord != nil {
+		a.discord.SyncActivity()
+	}
+	st := a.emitProfilesChanged()
+	return model.WorkspaceSwitchResult{
+		Profile:  prof,
+		Settings: settings,
+		Servers:  a.store.ListByProfile(prof.ID),
+		State:    st,
+	}, nil
+}
+
+// CreateWorkspaceProfile adds a new sub-profile under the shared CraftDeck Cloud account.
+func (a *App) CreateWorkspaceProfile(req model.CreateWorkspaceProfileRequest) (model.WorkspaceProfilesState, error) {
+	if _, _, err := a.settings.CreateProfile(req); err != nil {
+		return a.buildWorkspaceProfilesState(), err
+	}
+	return a.emitProfilesChanged(), nil
+}
+
+// UpdateWorkspaceProfile edits an existing sub-profile's metadata.
+func (a *App) UpdateWorkspaceProfile(req model.UpdateWorkspaceProfileRequest) (model.WorkspaceProfilesState, error) {
+	if _, _, err := a.settings.UpdateProfile(req); err != nil {
+		return a.buildWorkspaceProfilesState(), err
+	}
+	return a.emitProfilesChanged(), nil
+}
+
+// DeleteWorkspaceProfile deletes a sub-profile and reassigns its servers to the primary profile without deleting files.
+func (a *App) DeleteWorkspaceProfile(profileID string) (model.WorkspaceProfilesState, error) {
+	for _, inst := range a.store.ListByProfile(profileID) {
+		if a.runner != nil && a.runner.IsRunning(inst.ID) {
+			return a.buildWorkspaceProfilesState(), fmt.Errorf("detén el servidor %q antes de eliminar este perfil", inst.Name)
+		}
+	}
+	fallbackID, _, err := a.settings.DeleteProfile(profileID)
+	if err != nil {
+		return a.buildWorkspaceProfilesState(), err
+	}
+	if _, err := a.store.ReassignProfileServers(profileID, fallbackID); err != nil {
+		return a.buildWorkspaceProfilesState(), err
+	}
+	if a.discord != nil {
+		a.discord.SyncActivity()
+	}
+	return a.emitProfilesChanged(), nil
 }
 
 // GetAllCustomMedia returns all locally stored customization images as filename -> dataURL.
@@ -459,7 +703,65 @@ func (a *App) ClearAppWallpaper() (model.AppSettings, error) {
 	return a.settings.Save(cur)
 }
 
-// UploadServerCustomIcon uploads and resizes a custom 128x128 PNG icon for a server profile.
+// PickImageForIcon opens a file dialog (PNG, JPG, WebP, GIF) and inspects its dimensions/format before conversion.
+func (a *App) PickImageForIcon() (model.IconInspectResult, error) {
+	picked, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title: "Seleccionar imagen para el icono",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Imágenes (PNG, JPG, WebP, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif"},
+		},
+	})
+	if err != nil || picked == "" {
+		return model.IconInspectResult{}, err
+	}
+	return media.InspectImage(picked)
+}
+
+// PreviewConvertedIcon converts srcPath to a square PNG preview (64x64 for Minecraft or 256x256 for CraftDeck)
+// with optional clockwise rotation (multiples of 90 deg) and horizontal/vertical flip.
+func (a *App) PreviewConvertedIcon(srcPath string, targetSize int, fitMode string, pixelArt bool, rotateDeg int, flipH bool, flipV bool) (model.IconConvertPreview, error) {
+	if targetSize != 64 {
+		targetSize = 256
+	}
+	mode := "cover"
+	if strings.EqualFold(strings.TrimSpace(fitMode), "contain") {
+		mode = "contain"
+	}
+	pngBytes, _, _, _, err := media.ConvertImageToSquarePNGTransformed(srcPath, targetSize, mode, pixelArt, rotateDeg, flipH, flipV)
+	if err != nil {
+		return model.IconConvertPreview{}, err
+	}
+	return model.IconConvertPreview{
+		TargetSize: targetSize,
+		FitMode:    mode,
+		PixelArt:   pixelArt,
+		DataURL:    "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
+		OutBytes:   len(pngBytes),
+	}, nil
+}
+
+// ApplyServerCustomIcon saves a converted 256x256 PNG icon for a CraftDeck server profile.
+func (a *App) ApplyServerCustomIcon(serverID, srcPath, fitMode string, pixelArt bool, rotateDeg int, flipH bool, flipV bool) (model.MediaUploadResult, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.MediaUploadResult{}, errors.New("servidor no encontrado")
+	}
+	mode := "cover"
+	if strings.EqualFold(strings.TrimSpace(fitMode), "contain") {
+		mode = "contain"
+	}
+	fileName, dataURL, err := a.media.SaveServerIconTransformed(serverID, srcPath, mode, pixelArt, rotateDeg, flipH, flipV)
+	if err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	inst.CustomIcon = fileName
+	if err := a.store.Update(inst); err != nil {
+		return model.MediaUploadResult{}, err
+	}
+	return model.MediaUploadResult{FileName: fileName, DataURL: dataURL}, nil
+}
+
+// UploadServerCustomIcon uploads and resizes a custom 256x256 PNG icon for a server profile.
 func (a *App) UploadServerCustomIcon(serverID string) (model.MediaUploadResult, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
@@ -468,7 +770,7 @@ func (a *App) UploadServerCustomIcon(serverID string) (model.MediaUploadResult, 
 	src, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
 		Title: "Seleccionar ícono personalizado",
 		Filters: []wailsRuntime.FileFilter{
-			{DisplayName: "Imágenes (PNG, JPG, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.gif"},
+			{DisplayName: "Imágenes (PNG, JPG, WebP, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif"},
 		},
 	})
 	if err != nil || src == "" {
@@ -510,7 +812,7 @@ func (a *App) UploadServerBanner(serverID string) (model.MediaUploadResult, erro
 	src, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
 		Title: "Seleccionar banner del servidor",
 		Filters: []wailsRuntime.FileFilter{
-			{DisplayName: "Imágenes (PNG, JPG, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.gif"},
+			{DisplayName: "Imágenes (PNG, JPG, WebP, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif"},
 		},
 	})
 	if err != nil || src == "" {
@@ -583,9 +885,17 @@ func (a *App) ImportThemeProfile() (model.AppSettings, error) {
 	return a.settings.ImportThemeProfileJSON(raw)
 }
 
-// CheckAppUpdate checks GitHub Releases for a newer version of CraftDeck.
+func (a *App) activeUpdateChannel() string {
+	cfg := a.settings.Get()
+	if strings.EqualFold(strings.TrimSpace(cfg.UpdateChannel), "beta") && a.account != nil && a.account.IsLoggedIn() {
+		return "beta"
+	}
+	return "stable"
+}
+
+// CheckAppUpdate checks CraftDeck Cloud (/api/updates) or GitHub Releases for a newer version on the active channel.
 func (a *App) CheckAppUpdate() model.AppUpdateInfo {
-	return updater.CheckAppUpdate(a.ctx)
+	return updater.CheckAppUpdateForChannel(a.ctx, a.activeUpdateChannel())
 }
 
 // InstallAppUpdate verifies SHA-256 and launches the NSIS updater silently, then exits CraftDeck cleanly.
@@ -600,7 +910,8 @@ func (a *App) InstallAppUpdate() error {
 		return errors.New("detén tus servidores activos antes de actualizar CraftDeck")
 	}
 
-	info := updater.CheckAppUpdate(a.ctx)
+	channel := a.activeUpdateChannel()
+	info := updater.CheckAppUpdateForChannel(a.ctx, channel)
 	if !info.HasUpdate {
 		return errors.New("CraftDeck ya está en la versión más reciente")
 	}
@@ -620,9 +931,20 @@ func (a *App) InstallAppUpdate() error {
 	if err != nil {
 		return err
 	}
+	assetKind := "setup"
+	if goruntime.GOOS == "linux" {
+		assetKind = "appimage"
+	} else if info.UpdateMode == "portable" {
+		assetKind = "portable"
+	}
+	go updater.RecordAppUpdateDownload(context.Background(), info.LatestVersion, channel, assetKind)
 	if goruntime.GOOS == "linux" {
 		if err := updater.ApplyAppImageUpdate(installerPath); err != nil {
 			return fmt.Errorf("no se pudo aplicar la actualización AppImage: %w", err)
+		}
+	} else if info.UpdateMode == "portable" {
+		if err := updater.ApplyPortableExeUpdate(installerPath); err != nil {
+			return fmt.Errorf("no se pudo aplicar la actualización portable: %w", err)
 		}
 	} else {
 		if err := updater.LaunchNSISUpdate(installerPath); err != nil {
@@ -673,8 +995,9 @@ func (a *App) GetSystemInfo() model.SystemInfo {
 		TotalRAMMB:       totalMB,
 		RecommendedMaxMB: recMax,
 		DefaultBaseDir:   baseDir,
-		Platform:         goruntime.GOOS,
-		TraySupported:    a.trayCtrl != nil && a.trayCtrl.IsSupported(),
+		Platform:          goruntime.GOOS,
+		TraySupported:     a.trayCtrl != nil && a.trayCtrl.IsSupported(),
+		ConnectLabEnabled: strings.TrimSpace(os.Getenv("CRAFTDECK_ENABLE_CONNECT")) == "1",
 	}
 }
 
@@ -765,9 +1088,9 @@ func (a *App) RemovePortableJava(major int) error {
 
 // ── Instances CRUD & Updater ──────────────────────────────
 
-// ListServers returns all saved server profiles.
+// ListServers returns saved server profiles belonging to the active workspace profile.
 func (a *App) ListServers() []model.ServerInstance {
-	return a.store.List()
+	return a.store.ListByProfile(a.settings.ActiveProfileID())
 }
 
 // ImportServer inspects an existing folder and adds it to the instance list.
@@ -776,6 +1099,7 @@ func (a *App) ImportServer(name, dir string) (model.ServerInstance, error) {
 	if err != nil {
 		return model.ServerInstance{}, err
 	}
+	detected.ProfileID = a.settings.ActiveProfileID()
 	return a.store.Add(detected)
 }
 
@@ -915,10 +1239,531 @@ func (a *App) CloneServer(serverID, newName, destDir string, includeBackups bool
 	}
 	cloned := inst
 	cloned.ID = ""
+	cloned.ProfileID = a.settings.ActiveProfileID()
 	cloned.Name = strings.TrimSpace(newName)
 	cloned.Dir = filepath.Clean(destDir)
 	cloned.CreatedAt = time.Now().Format(time.RFC3339)
 	return a.store.Add(cloned)
+}
+
+// ── Portable .craftdeck Packages & Google Drive ───────────
+
+func (a *App) emitPackageProgress(p model.PackageProgress) {
+	if a.ctx != nil {
+		wailsRuntime.EventsEmit(a.ctx, "package:progress", p)
+	}
+}
+
+func (a *App) beginPackageOp() (context.Context, func(), error) {
+	a.pkgMu.Lock()
+	if a.pkgActive {
+		a.pkgMu.Unlock()
+		return nil, nil, errors.New("ya hay una exportación o importación en curso")
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.pkgCancel = cancel
+	a.pkgActive = true
+	a.pkgMu.Unlock()
+	return ctx, func() {
+		cancel()
+		a.pkgMu.Lock()
+		a.pkgActive = false
+		a.pkgCancel = nil
+		a.pkgMu.Unlock()
+	}, nil
+}
+
+// CancelPackageOp cancels any running .craftdeck export, import, or Google Drive transfer.
+func (a *App) CancelPackageOp() {
+	a.pkgMu.Lock()
+	cancel := a.pkgCancel
+	a.pkgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// GetGoogleDriveStatus returns the direct Google Drive OAuth2 connection state.
+func (a *App) GetGoogleDriveStatus() model.GoogleDriveStatus {
+	if a.gdrive == nil {
+		return model.GoogleDriveStatus{FolderName: gdrive.FolderName}
+	}
+	return a.gdrive.Status()
+}
+
+// SaveGoogleDriveClientConfig saves optional user-provided Google Cloud Desktop OAuth credentials in OS secure storage.
+func (a *App) SaveGoogleDriveClientConfig(clientID, clientSecret string) (model.GoogleDriveStatus, error) {
+	if a.gdrive == nil {
+		return model.GoogleDriveStatus{}, errors.New("servicio de Google Drive no disponible")
+	}
+	return a.gdrive.SaveClientConfig(clientID, clientSecret)
+}
+
+// LoginGoogleDrive opens Google's OAuth2 consent screen (scope: drive.file) and stores the refresh token securely.
+func (a *App) LoginGoogleDrive() (model.GoogleDriveStatus, error) {
+	if a.gdrive == nil {
+		return model.GoogleDriveStatus{}, errors.New("servicio de Google Drive no disponible")
+	}
+	return a.gdrive.Login(a.ctx)
+}
+
+// LogoutGoogleDrive revokes the Google Drive session while preserving any custom OAuth Client ID/Secret.
+func (a *App) LogoutGoogleDrive() error {
+	if a.gdrive == nil {
+		return nil
+	}
+	return a.gdrive.Logout(a.ctx)
+}
+
+// ListGoogleDrivePackages lists .craftdeck packages inside the user's CraftDeck Servers Drive folder.
+func (a *App) ListGoogleDrivePackages() ([]model.DrivePackageFile, error) {
+	if a.gdrive == nil {
+		return nil, errors.New("servicio de Google Drive no disponible")
+	}
+	return a.gdrive.ListPackages(a.ctx)
+}
+
+// DeleteGoogleDrivePackage deletes a .craftdeck package from the user's Google Drive.
+func (a *App) DeleteGoogleDrivePackage(fileID string) error {
+	if a.gdrive == nil {
+		return errors.New("servicio de Google Drive no disponible")
+	}
+	return a.gdrive.DeletePackage(a.ctx, fileID)
+}
+
+func countJarFilesInDir(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".jar") {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) exportServerPackageToPath(serverID, destPath string, opts model.ExportPackageOptions) (model.PackageExportResult, error) {
+	if a.runner.IsRunning(serverID) {
+		return model.PackageExportResult{}, errors.New("detén el servidor antes de exportarlo")
+	}
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.PackageExportResult{}, errors.New("servidor no encontrado")
+	}
+	if !strings.HasSuffix(strings.ToLower(destPath), ".craftdeck") {
+		destPath += ".craftdeck"
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return model.PackageExportResult{}, err
+	}
+
+	ctx, done, err := a.beginPackageOp()
+	if err != nil {
+		return model.PackageExportResult{}, err
+	}
+	defer done()
+
+	manifest, sizeBytes, err := craftdeckpkg.ExportPackage(
+		ctx,
+		inst,
+		a.GetSystemInfo().AppVersion,
+		destPath,
+		opts,
+		"export-local",
+		a.emitPackageProgress,
+	)
+	if err != nil {
+		phase := "error"
+		if errors.Is(err, context.Canceled) {
+			phase = "canceled"
+		}
+		a.emitPackageProgress(model.PackageProgress{Operation: "export-local", Phase: phase, Message: err.Error()})
+		return model.PackageExportResult{}, err
+	}
+	a.emitPackageProgress(model.PackageProgress{
+		Operation:      "export-local",
+		Phase:          "done",
+		Message:        "Paquete exportado correctamente.",
+		Percent:        1,
+		ProcessedBytes: sizeBytes,
+		TotalBytes:     sizeBytes,
+		ProcessedFiles: manifest.FileCount,
+		TotalFiles:     manifest.FileCount,
+	})
+	go func() {
+		_, _ = craftdeckpkg.RegisterFileAssociation("")
+	}()
+	return model.PackageExportResult{
+		Destination: "local",
+		LocalPath:   destPath,
+		FileName:    filepath.Base(destPath),
+		SizeBytes:   sizeBytes,
+		FileCount:   manifest.FileCount,
+	}, nil
+}
+
+// ExportServerPackageLocal packs a stopped server into a local .craftdeck archive chosen via SaveFileDialog.
+func (a *App) ExportServerPackageLocal(serverID string, opts model.ExportPackageOptions) (model.PackageExportResult, error) {
+	if a.runner.IsRunning(serverID) {
+		return model.PackageExportResult{}, errors.New("detén el servidor antes de exportarlo")
+	}
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.PackageExportResult{}, errors.New("servidor no encontrado")
+	}
+	defaultName := craftdeckpkg.SuggestFileName(inst.Name)
+	destPath, err := wailsRuntime.SaveFileDialog(a.ctx, wailsRuntime.SaveDialogOptions{
+		Title:           "Exportar servidor CraftDeck",
+		DefaultFilename: defaultName,
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Paquete de servidor CraftDeck (*.craftdeck)", Pattern: "*.craftdeck"},
+		},
+	})
+	if err != nil || destPath == "" {
+		return model.PackageExportResult{}, err
+	}
+	return a.exportServerPackageToPath(serverID, destPath, opts)
+}
+
+func createSmartTempDir(preferredBaseDir, prefix string) (string, error) {
+	if preferredBaseDir != "" {
+		prefUsage, prefErr := disk.Usage(preferredBaseDir)
+		sysUsage, sysErr := disk.Usage(os.TempDir())
+		usePreferred := prefErr == nil && prefUsage != nil && (sysErr != nil || sysUsage == nil || prefUsage.Free >= sysUsage.Free)
+		if usePreferred {
+			if dir, err := os.MkdirTemp(preferredBaseDir, prefix); err == nil {
+				return dir, nil
+			}
+		}
+	}
+	return os.MkdirTemp("", prefix)
+}
+
+// GetGoogleDriveQuota returns the authenticated user's Google Drive storage quota and available free space.
+func (a *App) GetGoogleDriveQuota() (model.DriveStorageQuota, error) {
+	if a.gdrive == nil || !a.gdrive.Status().Connected {
+		return model.DriveStorageQuota{}, errors.New("Google Drive no conectado")
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+	defer cancel()
+	return a.gdrive.GetStorageQuota(ctx)
+}
+
+// ExportServerPackageToDrive packs a stopped server into a temporary .craftdeck archive and uploads it to Google Drive.
+func (a *App) ExportServerPackageToDrive(serverID string, opts model.ExportPackageOptions) (model.PackageExportResult, error) {
+	if a.gdrive == nil || !a.gdrive.Status().Connected {
+		return model.PackageExportResult{}, errors.New("conecta tu cuenta de Google Drive primero en Ajustes → Cuentas")
+	}
+	if a.runner.IsRunning(serverID) {
+		return model.PackageExportResult{}, errors.New("detén el servidor antes de exportarlo a Google Drive")
+	}
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.PackageExportResult{}, errors.New("servidor no encontrado")
+	}
+
+	ctx, done, err := a.beginPackageOp()
+	if err != nil {
+		return model.PackageExportResult{}, err
+	}
+	defer done()
+
+	tmpDir, err := createSmartTempDir(filepath.Dir(inst.Dir), ".craftdeck-export-*")
+	if err != nil {
+		return model.PackageExportResult{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	fileName := craftdeckpkg.SuggestFileName(inst.Name)
+	tmpPkgPath := filepath.Join(tmpDir, fileName)
+
+	manifest, sizeBytes, err := craftdeckpkg.ExportPackage(
+		ctx,
+		inst,
+		a.GetSystemInfo().AppVersion,
+		tmpPkgPath,
+		opts,
+		"export-drive",
+		a.emitPackageProgress,
+	)
+	if err != nil {
+		phase := "error"
+		if errors.Is(err, context.Canceled) {
+			phase = "canceled"
+		}
+		a.emitPackageProgress(model.PackageProgress{Operation: "export-drive", Phase: phase, Message: err.Error()})
+		return model.PackageExportResult{}, err
+	}
+
+	if quota, qerr := a.gdrive.GetStorageQuota(ctx); qerr == nil && quota.AvailableBytes >= 0 && sizeBytes > quota.AvailableBytes {
+		errMsg := fmt.Sprintf(
+			"espacio insuficiente en Google Drive: el paquete pesa %.2f GB y solo tienes %.2f GB libres (prueba desactivar «Incluir motor del servidor» o libera espacio)",
+			float64(sizeBytes)/(1024*1024*1024),
+			float64(quota.AvailableBytes)/(1024*1024*1024),
+		)
+		a.emitPackageProgress(model.PackageProgress{Operation: "export-drive", Phase: "error", Message: errMsg})
+		return model.PackageExportResult{}, errors.New(errMsg)
+	}
+
+	a.emitPackageProgress(model.PackageProgress{
+		Operation:  "export-drive",
+		Phase:      "uploading",
+		Message:    "Subiendo a Google Drive...",
+		Percent:    0,
+		TotalBytes: sizeBytes,
+	})
+	uploaded, err := a.gdrive.UploadPackage(ctx, tmpPkgPath, manifest, func(doneBytes, totalBytes int64, speedBps float64) {
+		pct := 0.0
+		if totalBytes > 0 {
+			pct = float64(doneBytes) / float64(totalBytes)
+			if pct > 1 {
+				pct = 1
+			}
+		}
+		a.emitPackageProgress(model.PackageProgress{
+			Operation:      "export-drive",
+			Phase:          "uploading",
+			Message:        "Subiendo a Google Drive...",
+			Percent:        pct,
+			ProcessedBytes: doneBytes,
+			TotalBytes:     totalBytes,
+			SpeedBps:       speedBps,
+		})
+	})
+	if err != nil {
+		phase := "error"
+		if errors.Is(err, context.Canceled) {
+			phase = "canceled"
+		}
+		a.emitPackageProgress(model.PackageProgress{Operation: "export-drive", Phase: phase, Message: err.Error()})
+		return model.PackageExportResult{}, err
+	}
+	a.emitPackageProgress(model.PackageProgress{
+		Operation:      "export-drive",
+		Phase:          "done",
+		Message:        "Subido a Google Drive.",
+		Percent:        1,
+		ProcessedBytes: sizeBytes,
+		TotalBytes:     sizeBytes,
+		ProcessedFiles: manifest.FileCount,
+		TotalFiles:     manifest.FileCount,
+	})
+	return model.PackageExportResult{
+		Destination:  "drive",
+		DriveFileID:  uploaded.ID,
+		DriveWebLink: uploaded.WebViewLink,
+		FileName:     uploaded.Name,
+		SizeBytes:    sizeBytes,
+		FileCount:    manifest.FileCount,
+	}, nil
+}
+
+// ConsumePendingPackagePath returns and clears a .craftdeck file passed via double-click / CLI args.
+func (a *App) ConsumePendingPackagePath() string {
+	a.pendingPkgMu.Lock()
+	defer a.pendingPkgMu.Unlock()
+	p := a.pendingPkgPath
+	a.pendingPkgPath = ""
+	return p
+}
+
+// InspectCraftDeckPackage validates a .craftdeck archive path from disk (used when double-clicked in Explorer).
+func (a *App) InspectCraftDeckPackage(pkgPath string) (model.PackageInspectResult, error) {
+	clean := strings.Trim(strings.TrimSpace(pkgPath), `"`)
+	if clean == "" || !strings.HasSuffix(strings.ToLower(clean), ".craftdeck") {
+		return model.PackageInspectResult{}, errors.New("archivo .craftdeck inválido")
+	}
+	return craftdeckpkg.InspectPackage(clean)
+}
+
+// PickCraftDeckPackage opens a file dialog for a .craftdeck package and returns its preview metadata.
+func (a *App) PickCraftDeckPackage() (model.PackageInspectResult, error) {
+	src, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title: "Seleccionar paquete CraftDeck",
+		Filters: []wailsRuntime.FileFilter{
+			{DisplayName: "Paquete de servidor CraftDeck (*.craftdeck)", Pattern: "*.craftdeck"},
+		},
+	})
+	if err != nil || src == "" {
+		return model.PackageInspectResult{}, err
+	}
+	return craftdeckpkg.InspectPackage(src)
+}
+
+func isDownloadableEngine(t model.ServerType) bool {
+	switch t {
+	case model.TypeVanilla, model.TypePaperMC, model.TypePurpur, model.TypeFolia,
+		model.TypeSpigot, model.TypeFabric, model.TypeQuilt, model.TypeForge, model.TypeNeoForge:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) importCraftDeckFromPath(ctx context.Context, pkgPath, name, destDir, operation string) (model.ServerInstance, error) {
+	inst, manifest, err := craftdeckpkg.ImportPackage(ctx, pkgPath, destDir, name, operation, a.emitPackageProgress)
+	if err != nil {
+		return model.ServerInstance{}, err
+	}
+
+	// If the package was exported without the server engine, reinstall the exact version
+	// while preserving the imported server.properties and eula.txt verbatim.
+	if !manifest.Options.IncludeEngine && isDownloadableEngine(manifest.ServerType) && strings.TrimSpace(manifest.MCVersion) != "" {
+		propsPath := filepath.Join(inst.Dir, "server.properties")
+		eulaPath := filepath.Join(inst.Dir, "eula.txt")
+		origProps, propsErr := os.ReadFile(propsPath)
+		origEula, eulaErr := os.ReadFile(eulaPath)
+
+		a.emitPackageProgress(model.PackageProgress{
+			Operation: operation,
+			Phase:     "installing-engine",
+			Message:   fmt.Sprintf("Instalando motor %s %s...", manifest.ServerType, manifest.MCVersion),
+			Percent:   -1,
+		})
+
+		dlInst, dlErr := a.downloader.InstallServer(ctx, model.CreateServerRequest{
+			Name:       inst.Name,
+			Icon:       inst.Icon,
+			Dir:        inst.Dir,
+			Type:       manifest.ServerType,
+			MCVersion:  manifest.MCVersion,
+			Build:      manifest.Build,
+			Port:       inst.Port,
+			MemoryMB:   inst.MemoryMB,
+			JvmPreset:  inst.JvmPreset,
+			AcceptEULA: true,
+			OnlineMode: true,
+		}, func(dp model.DownloadProgress) {
+			a.emitPackageProgress(model.PackageProgress{
+				Operation:      operation,
+				Phase:          "installing-engine",
+				Message:        dp.Message,
+				Percent:        dp.Progress,
+				ProcessedBytes: dp.Downloaded,
+				TotalBytes:     dp.Total,
+				SpeedBps:       dp.SpeedBps,
+			})
+		})
+
+		// Restore original server.properties & eula.txt even if downloader wrote defaults.
+		if propsErr == nil {
+			_ = os.WriteFile(propsPath, origProps, 0o644)
+		}
+		if eulaErr == nil {
+			_ = os.WriteFile(eulaPath, origEula, 0o644)
+		}
+
+		if dlErr != nil {
+			return model.ServerInstance{}, fmt.Errorf("archivos extraídos, pero falló la reinstalación del motor %s %s: %w", manifest.ServerType, manifest.MCVersion, dlErr)
+		}
+		inst.LaunchMode = dlInst.LaunchMode
+		inst.JarFile = dlInst.JarFile
+		inst.ArgsFile = dlInst.ArgsFile
+		inst.Build = dlInst.Build
+	}
+
+	inst.ProfileID = a.settings.ActiveProfileID()
+	saved, err := a.store.Add(inst)
+	if err != nil {
+		return model.ServerInstance{}, err
+	}
+	a.emitPackageProgress(model.PackageProgress{
+		Operation: operation,
+		Phase:     "done",
+		Message:   fmt.Sprintf("Servidor %q importado correctamente.", saved.Name),
+		Percent:   1,
+	})
+	return saved, nil
+}
+
+// ImportServerPackageLocal extracts a local .craftdeck package into an empty folder and registers it in the active profile.
+func (a *App) ImportServerPackageLocal(pkgPath, name, destDir string) (model.ServerInstance, error) {
+	ctx, done, err := a.beginPackageOp()
+	if err != nil {
+		return model.ServerInstance{}, err
+	}
+	defer done()
+
+	saved, err := a.importCraftDeckFromPath(ctx, pkgPath, name, destDir, "import-local")
+	if err != nil {
+		phase := "error"
+		if errors.Is(err, context.Canceled) {
+			phase = "canceled"
+		}
+		a.emitPackageProgress(model.PackageProgress{Operation: "import-local", Phase: phase, Message: err.Error()})
+		return model.ServerInstance{}, err
+	}
+	return saved, nil
+}
+
+// ImportServerPackageFromDrive downloads a .craftdeck package from Google Drive, extracts it, and registers it in the active profile.
+func (a *App) ImportServerPackageFromDrive(fileID, fileName, name, destDir string) (model.ServerInstance, error) {
+	if a.gdrive == nil || !a.gdrive.Status().Connected {
+		return model.ServerInstance{}, errors.New("conecta tu cuenta de Google Drive primero en Ajustes → Cuentas")
+	}
+	ctx, done, err := a.beginPackageOp()
+	if err != nil {
+		return model.ServerInstance{}, err
+	}
+	defer done()
+
+	tmpDir, err := createSmartTempDir(filepath.Dir(destDir), ".craftdeck-import-*")
+	if err != nil {
+		return model.ServerInstance{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	safeName := filepath.Base(strings.TrimSpace(fileName))
+	if safeName == "" || safeName == "." {
+		safeName = "server.craftdeck"
+	}
+	tmpPkgPath := filepath.Join(tmpDir, safeName)
+
+	a.emitPackageProgress(model.PackageProgress{
+		Operation: "import-drive",
+		Phase:     "downloading",
+		Message:   "Descargando desde Google Drive...",
+		Percent:   0,
+	})
+	if _, err := a.gdrive.DownloadPackage(ctx, fileID, tmpPkgPath, func(doneBytes, totalBytes int64, speedBps float64) {
+		pct := -1.0
+		if totalBytes > 0 {
+			pct = float64(doneBytes) / float64(totalBytes)
+			if pct > 1 {
+				pct = 1
+			}
+		}
+		a.emitPackageProgress(model.PackageProgress{
+			Operation:      "import-drive",
+			Phase:          "downloading",
+			Message:        "Descargando desde Google Drive...",
+			Percent:        pct,
+			ProcessedBytes: doneBytes,
+			TotalBytes:     totalBytes,
+			SpeedBps:       speedBps,
+		})
+	}); err != nil {
+		phase := "error"
+		if errors.Is(err, context.Canceled) {
+			phase = "canceled"
+		}
+		a.emitPackageProgress(model.PackageProgress{Operation: "import-drive", Phase: phase, Message: err.Error()})
+		return model.ServerInstance{}, err
+	}
+
+	saved, err := a.importCraftDeckFromPath(ctx, tmpPkgPath, name, destDir, "import-drive")
+	if err != nil {
+		phase := "error"
+		if errors.Is(err, context.Canceled) {
+			phase = "canceled"
+		}
+		a.emitPackageProgress(model.PackageProgress{Operation: "import-drive", Phase: phase, Message: err.Error()})
+		return model.ServerInstance{}, err
+	}
+	return saved, nil
 }
 
 // ── Downloader / Installer Wizard ─────────────────────────
@@ -970,6 +1815,7 @@ func (a *App) CreateServer(req model.CreateServerRequest) (model.ServerInstance,
 		return model.ServerInstance{}, err
 	}
 
+	inst.ProfileID = a.settings.ActiveProfileID()
 	return a.store.Add(inst)
 }
 
@@ -989,7 +1835,11 @@ func (a *App) StartServer(serverID string) error {
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
-	if err := a.runner.Start(inst); err != nil {
+	var extraArgs []string
+	if a.connect != nil {
+		extraArgs = a.connect.PrepareLaunchJVMArgs(inst)
+	}
+	if err := a.runner.StartWithExtraArgs(inst, extraArgs); err != nil {
 		return err
 	}
 	a.scheduler.OnServerStarted(inst)
@@ -1005,7 +1855,11 @@ func (a *App) RestartServer(serverID string) error {
 	if !ok {
 		return errors.New("servidor no encontrado")
 	}
-	if err := a.runner.Restart(inst); err != nil {
+	var extraArgs []string
+	if a.connect != nil {
+		extraArgs = a.connect.PrepareLaunchJVMArgs(inst)
+	}
+	if err := a.runner.RestartWithExtraArgs(inst, extraArgs); err != nil {
 		return err
 	}
 	a.scheduler.OnServerStarted(inst)
@@ -1297,6 +2151,7 @@ func (a *App) CreateServerFromModpack(req model.CreateFromModpackRequest) (model
 	}
 
 	if res.Instance != nil {
+		res.Instance.ProfileID = a.settings.ActiveProfileID()
 		saved, addErr := a.store.Add(*res.Instance)
 		if addErr != nil {
 			return model.ModpackInstallResult{}, addErr
@@ -1359,12 +2214,34 @@ func (a *App) ResetWorldDimension(serverID, dimension string, createPreBackup bo
 	return worlds.ResetDimension(inst.Dir, dimension, false)
 }
 
+// ApplyServerWorldIcon converts an image to exact 64x64 server-icon.png in the server folder.
+func (a *App) ApplyServerWorldIcon(serverID, srcPath, fitMode string, pixelArt bool, rotateDeg int, flipH bool, flipV bool) (string, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return "", errors.New("servidor no encontrado")
+	}
+	mode := "cover"
+	if strings.EqualFold(strings.TrimSpace(fitMode), "contain") {
+		mode = "contain"
+	}
+	return worlds.SetServerIconTransformed(inst.Dir, srcPath, mode, pixelArt, rotateDeg, flipH, flipV)
+}
+
+// ClearServerWorldIcon removes server-icon.png from the server folder.
+func (a *App) ClearServerWorldIcon(serverID string) error {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return errors.New("servidor no encontrado")
+	}
+	return worlds.ClearServerIcon(inst.Dir)
+}
+
 func (a *App) PickAndSetServerIcon(serverID string) (string, error) {
 	inst, ok := a.store.Get(serverID)
 	if !ok {
 		return "", errors.New("servidor no encontrado")
 	}
-	picked, err := a.BrowseFile("Elegir imagen para server-icon.png (64x64)", "Imágenes (*.png;*.jpg;*.jpeg)", "*.png;*.jpg;*.jpeg")
+	picked, err := a.BrowseFile("Elegir imagen para server-icon.png (64x64)", "Imágenes (*.png;*.jpg;*.jpeg;*.webp;*.gif)", "*.png;*.jpg;*.jpeg;*.webp;*.gif")
 	if err != nil || picked == "" {
 		return "", err
 	}
@@ -1483,6 +2360,147 @@ func (a *App) CloseUPnPPort(serverID string) error {
 	}
 	javaPort, _, _ := a.resolveServerPorts(inst)
 	return a.network.CloseUPnP(a.ctx, javaPort)
+}
+
+// ── CraftDeck Connect ─────────────────────────────────────
+
+func (a *App) GetConnectStatus(serverID string) model.ConnectSessionStatus {
+	return a.connect.GetStatus(serverID)
+}
+
+func (a *App) DiagnoseConnect(serverID, customGateway string) (model.ConnectNetworkReport, error) {
+	return a.connect.Diagnose(a.ctx, serverID, customGateway)
+}
+
+func (a *App) ShareServerConnect(req model.ConnectShareRequest) (model.ConnectSessionStatus, error) {
+	return a.connect.Share(a.ctx, req)
+}
+
+func (a *App) StopServerConnect(serverID string) model.ConnectSessionStatus {
+	return a.connect.Stop(serverID)
+}
+
+func (a *App) SaveConnectConfig(serverID string, cfg model.ConnectServerConfig) (model.ServerInstance, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.ServerInstance{}, errors.New("servidor no encontrado")
+	}
+	clean := connect.SanitizeConfig(cfg)
+	inst.Connect = &clean
+	if err := a.store.Update(inst); err != nil {
+		return model.ServerInstance{}, err
+	}
+	return inst, nil
+}
+
+func (a *App) GetConnectCompatibilityMatrix() []model.ConnectEngineSupport {
+	return connect.CompatibilityMatrix()
+}
+
+func (a *App) InstallConnectCompatPlugin(serverID, plugin string) (string, error) {
+	done, err := a.beginOp("connect-compat:"+serverID+":"+plugin, "el plugin de compatibilidad ya se está instalando")
+	if err != nil {
+		return "", err
+	}
+	defer done()
+
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return "", errors.New("servidor no encontrado")
+	}
+	support := connect.EngineSupportFor(inst.Type)
+	key := strings.ToLower(strings.TrimSpace(plugin))
+	switch key {
+	case "geyser":
+		if !support.CrossplaySupported || support.GeyserMethod != "plugin" {
+			return "", fmt.Errorf("%s no soporta Geyser como plugin de Paper/Spigot (%s)", support.Label, support.Notes)
+		}
+		files, err := a.modrinth.InstallGeyserCrossplay(a.ctx, inst)
+		if err != nil {
+			return "", err
+		}
+		return strings.Join(files, ", "), nil
+	case "viaversion", "viabackwards", "viarewind":
+		if key == "viaversion" && !support.ViaVersionSupported {
+			return "", fmt.Errorf("%s no soporta el plugin ViaVersion", support.Label)
+		}
+		if key == "viabackwards" && !support.ViaBackwardsSupported {
+			return "", fmt.Errorf("%s no soporta el plugin ViaBackwards", support.Label)
+		}
+		if key == "viarewind" && !support.ViaRewindSupported {
+			return "", fmt.Errorf("%s no soporta el plugin ViaRewind", support.Label)
+		}
+		res, err := a.modrinth.InstallByKind(a.ctx, inst, "plugins", key)
+		if err != nil {
+			return "", err
+		}
+		return res.FileName, nil
+	default:
+		return "", fmt.Errorf("plugin de compatibilidad no reconocido: %s", plugin)
+	}
+}
+
+func (a *App) ProvisionConnectRelay(serverID, publicIP string, controlPort int) (model.ConnectRelayConfig, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return model.ConnectRelayConfig{}, errors.New("servidor no encontrado")
+	}
+	cfg := connect.DefaultConfig()
+	if inst.Connect != nil {
+		cfg = connect.SanitizeConfig(*inst.Connect)
+	}
+	jp, bp, _ := a.resolveServerPorts(inst)
+	ports := connect.RequiredPorts(cfg.Edition, jp, bp, cfg.Transport)
+	baseDir, err := os.UserConfigDir()
+	if err != nil {
+		return model.ConnectRelayConfig{}, err
+	}
+	outDir := filepath.Join(baseDir, "MinecraftServerManager", "connect-relay", fmt.Sprintf("%s-%d", serverID, time.Now().Unix()))
+	res, err := connect.ProvisionRelayProfiles(publicIP, controlPort, ports, outDir)
+	if err != nil {
+		return model.ConnectRelayConfig{}, err
+	}
+	cfg.Relay.Enabled = true
+	cfg.Relay.ServerAddr = strings.TrimSpace(publicIP)
+	if controlPort <= 0 || controlPort > 65535 {
+		controlPort = connect.DefaultRelayPort
+	}
+	cfg.Relay.ServerPort = controlPort
+	cfg.Relay.ProfileDir = res.RootDir
+	cfg.Relay.CertExpiresAt = res.CertExpiresAt.UTC().Format(time.RFC3339)
+	cfg.Relay.CertValid = true
+	inst.Connect = &cfg
+	_ = a.store.Update(inst)
+	return cfg.Relay, nil
+}
+
+func (a *App) VerifyConnectRelayBinary(serverID, binaryPath string) (string, error) {
+	inst, ok := a.store.Get(serverID)
+	if !ok {
+		return "", errors.New("servidor no encontrado")
+	}
+	if inst.Connect == nil || inst.Connect.Relay.ProfileDir == "" {
+		return "", errors.New("genera primero los perfiles privados de CraftDeck Relay")
+	}
+	return connect.VerifyFRPConfig(a.ctx, inst.Connect.Relay.ProfileDir, binaryPath)
+}
+
+func (a *App) DownloadOfficialFRPBinary() (string, error) {
+	baseDir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	dest := filepath.Join(baseDir, "MinecraftServerManager", "tools", "frp")
+	frpcPath, _, err := connect.DownloadOfficialFRP(a.ctx, dest)
+	return frpcPath, err
+}
+
+func (a *App) AnalyzeConnectPilotCSV(csvContent string) (model.ConnectPilotReport, error) {
+	return connect.AnalyzePilotCSV(strings.NewReader(csvContent))
+}
+
+func (a *App) ConfirmConnectExternalJoin(serverID, edition string) model.ConnectSessionStatus {
+	return a.connect.MarkExternalVerified(serverID, edition)
 }
 
 func (a *App) GetTunnelStatus() model.TunnelStatus {
@@ -2154,6 +3172,12 @@ func (a *App) ExecuteAssistantProposal(prop model.AssistantProposal) (model.Assi
 		if maxRAM < 1024 {
 			maxRAM = 4096
 		}
+		if name := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(params["name"])); name != "" {
+			if len(name) > 40 {
+				name = name[:40]
+			}
+			inst.Name = name
+		}
 		if rawRAM, exists := params["memoryMB"]; exists {
 			if ram, err := strconv.Atoi(rawRAM); err == nil && ram >= 512 && ram <= maxRAM {
 				inst.MemoryMB = ram
@@ -2187,6 +3211,141 @@ func (a *App) ExecuteAssistantProposal(prop model.AssistantProposal) (model.Assi
 			),
 			RefreshServers: true,
 			RefreshActive:  true,
+		}, nil
+
+	case "optimize_server":
+		serverID := strings.TrimSpace(params["serverId"])
+		inst, ok := a.store.Get(serverID)
+		if !ok {
+			return model.AssistantExecutionResult{}, errors.New("servidor no encontrado")
+		}
+		sys := a.GetSystemInfo()
+		maxRAM := sys.RecommendedMaxMB
+		if maxRAM < 1024 {
+			maxRAM = 4096
+		}
+		cfgChanged := false
+		if preset := strings.ToLower(strings.TrimSpace(params["jvmPreset"])); preset == "default" || preset == "aikar" {
+			inst.JvmPreset = preset
+			cfgChanged = true
+		}
+		if rawRAM, exists := params["memoryMB"]; exists {
+			if ram, err := strconv.Atoi(rawRAM); err == nil && ram >= 512 && ram <= maxRAM {
+				inst.MemoryMB = ram
+				cfgChanged = true
+			}
+		}
+		if cfgChanged {
+			if _, err := a.UpdateServerConfig(inst); err != nil {
+				return model.AssistantExecutionResult{}, err
+			}
+		}
+		props := map[string]string{}
+		if v := strings.TrimSpace(params["viewDistance"]); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 4 && n <= 16 {
+				props["view-distance"] = strconv.Itoa(n)
+			}
+		}
+		if v := strings.TrimSpace(params["simulationDistance"]); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 3 && n <= 12 {
+				props["simulation-distance"] = strconv.Itoa(n)
+			}
+		}
+		if v := strings.TrimSpace(params["entityBroadcastRange"]); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 50 && n <= 100 {
+				props["entity-broadcast-range-percentage"] = strconv.Itoa(n)
+			}
+		}
+		if len(props) > 0 {
+			if err := a.SavePropertiesAndRestart(serverID, props, true); err != nil {
+				return model.AssistantExecutionResult{}, err
+			}
+		}
+		lang := a.settings.Get().Language
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Optimización aplicada a %q.",
+					"Optimization applied to %q.",
+					"Otimização aplicada a %q.",
+					"Optimisation appliquée à %q.",
+					"Optimierung auf %q angewendet.",
+				),
+				inst.Name,
+			),
+			RefreshServers: true,
+			RefreshActive:  true,
+			NavigateTab:    "config",
+		}, nil
+
+	case "export_package":
+		lang := a.settings.Get().Language
+		serverID := strings.TrimSpace(params["serverId"])
+		inst, ok := a.store.Get(serverID)
+		if !ok {
+			return model.AssistantExecutionResult{}, errors.New("servidor no encontrado")
+		}
+		opts := model.ExportPackageOptions{
+			IncludeWorlds:  params["includeWorld"] != "false",
+			IncludeAddons:  params["includeAddons"] != "false",
+			IncludeEngine:  params["includeEngine"] != "false",
+			IncludeLogs:    false,
+			IncludeBackups: false,
+		}
+		dest := strings.ToLower(strings.TrimSpace(params["destination"]))
+		if dest == "drive" {
+			res, err := a.ExportServerPackageToDrive(serverID, opts)
+			if err != nil {
+				return model.AssistantExecutionResult{}, err
+			}
+			return model.AssistantExecutionResult{
+				OK: true,
+				Message: fmt.Sprintf(
+					appTr(
+						lang,
+						"Exportado a Google Drive: %s (%.1f MB).",
+						"Exported to Google Drive: %s (%.1f MB).",
+						"Exportado para o Google Drive: %s (%.1f MB).",
+						"Exporté vers Google Drive : %s (%.1f Mo).",
+						"Nach Google Drive exportiert: %s (%.1f MB).",
+					),
+					res.FileName,
+					float64(res.SizeBytes)/(1024*1024),
+				),
+			}, nil
+		}
+		targetDir, err := assistant.ResolveSafeExportDir(dest, params["dir"])
+		if err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		finalName := craftdeckpkg.SuggestFileName(inst.Name)
+		if customName := strings.TrimSpace(filepath.Base(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(params["fileName"]))); customName != "" && customName != "." && customName != ".." {
+			if !strings.HasSuffix(strings.ToLower(customName), ".craftdeck") {
+				customName += ".craftdeck"
+			}
+			finalName = customName
+		}
+		destPath := filepath.Join(targetDir, finalName)
+		res, err := a.exportServerPackageToPath(serverID, destPath, opts)
+		if err != nil {
+			return model.AssistantExecutionResult{}, err
+		}
+		return model.AssistantExecutionResult{
+			OK: true,
+			Message: fmt.Sprintf(
+				appTr(
+					lang,
+					"Paquete guardado en %s (%.1f MB).",
+					"Package saved to %s (%.1f MB).",
+					"Pacote salvo em %s (%.1f MB).",
+					"Paquet enregistré dans %s (%.1f Mo).",
+					"Paket gespeichert unter %s (%.1f MB).",
+				),
+				res.LocalPath,
+				float64(res.SizeBytes)/(1024*1024),
+			),
 		}, nil
 
 	case "manage_player":
@@ -2354,4 +3513,105 @@ func (a *App) SyncDiscordPresence() {
 	if a.discord != nil {
 		a.discord.SyncActivity()
 	}
+}
+
+// ── CraftDeck Cloud Account (Supabase + OS Secure Storage) ──
+
+// GetAccountStatus returns the current CraftDeck Cloud Account status and public profile.
+func (a *App) GetAccountStatus() model.AccountStatus {
+	if a.account == nil {
+		return model.AccountStatus{PortalURL: account.DefaultPortalBaseURL + "/account"}
+	}
+	return a.account.Status()
+}
+
+// LoginWithCraftDeckAccount opens the official CraftDeck web login portal and completes the loopback handoff.
+func (a *App) LoginWithCraftDeckAccount() (model.AccountStatus, error) {
+	if a.account == nil {
+		return model.AccountStatus{}, errors.New("servicio de cuenta no inicializado")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.account.Login(ctx)
+}
+
+// LogoutCraftDeckAccount signs out, clears OS secure storage, and resets the update channel to stable.
+func (a *App) LogoutCraftDeckAccount() error {
+	if a.account == nil {
+		return nil
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	updater.ClearAppUpdateCache()
+	return a.account.Logout(ctx)
+}
+
+// RefreshCraftDeckAccount reloads the user's profile and Cloud Sync timestamp from Supabase.
+func (a *App) RefreshCraftDeckAccount() (model.AccountStatus, error) {
+	if a.account == nil {
+		return model.AccountStatus{}, errors.New("servicio de cuenta no inicializado")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.account.RefreshProfile(ctx)
+}
+
+// LinkMinecraftAccount verifies a Minecraft Java Edition username via Mojang API and links it to the account.
+func (a *App) LinkMinecraftAccount(username string) (model.AccountStatus, error) {
+	if a.account == nil {
+		return model.AccountStatus{}, errors.New("servicio de cuenta no inicializado")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.account.LinkMinecraft(ctx, username)
+}
+
+// UnlinkMinecraftAccount removes the linked Minecraft profile from the user's CraftDeck account.
+func (a *App) UnlinkMinecraftAccount() (model.AccountStatus, error) {
+	if a.account == nil {
+		return model.AccountStatus{}, errors.New("servicio de cuenta no inicializado")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.account.UnlinkMinecraft(ctx)
+}
+
+// SetUpdateChannel switches between "stable" and "beta" update channels (Beta requires a CraftDeck account).
+func (a *App) SetUpdateChannel(channel string) (model.AccountStatus, error) {
+	if a.account == nil {
+		return model.AccountStatus{}, errors.New("servicio de cuenta no inicializado")
+	}
+	enabled := strings.EqualFold(strings.TrimSpace(channel), "beta")
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	st, err := a.account.SetBetaChannel(ctx, enabled)
+	if err != nil {
+		return st, err
+	}
+	updater.ClearAppUpdateCache()
+	return st, nil
+}
+
+// SyncCloudPreferences pushes ("push") or restores ("pull") lightweight cosmetic/UX preferences with Supabase.
+func (a *App) SyncCloudPreferences(direction string) (model.CloudSyncResult, error) {
+	if a.account == nil {
+		return model.CloudSyncResult{}, errors.New("servicio de cuenta no inicializado")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.account.SyncPreferences(ctx, direction)
 }

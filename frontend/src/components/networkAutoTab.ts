@@ -24,10 +24,12 @@ import { t } from '../i18n';
 import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta, supportsGeyserCrossplay } from '../utils/dom';
 import { icon } from '../utils/icons';
 import { createColorPicker } from './colorPicker';
+import { ConnectSectionHandle, mountConnectSection } from './connectSection';
 import { showToast } from './toast';
 
 export interface NetworkTabHandle {
   updateTunnel: (ts: model.TunnelStatus) => void;
+  updateConnect: (ev: model.ConnectEvent) => void;
 }
 
 function providerDisplayName(id: string): string {
@@ -46,6 +48,8 @@ export async function mountNetworkAutoTab(
   inst: model.ServerInstance,
   onUpdated: (updated: model.ServerInstance) => void,
   platform = 'windows',
+  showLegacyTunnels = true,
+  connectLabEnabled = false,
 ): Promise<NetworkTabHandle> {
   const isLinux = platform === 'linux';
   clearChildren(container);
@@ -60,13 +64,22 @@ export async function mountNetworkAutoTab(
     [netInfo, tunnel] = await Promise.all([GetNetworkInfo(inst.id), GetTunnelStatus()]);
   } catch (err) {
     showToast(errorMessage(err), 'error');
-    return { updateTunnel: () => {} };
+    return { updateTunnel: () => {}, updateConnect: () => {} };
   }
 
   clearChildren(container);
 
-  type NetSubTab = 'vpn' | 'tunnel' | 'auto';
-  let activeSubTab: NetSubTab = tunnel.running ? 'tunnel' : 'vpn';
+  type NetSubTab = 'connect' | 'vpn' | 'tunnel' | 'auto';
+  let activeSubTab: NetSubTab = connectLabEnabled
+    ? tunnel.running && showLegacyTunnels
+      ? 'tunnel'
+      : 'connect'
+    : tunnel.running
+      ? 'tunnel'
+      : 'vpn';
+  const connectHost = el('div', { style: 'display:flex;flex-direction:column;gap:14px;' });
+  let connectHandle: ConnectSectionHandle | null = null;
+  let connectMounted = false;
 
   let activePort = netInfo.port || inst.port || 25565;
 
@@ -1194,17 +1207,93 @@ export async function mountNetworkAutoTab(
   const subTabBar = el('div', { className: 'settings-tabs' });
   const subTabPane = el('div', { style: 'display:flex;flex-direction:column;gap:14px;' });
 
-  const subDefs: Array<{ id: NetSubTab; ico: 'shield' | 'sparkles' | 'bell'; labelKey: string }> = [
-    { id: 'vpn', ico: 'shield', labelKey: 'network.subTabVpn' },
-    { id: 'tunnel', ico: 'sparkles', labelKey: 'network.subTabTunnel' },
-    { id: 'auto', ico: 'bell', labelKey: 'network.subTabAuto' },
-  ];
+  const makeSoonTile = (ico: 'globe' | 'users' | 'sparkles' | 'shield' | 'refresh' | 'cpu', titleKey: string, descKey: string) =>
+    el(
+      'div',
+      { className: 'connect-soon-tile' },
+      el('div', { className: 'connect-soon-tile-icon' }, icon(ico, 17)),
+      el(
+        'div',
+        { className: 'connect-soon-tile-body' },
+        el('div', { className: 'connect-soon-tile-title' }, t(titleKey)),
+        el('div', { className: 'connect-soon-tile-desc' }, t(descKey)),
+      ),
+    );
+
+  const connectComingSoonCard = el(
+    'div',
+    { className: 'card connect-soon-card' },
+    el(
+      'div',
+      { className: 'connect-soon-head' },
+      el(
+        'div',
+        { className: 'connect-soon-title-row' },
+        el('div', { className: 'connect-soon-hero-icon' }, icon('globe', 20)),
+        el(
+          'div',
+          {},
+          el('h3', { className: 'connect-soon-title' }, t('network.subTabConnect')),
+          el('span', { className: 'badge badge-warn' }, t('connectSoon.badge')),
+        ),
+      ),
+    ),
+    el('p', { className: 'connect-soon-intro' }, t('connectSoon.intro')),
+    el(
+      'div',
+      { className: 'connect-soon-grid' },
+      makeSoonTile('users', 'connectSoon.feat1Title', 'connectSoon.feat1Desc'),
+      makeSoonTile('globe', 'connectSoon.feat2Title', 'connectSoon.feat2Desc'),
+      makeSoonTile('sparkles', 'connectSoon.feat3Title', 'connectSoon.feat3Desc'),
+      makeSoonTile('shield', 'connectSoon.feat4Title', 'connectSoon.feat4Desc'),
+      makeSoonTile('refresh', 'connectSoon.feat5Title', 'connectSoon.feat5Desc'),
+      makeSoonTile('cpu', 'connectSoon.feat6Title', 'connectSoon.feat6Desc'),
+    ),
+    el(
+      'div',
+      { className: 'connect-soon-footer' },
+      el('span', { className: 'connect-soon-dot' }),
+      el('span', {}, t('connectSoon.statusFooter')),
+    ),
+  );
+
+  const subDefs: Array<{ id: NetSubTab; ico: 'globe' | 'shield' | 'sparkles' | 'bell'; labelKey: string }> = connectLabEnabled
+    ? [
+        { id: 'connect', ico: 'globe', labelKey: 'network.subTabConnect' },
+        { id: 'vpn', ico: 'shield', labelKey: 'network.subTabVpn' },
+        ...(showLegacyTunnels ? [{ id: 'tunnel' as NetSubTab, ico: 'sparkles' as const, labelKey: 'network.subTabTunnelLegacy' }] : []),
+        { id: 'auto', ico: 'bell', labelKey: 'network.subTabAuto' },
+      ]
+    : [
+        { id: 'vpn', ico: 'shield', labelKey: 'network.subTabVpn' },
+        { id: 'tunnel', ico: 'sparkles', labelKey: 'network.subTabTunnel' },
+        { id: 'auto', ico: 'bell', labelKey: 'network.subTabAuto' },
+        { id: 'connect', ico: 'globe', labelKey: 'network.subTabConnect' },
+      ];
   const subBtns = new Map<NetSubTab, HTMLButtonElement>();
+
+  const ensureConnectMounted = () => {
+    if (!connectLabEnabled || connectMounted) return;
+    connectMounted = true;
+    void mountConnectSection(connectHost, inst, (updated) => {
+      inst = updated;
+      onUpdated(updated);
+    }).then((h) => {
+      connectHandle = h;
+    });
+  };
 
   const renderSubTab = () => {
     subBtns.forEach((btn, id) => btn.classList.toggle('active', id === activeSubTab));
     clearChildren(subTabPane);
-    if (activeSubTab === 'vpn') {
+    if (activeSubTab === 'connect') {
+      if (connectLabEnabled) {
+        subTabPane.append(connectHost);
+        ensureConnectMounted();
+      } else {
+        subTabPane.append(connectComingSoonCard);
+      }
+    } else if (activeSubTab === 'vpn') {
       subTabPane.append(lanCard, vpnCard);
     } else if (activeSubTab === 'tunnel') {
       subTabPane.append(tunnelCard);
@@ -1248,6 +1337,9 @@ export async function mountNetworkAutoTab(
   return {
     updateTunnel: (ts) => {
       renderTunnel(ts);
+    },
+    updateConnect: (ev) => {
+      connectHandle?.onEvent(ev);
     },
   };
 }

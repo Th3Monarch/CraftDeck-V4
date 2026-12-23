@@ -1,8 +1,8 @@
 import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import { clearChildren, el, formatMemoryMB, getServerTypeMeta } from '../utils/dom';
-import { createBrandLogo, createPlayerAvatar, createServerVisual, icon } from '../utils/icons';
-import { buildSocialLinksRow, createDiscordAvatarEl } from '../utils/socialLinks';
+import { createBrandLogo, createPlayerAvatar, createServerEmblem, createServerVisual, icon } from '../utils/icons';
+import { buildSocialLinksRow, createAccountAvatarEl, createDiscordAvatarEl } from '../utils/socialLinks';
 
 export interface SidebarCallbacks {
   onGoHome: () => void;
@@ -10,6 +10,7 @@ export interface SidebarCallbacks {
   onNewServer: () => void;
   onImportServer: () => void;
   onToggleAssistant: () => void;
+  onSwitchProfile: () => void;
   onOpenSettings: (tab?: 'general' | 'appearance' | 'java' | 'assistant') => void;
 }
 
@@ -39,34 +40,62 @@ export function renderSidebar(
   );
   brand.addEventListener('click', cb.onGoHome);
 
+  const activeProfile =
+    (settings.profiles || []).find((p) => p.id === settings.activeProfileId) ||
+    (settings.profiles || [])[0] ||
+    null;
+  const accountProfile = settings.accountProfile?.id ? settings.accountProfile : null;
   const discordProfile = settings.discordProfile?.id ? settings.discordProfile : null;
-  const nick = (settings.userNickname || '').trim();
-  const displayName = discordProfile
-    ? discordProfile.globalName || discordProfile.username
-    : nick;
-  const subLabel = discordProfile
-    ? `@${discordProfile.username}`
-    : t('nav.profileTag');
-  const avatarNode = discordProfile
-    ? createDiscordAvatarEl(discordProfile.avatarUrl, displayName, 28, discordProfile.accentColor)
-    : createPlayerAvatar(nick, 28);
+  const nick = (activeProfile?.minecraftNick || settings.userNickname || '').trim();
+  const displayName = activeProfile
+    ? activeProfile.name
+    : accountProfile
+      ? accountProfile.displayName || accountProfile.minecraftUsername || accountProfile.username || accountProfile.email || ''
+      : discordProfile
+        ? discordProfile.globalName || discordProfile.username
+        : nick || 'Principal';
+  const subLabel = activeProfile
+    ? activeProfile.minecraftNick
+      ? `@${activeProfile.minecraftNick}`
+      : accountProfile
+        ? 'craftdeck.space'
+        : t('profiles.switchProfile')
+    : accountProfile
+      ? accountProfile.username
+        ? `@${accountProfile.username}`
+        : accountProfile.minecraftUsername || (accountProfile.role && accountProfile.role !== 'user' ? accountProfile.role : 'CraftDeck')
+      : discordProfile
+        ? `@${discordProfile.username}`
+        : t('nav.profileTag');
+  const avatarNode = activeProfile
+    ? activeProfile.avatar === 'mc' && nick
+      ? createPlayerAvatar(nick, 28)
+      : activeProfile.avatar === 'account' && accountProfile
+        ? createAccountAvatarEl(accountProfile.avatarUrl, accountProfile.minecraftUuid, displayName, 28)
+        : createServerEmblem(activeProfile.avatar || 'nb_cube3d', 'vanilla', 28)
+    : accountProfile
+      ? createAccountAvatarEl(accountProfile.avatarUrl, accountProfile.minecraftUuid, displayName, 28)
+      : discordProfile
+        ? createDiscordAvatarEl(discordProfile.avatarUrl, displayName, 28, discordProfile.accentColor)
+        : createPlayerAvatar(nick, 28);
 
-  const profileChip = displayName
-    ? el(
-        'div',
-        { className: 'profile-chip', style: 'cursor:pointer;', title: t('nav.settings') },
-        avatarNode,
-        el(
-          'div',
-          { style: 'min-width:0;flex:1;' },
-          el('div', { className: 'profile-chip-name' }, displayName),
-          el('div', { className: 'profile-chip-sub' }, subLabel),
-        ),
-      )
-    : null;
-  if (profileChip) {
-    profileChip.addEventListener('click', () => cb.onOpenSettings('general'));
-  }
+  const profileChip = el(
+    'button',
+    {
+      type: 'button',
+      className: 'profile-chip profile-chip-btn',
+      title: t('nav.switchProfileTooltip'),
+    },
+    avatarNode,
+    el(
+      'div',
+      { style: 'min-width:0;flex:1;text-align:left;' },
+      el('div', { className: 'profile-chip-name' }, displayName),
+      el('div', { className: 'profile-chip-sub' }, subLabel),
+    ),
+    el('span', { className: 'profile-chip-switch-icon' }, icon('users', 14)),
+  );
+  profileChip.addEventListener('click', cb.onSwitchProfile);
 
   const homeBtn = el(
     'button',
@@ -154,9 +183,6 @@ export function renderSidebar(
   );
   assistantBtn.addEventListener('click', cb.onToggleAssistant);
 
-  const appearanceBtn = el('button', { className: 'nav-item', style: 'width:100%;margin-bottom:3px;' }, icon('palette', 15), t('nav.appearance'));
-  appearanceBtn.addEventListener('click', () => cb.onOpenSettings('appearance'));
-
   const settingsBtn = el('button', { className: 'nav-item', style: 'width:100%;margin-bottom:6px;' }, icon('settings', 15), t('nav.settings'));
   settingsBtn.addEventListener('click', () => cb.onOpenSettings('general'));
 
@@ -174,7 +200,7 @@ export function renderSidebar(
   healthCard.addEventListener('click', () => cb.onOpenSettings('java'));
 
   const socialRow = buildSocialLinksRow(true);
-  const footer = el('div', { className: 'sidebar-footer' }, assistantBtn, appearanceBtn, settingsBtn, healthCard, socialRow);
+  const footer = el('div', { className: 'sidebar-footer' }, assistantBtn, settingsBtn, healthCard, socialRow);
   if (profileChip) {
     container.append(brand, profileChip, navPrimary, sectionLabel, list, footer);
   } else {

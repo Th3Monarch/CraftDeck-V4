@@ -274,3 +274,163 @@ func TestAssistantSettingsSanitizationAndLoopbackGuard(t *testing.T) {
 		t.Fatalf("unexpected valid saved assistant settings: %+v", savedValid)
 	}
 }
+
+func TestWorkspaceProfilesLifecycleAndServerIsolation(t *testing.T) {
+	dir := t.TempDir()
+	ss := NewSettingsStore(filepath.Join(dir, "settings.json"))
+	ownerID := ss.EnsureProfilesReady()
+	if ownerID != DefaultOwnerProfileID {
+		t.Fatalf("expected default owner profile ID %q, got %q", DefaultOwnerProfileID, ownerID)
+	}
+
+	// Saving settings without Profiles field must preserve existing profiles and mirror prefs into active profile.
+	_, err := ss.Save(model.AppSettings{
+		Language:     "es",
+		Theme:        "diamond",
+		UserNickname: "OwnerNick",
+	})
+	if err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if len(ss.Get().Profiles) != 1 || ss.Get().Profiles[0].Prefs.Theme != "diamond" || ss.Get().Profiles[0].MinecraftNick != "OwnerNick" {
+		t.Fatalf("expected profiles preserved and mirrored on Save, got %+v", ss.Get().Profiles)
+	}
+
+	// Create second profile with its own theme/language.
+	kid, _, err := ss.CreateProfile(model.CreateWorkspaceProfileRequest{
+		Name:          "Hermano",
+		Avatar:        "dragon",
+		AccentColor:   "#a855f7",
+		MinecraftNick: "KidNick",
+		Theme:         "amethyst",
+		Language:      "en",
+	})
+	if err != nil {
+		t.Fatalf("CreateProfile failed: %v", err)
+	}
+	if kid.ID == "" || kid.Avatar != "dragon" || kid.Prefs.Theme != "amethyst" || kid.Prefs.Language != "en" {
+		t.Fatalf("unexpected created profile: %+v", kid)
+	}
+
+	// Switch to second profile and verify prefs switched cleanly.
+	_, switchedSettings, err := ss.SwitchProfile(kid.ID)
+	if err != nil {
+		t.Fatalf("SwitchProfile failed: %v", err)
+	}
+	if switchedSettings.Theme != "amethyst" || switchedSettings.Language != "en" || switchedSettings.UserNickname != "KidNick" || switchedSettings.ActiveProfileID != kid.ID {
+		t.Fatalf("unexpected settings after switching to kid: %+v", switchedSettings)
+	}
+
+	// Update active profile metadata.
+	updated, _, err := ss.UpdateProfile(model.UpdateWorkspaceProfileRequest{
+		ID:            kid.ID,
+		Name:          "Hermano Pro",
+		Avatar:        "crown",
+		AccentColor:   "#ec4899",
+		MinecraftNick: "KidPro",
+	})
+	if err != nil {
+		t.Fatalf("UpdateProfile failed: %v", err)
+	}
+	if updated.Name != "Hermano Pro" || ss.Get().UserNickname != "KidPro" {
+		t.Fatalf("UpdateProfile did not sync active nickname: %+v / %q", updated, ss.Get().UserNickname)
+	}
+
+	// Server isolation & orphan assignment & reassignment on delete.
+	st, err := New(filepath.Join(dir, "instances.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan, err := st.Add(model.ServerInstance{Name: "Orphan", Type: model.TypePaperMC, Dir: filepath.Join(dir, "s1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AssignOrphanServers(ownerID); err != nil {
+		t.Fatal(err)
+	}
+	gotOrphan, ok := st.Get(orphan.ID)
+	if !ok || gotOrphan.ProfileID != ownerID {
+		t.Fatalf("expected orphan assigned to %q, got %+v", ownerID, gotOrphan)
+	}
+	if _, err := st.Add(model.ServerInstance{Name: "KidSrv", ProfileID: kid.ID, Type: model.TypeFabric, Dir: filepath.Join(dir, "s2")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.ListByProfile(ownerID)) != 1 || len(st.ListByProfile(kid.ID)) != 1 {
+		t.Fatalf("expected 1 server per profile, got owner=%d kid=%d", len(st.ListByProfile(ownerID)), len(st.ListByProfile(kid.ID)))
+	}
+
+	// Delete kid profile -> falls back to owner and reassigns servers without data loss.
+	fallbackID, afterDel, err := ss.DeleteProfile(kid.ID)
+	if err != nil {
+		t.Fatalf("DeleteProfile failed: %v", err)
+	}
+	if fallbackID != ownerID || afterDel.ActiveProfileID != ownerID || afterDel.Theme != "diamond" || afterDel.Language != "es" {
+		t.Fatalf("unexpected state after DeleteProfile: fallback=%q settings=%+v", fallbackID, afterDel)
+	}
+	moved, err := st.ReassignProfileServers(kid.ID, fallbackID)
+	if err != nil || moved != 1 {
+		t.Fatalf("expected 1 reassigned server, got moved=%d err=%v", moved, err)
+	}
+	if len(st.ListByProfile(ownerID)) != 2 {
+		t.Fatalf("expected 2 servers under owner after reassignment, got %d", len(st.ListByProfile(ownerID)))
+	}
+}
+
+func TestSoundSettingsDefaultsClampAndLegacyProfileMigration(t *testing.T) {
+	defs := DefaultSettings()
+	if defs.SoundVolume != 70 || !defs.SoundEnabled || !defs.NotifyOnStop || !defs.NotifyOnPlayerLeave || !defs.NotifyOnChat || !defs.NotifyOnError || defs.NotifyOnWarn || !defs.NotifyOnLag || !defs.NotifyOnCommand {
+		t.Fatalf("unexpected default sound settings: %+v", defs)
+	}
+
+	dir := t.TempDir()
+	ss := NewSettingsStore(filepath.Join(dir, "settings.json"))
+
+	low, err := ss.Save(model.AppSettings{SoundVolume: 1})
+	if err != nil {
+		t.Fatalf("Save low volume failed: %v", err)
+	}
+	if low.SoundVolume != 5 {
+		t.Fatalf("expected low volume clamped to 5, got %d", low.SoundVolume)
+	}
+
+	high, err := ss.Save(model.AppSettings{SoundVolume: 180})
+	if err != nil {
+		t.Fatalf("Save high volume failed: %v", err)
+	}
+	if high.SoundVolume != 100 {
+		t.Fatalf("expected high volume clamped to 100, got %d", high.SoundVolume)
+	}
+
+	// Legacy profile with SoundVolume == 0 should migrate to sane defaults (all on except Warn).
+	legacy := model.WorkspaceProfilePrefs{Language: "es", Theme: "emerald"}
+	sanitizeWorkspaceProfilePrefs(&legacy, DefaultSettings())
+	if legacy.SoundVolume != 70 || !legacy.NotifyOnStop || !legacy.NotifyOnPlayerLeave || !legacy.NotifyOnChat || !legacy.NotifyOnError || legacy.NotifyOnWarn || !legacy.NotifyOnLag || !legacy.NotifyOnCommand {
+		t.Fatalf("legacy profile sound migration mismatch: %+v", legacy)
+	}
+}
+
+func TestMotdTemplatesSanitizationAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	ss := NewSettingsStore(filepath.Join(dir, "settings.json"))
+	saved, err := ss.Save(model.AppSettings{
+		MotdTemplates: []model.MotdTemplate{
+			{Name: "  Evento\nViernes  ", Content: "§e§l{name}\r\n§fLinea 2\nLinea 3 extra"},
+			{Name: "", Content: "§aSin nombre"},
+			{Name: "Vacio", Content: "   "},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Save MotdTemplates failed: %v", err)
+	}
+	if len(saved.MotdTemplates) != 1 {
+		t.Fatalf("expected 1 valid MOTD template, got %+v", saved.MotdTemplates)
+	}
+	tpl := saved.MotdTemplates[0]
+	if tpl.Name != "EventoViernes" || tpl.ID != "motd-1" || tpl.Content != "§e§l{name}\n§fLinea 2" {
+		t.Fatalf("unexpected sanitized MOTD template: %+v", tpl)
+	}
+	ss2 := NewSettingsStore(filepath.Join(dir, "settings.json"))
+	if got := ss2.Get().MotdTemplates; len(got) != 1 || got[0].Content != "§e§l{name}\n§fLinea 2" {
+		t.Fatalf("expected MOTD template persisted across reload, got %+v", got)
+	}
+}

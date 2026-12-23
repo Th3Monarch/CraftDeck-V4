@@ -6,6 +6,7 @@ package assistant
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -180,6 +181,36 @@ var craftDeckKB = []KBEntry{
 		ActionsEn: []model.AssistantAction{
 			{Type: "navigate_tab", Label: "Open Addons", Target: "addons"},
 			{Type: "navigate_tab", Label: "Open Worlds / Datapacks", Target: "worlds"},
+		},
+	},
+	{
+		ID: "export_craftdeck_package",
+		Keywords: []string{
+			"exportar", "export", "importar", "import", "craftdeck", ".craftdeck", "migrar", "migrate", "compartir", "drive", "google drive", "escritorio", "desktop", "paquete", "package", "mover", "otra pc",
+		},
+		TitleEs:   "Exportar e importar servidores (.craftdeck)",
+		TitleEn:   "Export and import servers (.craftdeck)",
+		SummaryEs: "Empaqueta tu servidor en un .craftdeck hacia tu Escritorio, cualquier carpeta o Google Drive. Doble clic en el archivo lo instala.",
+		SummaryEn: "Pack your server into a .craftdeck archive to Desktop, any folder, or Google Drive. Double-clicking it opens Import.",
+		BodyEs: "Con los paquetes **`.craftdeck`** puedes mover tu servidor a otra PC sin perder nada:\n" +
+			"1. Detén el servidor y abre **Configuración → Exportar y avanzado** (o **Mundos y Archivos**).\n" +
+			"2. Elige **Completo** (incluye motor) o **Ligero** (reinstala el motor automáticamente al importar).\n" +
+			"3. Guarda en tu **Escritorio**, cualquier carpeta o súbelo directo a **Google Drive**.\n" +
+			"4. En otra PC con CraftDeck, basta con hacer **doble clic** sobre el archivo `.craftdeck` para abrir el importador.\n" +
+			"También puedes pedírmelo directamente: *«Exporta mi servidor al Escritorio»*.",
+		BodyEn: "With **`.craftdeck`** packages you can move your server to another PC safely:\n" +
+			"1. Stop the server and open **Config → Export & advanced** (or **Worlds & Files**).\n" +
+			"2. Choose **Full** (includes engine) or **Lightweight** (auto-reinstalls the engine on import).\n" +
+			"3. Save to your **Desktop**, any folder, or upload straight to **Google Drive**.\n" +
+			"4. On another PC with CraftDeck, **double-click** the `.craftdeck` file to open the importer.\n" +
+			"You can also just ask me: *\"Export my server to Desktop\"*.",
+		ActionsEs: []model.AssistantAction{
+			{Type: "navigate_tab", Label: "Ir a Configuración", Target: "config"},
+			{Type: "navigate_tab", Label: "Ir a Mundos y archivos", Target: "worlds"},
+		},
+		ActionsEn: []model.AssistantAction{
+			{Type: "navigate_tab", Label: "Open Config", Target: "config"},
+			{Type: "navigate_tab", Label: "Open Worlds & files", Target: "worlds"},
 		},
 	},
 	{
@@ -424,6 +455,144 @@ func isCrashQuery(q string) bool {
 	return false
 }
 
+func isPerformanceQuery(q string) bool {
+	folded := foldText(q)
+	for _, kw := range []string{"rendimiento", "performance", "lag", "tps", "cpu", "ram", "chunks", "view-distance", "view distance", "simulation-distance", "simulation distance", "aikar", "lento", "slow", "fps", "memoria", "memory"} {
+		if strings.Contains(folded, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildPerformanceReport(lang string, snap RuntimeSnapshot) (string, []model.AssistantAction) {
+	preset := snap.JvmPreset
+	if preset == "" {
+		preset = "default"
+	}
+	viewDist := strings.TrimSpace(snap.Properties["view-distance"])
+	simDist := strings.TrimSpace(snap.Properties["simulation-distance"])
+	viewNum, _ := strconv.Atoi(viewDist)
+	simNum, _ := strconv.Atoi(simDist)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, tr(
+		lang,
+		"### Análisis de rendimiento — %s\n\n",
+		"### Performance report — %s\n\n",
+		"### Análise de desempenho — %s\n\n",
+		"### Analyse de performance — %s\n\n",
+		"### Leistungsanalyse — %s\n\n",
+	), snap.ServerName)
+
+	stateStr := pick(
+		snap.Running,
+		tr(lang, "En línea", "Running", "Online", "En ligne", "Läuft"),
+		tr(lang, "Detenido", "Stopped", "Parado", "Arrêté", "Gestoppt"),
+	)
+	fmt.Fprintf(&b, "- **%s:** %s (%s %s)\n", tr(lang, "Estado", "Status", "Estado", "Statut", "Status"), stateStr, ServerTypeDisplay(model.ServerType(snap.ServerType)), snap.MCVersion)
+	if snap.Running {
+		fmt.Fprintf(&b, "- **CPU:** %.1f%% (%d %s)\n", snap.CPUPercent, snap.CPUCores, tr(lang, "núcleos lógicos", "logical cores", "núcleos lógicos", "cœurs logiques", "logische Kerne"))
+		fmt.Fprintf(&b, "- **RAM:** %d MB / %d MB %s\n", snap.MemoryUsedMB, snap.MemoryMB, tr(lang, "usados", "used", "usados", "utilisés", "belegt"))
+		fmt.Fprintf(&b, "- **%s:** %d\n", tr(lang, "Jugadores activos", "Active players", "Jogadores ativos", "Joueurs actifs", "Aktive Spieler"), snap.PlayerCount)
+	} else {
+		fmt.Fprintf(&b, "- **RAM %s:** %d MB", tr(lang, "asignada", "allocated", "alocada", "allouée", "zugewiesen"), snap.MemoryMB)
+		if snap.TotalRAMMB > 0 {
+			fmt.Fprintf(&b, " (Host: %d MB total / %d MB %s)", snap.TotalRAMMB, snap.AvailRAMMB, tr(lang, "libres", "free", "livres", "libres", "frei"))
+		}
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "- **JVM Preset:** `%s`\n", preset)
+	if viewDist != "" || simDist != "" {
+		fmt.Fprintf(&b, "- **Chunks:** `view-distance=%s`, `simulation-distance=%s`\n", pick(viewDist != "", viewDist, "—"), pick(simDist != "", simDist, "—"))
+	}
+	if snap.ModCount > 0 || snap.PluginCount > 0 {
+		fmt.Fprintf(&b, "- **Addons:** %d mods · %d plugins\n", snap.ModCount, snap.PluginCount)
+	}
+
+	var recs []string
+	if preset != "aikar" {
+		recs = append(recs, tr(lang,
+			"Activa los **flags de Aikar** (`jvmPreset: aikar`) para suavizar las pausas del recolector de basura (GC).",
+			"Enable **Aikar's flags** (`jvmPreset: aikar`) to smooth out garbage-collection pauses.",
+			"Ative as **flags de Aikar** (`jvmPreset: aikar`) para reduzir pausas do GC.",
+			"Activez les **flags d'Aikar** (`jvmPreset: aikar`) pour limiter les pauses du GC.",
+			"Aktiviere **Aikar-Flags** (`jvmPreset: aikar`), um GC-Pausen zu glätten.",
+		))
+	}
+	if viewNum > 10 || simNum > 8 {
+		recs = append(recs, tr(lang,
+			fmt.Sprintf("Reduce `view-distance` (actual `%d`) a `8` y `simulation-distance` (actual `%d`) a `6` para bajar carga de CPU y chunks.", viewNum, simNum),
+			fmt.Sprintf("Lower `view-distance` (now `%d`) to `8` and `simulation-distance` (now `%d`) to `6` to ease CPU/chunk load.", viewNum, simNum),
+			fmt.Sprintf("Reduza `view-distance` (atual `%d`) para `8` e `simulation-distance` (atual `%d`) para `6`.", viewNum, simNum),
+			fmt.Sprintf("Réduisez `view-distance` (actuel `%d`) à `8` et `simulation-distance` (actuel `%d`) à `6`.", viewNum, simNum),
+			fmt.Sprintf("Senke `view-distance` (aktuell `%d`) auf `8` und `simulation-distance` (aktuell `%d`) auf `6`.", viewNum, simNum),
+		))
+	}
+	if snap.RecommendedMaxMB > 0 && snap.MemoryMB > snap.RecommendedMaxMB {
+		recs = append(recs, tr(lang,
+			fmt.Sprintf("La RAM asignada (**%d MB**) supera el máximo recomendado (**%d MB**); bajarla evita swapping en Windows.", snap.MemoryMB, snap.RecommendedMaxMB),
+			fmt.Sprintf("Allocated RAM (**%d MB**) exceeds the recommended max (**%d MB**); lowering it avoids OS swapping.", snap.MemoryMB, snap.RecommendedMaxMB),
+			fmt.Sprintf("A RAM alocada (**%d MB**) passa do recomendado (**%d MB**); reduzir evita swapping.", snap.MemoryMB, snap.RecommendedMaxMB),
+			fmt.Sprintf("La RAM allouée (**%d MB**) dépasse le maximum recommandé (**%d MB**).", snap.MemoryMB, snap.RecommendedMaxMB),
+			fmt.Sprintf("Zugewiesener RAM (**%d MB**) liegt über dem empfohlenen Maximum (**%d MB**).", snap.MemoryMB, snap.RecommendedMaxMB),
+		))
+	}
+	if snap.ModCount > 30 && snap.MemoryMB < 4096 {
+		recs = append(recs, tr(lang,
+			fmt.Sprintf("Tienes **%d mods** y solo **%d MB** de RAM; conviene subir a **4–6 GB**.", snap.ModCount, snap.MemoryMB),
+			fmt.Sprintf("You have **%d mods** on only **%d MB** of RAM; consider raising it to **4–6 GB**.", snap.ModCount, snap.MemoryMB),
+			fmt.Sprintf("Você tem **%d mods** com **%d MB** de RAM; considere subir para **4–6 GB**.", snap.ModCount, snap.MemoryMB),
+			fmt.Sprintf("Vous avez **%d mods** pour seulement **%d MB** de RAM ; passez à **4–6 Go**.", snap.ModCount, snap.MemoryMB),
+			fmt.Sprintf("Du hast **%d Mods** bei nur **%d MB** RAM; erhöhe auf **4–6 GB**.", snap.ModCount, snap.MemoryMB),
+		))
+	}
+	if strings.EqualFold(snap.ServerType, string(model.TypeVanilla)) {
+		recs = append(recs, tr(lang,
+			"Si notas lag con Vanilla, considera **Paper** o **Purpur** para ganar TPS y poder usar plugins.",
+			"If Vanilla feels laggy, consider **Paper** or **Purpur** for better TPS and plugin support.",
+			"Se sentir lag no Vanilla, considere **Paper** ou **Purpur** para mais TPS.",
+			"Si Vanilla lag, envisagez **Paper** ou **Purpur** pour améliorer les TPS.",
+			"Wenn Vanilla laggt, teste **Paper** oder **Purpur** für bessere TPS.",
+		))
+	}
+	if snap.Running && snap.MemoryMB > 0 && snap.MemoryUsedMB > (snap.MemoryMB*85)/100 {
+		recs = append(recs, tr(lang,
+			"El consumo de RAM está por encima del **85%**: reduce chunks o asigna un poco más de memoria.",
+			"RAM usage is above **85%**: lower chunk distances or allocate a bit more memory.",
+			"O uso de RAM está acima de **85%**: reduza chunks ou aloque mais memória.",
+			"L'utilisation RAM dépasse **85 %** : réduisez les chunks ou allouez plus de mémoire.",
+			"Die RAM-Auslastung liegt über **85 %**: Chunks senken oder etwas mehr RAM zuweisen.",
+		))
+	}
+
+	b.WriteString(tr(lang, "\n**Recomendaciones:**\n", "\n**Recommendations:**\n", "\n**Recomendações:**\n", "\n**Recommandations :**\n", "\n**Empfehlungen:**\n"))
+	if len(recs) == 0 {
+		b.WriteString(tr(lang,
+			"- Tu configuración actual se ve equilibrada. Puedes pedirme *«Optimiza mi servidor»* cuando quieras ajustar flags o chunks.\n",
+			"- Your current setup looks balanced. You can ask *\"Optimize my server\"* anytime to tune flags or chunks.\n",
+			"- Sua configuração atual está equilibrada. Você pode pedir *\"Otimize meu servidor\"* quando quiser.\n",
+			"- Votre configuration actuelle semble équilibrée. Demandez *\"Optimise mon serveur\"* si besoin.\n",
+			"- Deine aktuelle Konfiguration wirkt ausgewogen. Frag jederzeit *\"Optimiere meinen Server\"*.\n",
+		))
+	} else {
+		for _, r := range recs {
+			fmt.Fprintf(&b, "- %s\n", r)
+		}
+		b.WriteString(tr(lang,
+			"\nSi quieres que lo aplique por ti, escríbeme **«Optimiza mi servidor»**.",
+			"\nWant me to apply these tweaks? Say **\"Optimize my server\"**.",
+			"\nQuer que eu aplique? Diga **\"Otimize meu servidor\"**.",
+			"\nVoulez-vous que je les applique ? Dites **\"Optimise mon serveur\"**.",
+			"\nSoll ich das anwenden? Schreib **\"Optimiere meinen Server\"**.",
+		))
+	}
+
+	return strings.TrimSpace(b.String()), []model.AssistantAction{
+		{Type: "navigate_tab", Label: tr(lang, "Ir a Configuración", "Open Config", "Ir para Configuração", "Ouvrir Configuration", "Konfiguration öffnen"), Target: "config"},
+	}
+}
+
 func localizeKBAction(a model.AssistantAction, lang string) model.AssistantAction {
 	switch a.Type {
 	case "open_wizard":
@@ -548,6 +717,10 @@ func AnswerInstant(query, lang string, snap RuntimeSnapshot) (string, []model.As
 			"\nNutze den Schnellbutton unten, um direkt zur Lösung zu springen.",
 		))
 		return b.String(), ActionsForQuery(query, lang, snap)
+	}
+
+	if snap.ServerSelected && isPerformanceQuery(query) {
+		return buildPerformanceReport(lang, snap)
 	}
 
 	matches := SearchKB(query, 2)

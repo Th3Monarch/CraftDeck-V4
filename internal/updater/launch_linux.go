@@ -43,6 +43,14 @@ func LaunchNSISUpdate(_ string) error {
 	return errors.New("instalador NSIS solo disponible en Windows")
 }
 
+// CleanupOldPortableExe is a no-op on Linux.
+func CleanupOldPortableExe() {}
+
+// ApplyPortableExeUpdate is unavailable on Linux.
+func ApplyPortableExeUpdate(_ string) error {
+	return errors.New("auto-actualización portable solo disponible en Windows")
+}
+
 // ApplyAppImageUpdate atomically replaces the running AppImage with the SHA-256-verified file and relaunches it.
 func ApplyAppImageUpdate(downloadedPath string) error {
 	target := os.Getenv("APPIMAGE")

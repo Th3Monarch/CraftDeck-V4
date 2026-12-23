@@ -1,6 +1,7 @@
 package curseforge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -27,25 +28,28 @@ import (
 )
 
 const (
-	DefaultProxyURL       = "https://craftdeck-minecraft.vercel.app/api/cf"
+	DefaultProxyURL       = "https://craftdeck.space/api/cf"
 	DirectAPIBase         = "https://api.curseforge.com/v1"
 	minecraftGameID       = 432
 	classIDBukkitPlugins  = 5
 	classIDMods           = 6
 	classIDModpacks       = 4471
 	classIDDataPacks      = 6945
-	userAgent             = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
-	apiCacheTTL           = 3 * time.Minute
-	minReqInterval        = 150 * time.Millisecond
-	maxCurseJSONBytes     = 10 * 1024 * 1024  // 10 MB API JSON cap
-	maxCacheEntries       = 128               // Bounded cache entries
-	maxAddonDownloadBytes = 256 * 1024 * 1024 // 256 MB JAR download cap
-	maxTransitiveDeps     = 20
-	addonDownloadTimeout  = 5 * time.Minute
+	userAgent                  = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
+	apiCacheTTL                = 3 * time.Minute
+	minReqInterval             = 150 * time.Millisecond
+	maxCurseJSONBytes          = 10 * 1024 * 1024       // 10 MB API JSON cap
+	maxCacheEntries            = 2048                   // Bounded cache entries (supports 700+ modpacks)
+	batchChunkSize             = 50                     // Safe batch size per POST request
+	maxAddonDownloadBytes      = 256 * 1024 * 1024      // 256 MB JAR download cap
+	maxServerPackDownloadBytes = 4 * 1024 * 1024 * 1024 // 4 GB Server Pack archive cap
+	maxTransitiveDeps          = 20
+	addonDownloadTimeout       = 5 * time.Minute
+	serverPackDownloadTimeout  = 30 * time.Minute
 )
 
 var (
-	cfAPIAllowedHosts      = []string{"craftdeck-minecraft.vercel.app", "api.curseforge.com"}
+	cfAPIAllowedHosts      = []string{"craftdeck.space", "craftdeck-minecraft.vercel.app", "api.curseforge.com"}
 	cfDownloadAllowedHosts = []string{"edge.forgecdn.net", "mediafilez.forgecdn.net", ".forgecdn.net"}
 	cfIconAllowedHosts     = []string{"media.forgecdn.net"}
 	cfWebAllowedHosts      = []string{"www.curseforge.com", "curseforge.com"}
@@ -54,6 +58,8 @@ var (
 	mcVerTokenRe           = regexp.MustCompile(`^(?:1\.\d+(?:\.\d+)?|2\d\.\d+(?:\.\d+)?)$`)
 
 	errManualDownloadOnly = errors.New("el autor deshabilitó la descarga automática desde apps externas en CurseForge")
+	// ErrBatchUnsupported signals that an older proxy/mock does not support POST batch actions.
+	ErrBatchUnsupported = errors.New("curseforge proxy does not support batch endpoint")
 )
 
 type jsonCacheEntry struct {
@@ -69,9 +75,10 @@ type Service struct {
 	client         *http.Client
 	testSkipHosts  bool
 
-	mu       sync.Mutex
-	cache    map[string]jsonCacheEntry
-	lastCall time.Time
+	mu             sync.Mutex
+	cache          map[string]jsonCacheEntry
+	lastCall       time.Time
+	rateLimitUntil time.Time
 }
 
 // NewTestClient creates a mock-friendly Service strictly restricted to `go test` execution.
@@ -142,6 +149,7 @@ type cfFile struct {
 	ID               int            `json:"id"`
 	ModID            int            `json:"modId"`
 	FileName         string         `json:"fileName"`
+	FileLength       int64          `json:"fileLength"`
 	ReleaseType      int            `json:"releaseType"` // 1 = Release, 2 = Beta, 3 = Alpha
 	FileStatus       int            `json:"fileStatus"`
 	DownloadURL      string         `json:"downloadUrl"`
@@ -158,6 +166,7 @@ type RemoteFile struct {
 	ID               int
 	ModID            int
 	FileName         string
+	FileLength       int64
 	DownloadURL      string
 	ReleaseType      int
 	FileDate         string
@@ -585,6 +594,7 @@ func toRemoteFile(f cfFile) RemoteFile {
 		ID:               f.ID,
 		ModID:            f.ModID,
 		FileName:         f.FileName,
+		FileLength:       f.FileLength,
 		DownloadURL:      strings.TrimSpace(f.DownloadURL),
 		ReleaseType:      f.ReleaseType,
 		FileDate:         f.FileDate,
@@ -595,16 +605,7 @@ func toRemoteFile(f cfFile) RemoteFile {
 	}
 }
 
-// FetchRemoteMod returns sanitized CurseForge metadata for a modpack or datapack project.
-func (s *Service) FetchRemoteMod(ctx context.Context, modID string) (RemoteMod, error) {
-	cleanID := strings.TrimSpace(modID)
-	if !numericIDRe.MatchString(cleanID) {
-		return RemoteMod{}, errors.New("ID de proyecto CurseForge inválido")
-	}
-	m, err := s.fetchModInfo(ctx, cleanID)
-	if err != nil {
-		return RemoteMod{}, err
-	}
+func toRemoteMod(m cfMod) RemoteMod {
 	allowDist := true
 	if m.AllowModDistribution != nil {
 		allowDist = *m.AllowModDistribution
@@ -635,7 +636,127 @@ func (s *Service) FetchRemoteMod(ctx context.Context, modID string) (RemoteMod, 
 		IconURL:           sanitizeCurseForgeIconURL(iconRaw),
 		AllowDistribution: allowDist,
 		LatestFiles:       files,
-	}, nil
+	}
+}
+
+// FetchRemoteMod returns sanitized CurseForge metadata for a modpack or datapack project.
+func (s *Service) FetchRemoteMod(ctx context.Context, modID string) (RemoteMod, error) {
+	cleanID := strings.TrimSpace(modID)
+	if !numericIDRe.MatchString(cleanID) {
+		return RemoteMod{}, errors.New("ID de proyecto CurseForge inválido")
+	}
+	m, err := s.fetchModInfo(ctx, cleanID)
+	if err != nil {
+		return RemoteMod{}, err
+	}
+	return toRemoteMod(m), nil
+}
+
+func dedupePositiveInts(ids []int) []int {
+	seen := make(map[int]struct{}, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// FetchRemoteFilesBatch resolves metadata for many CurseForge file IDs in chunks of 50.
+func (s *Service) FetchRemoteFilesBatch(ctx context.Context, fileIDs []int, onChunkDone func(done, total int)) (map[int]RemoteFile, error) {
+	unique := dedupePositiveInts(fileIDs)
+	out := make(map[int]RemoteFile, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	apiKey := s.currentAPIKey()
+	endpoint := s.proxyURL + "?action=filesBatch"
+	if apiKey != "" {
+		endpoint = s.directBase + "/mods/files"
+	}
+
+	for start := 0; start < len(unique); start += batchChunkSize {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		end := start + batchChunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		payload, err := json.Marshal(struct {
+			FileIDs []int `json:"fileIds"`
+		}{FileIDs: chunk})
+		if err != nil {
+			return out, err
+		}
+
+		var parsed cfFilesResponse
+		if err := s.doJSONRequest(ctx, http.MethodPost, endpoint, apiKey, payload, &parsed); err != nil {
+			return out, err
+		}
+		for _, f := range parsed.Data {
+			if f.ID > 0 {
+				out[f.ID] = toRemoteFile(f)
+			}
+		}
+		if onChunkDone != nil {
+			onChunkDone(end, len(unique))
+		}
+	}
+	return out, nil
+}
+
+// FetchRemoteModsBatch resolves sanitized metadata for many CurseForge project IDs in chunks of 50.
+func (s *Service) FetchRemoteModsBatch(ctx context.Context, modIDs []int) (map[int]RemoteMod, error) {
+	unique := dedupePositiveInts(modIDs)
+	out := make(map[int]RemoteMod, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	apiKey := s.currentAPIKey()
+	endpoint := s.proxyURL + "?action=modsBatch"
+	if apiKey != "" {
+		endpoint = s.directBase + "/mods"
+	}
+
+	for start := 0; start < len(unique); start += batchChunkSize {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		end := start + batchChunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		payload, err := json.Marshal(struct {
+			ModIDs []int `json:"modIds"`
+		}{ModIDs: chunk})
+		if err != nil {
+			return out, err
+		}
+
+		var parsed struct {
+			Data []cfMod `json:"data"`
+		}
+		if err := s.doJSONRequest(ctx, http.MethodPost, endpoint, apiKey, payload, &parsed); err != nil {
+			return out, err
+		}
+		for _, m := range parsed.Data {
+			if m.ID > 0 {
+				out[m.ID] = toRemoteMod(m)
+			}
+		}
+	}
+	return out, nil
 }
 
 // FetchRemoteModFiles returns published CurseForge files for modID filtered by optional mcVersion and loaderID.
@@ -671,7 +792,15 @@ func (s *Service) FetchRemoteFile(ctx context.Context, modID, fileID string) (Re
 
 // DownloadVerifiedFile downloads a CurseForge CDN file strictly verifying its SHA-1 checksum.
 func (s *Service) DownloadVerifiedFile(ctx context.Context, targetURL, destPath, expectedSHA1 string) error {
-	return s.downloadVerified(ctx, targetURL, destPath, expectedSHA1)
+	return s.downloadVerifiedWithOptions(ctx, targetURL, destPath, expectedSHA1, maxAddonDownloadBytes, addonDownloadTimeout, 4, nil)
+}
+
+// DownloadVerifiedArchive downloads a large CurseForge Server Pack archive with SHA-1 verification and progress updates.
+func (s *Service) DownloadVerifiedArchive(ctx context.Context, targetURL, destPath, expectedSHA1 string, maxBytes int64, onProgress func(downloaded, total int64)) error {
+	if maxBytes <= 0 {
+		maxBytes = maxServerPackDownloadBytes
+	}
+	return s.downloadVerifiedWithOptions(ctx, targetURL, destPath, expectedSHA1, maxBytes, serverPackDownloadTimeout, 3, onProgress)
 }
 
 // SearchDataPacks searches CurseForge (classId=6945) for Minecraft DataPacks.
@@ -1215,14 +1344,59 @@ func validateInstallableJarName(name string) (string, error) {
 	return base, nil
 }
 
+func parseRetryAfter(raw string, maxSeconds int) (time.Duration, bool) {
+	if maxSeconds <= 0 {
+		return 0, false
+	}
+	secs, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || secs <= 0 {
+		return 0, false
+	}
+	if secs > maxSeconds {
+		secs = maxSeconds
+	}
+	return time.Duration(secs) * time.Second, true
+}
+
+func exponentialRetryBackoff(attempt int) time.Duration {
+	switch attempt {
+	case 0:
+		return 1 * time.Second
+	case 1:
+		return 2 * time.Second
+	case 2:
+		return 4 * time.Second
+	case 3:
+		return 8 * time.Second
+	default:
+		return 15 * time.Second
+	}
+}
+
+func (s *Service) noteRateLimit(wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	until := time.Now().Add(wait)
+	s.mu.Lock()
+	if until.After(s.rateLimitUntil) {
+		s.rateLimitUntil = until
+	}
+	s.mu.Unlock()
+}
+
 func (s *Service) waitRateLimit(ctx context.Context) error {
 	s.mu.Lock()
-	since := time.Since(s.lastCall)
-	wait := time.Duration(0)
-	if since < minReqInterval {
-		wait = minReqInterval - since
+	now := time.Now()
+	nextSlot := s.lastCall.Add(minReqInterval)
+	if nextSlot.Before(now) {
+		nextSlot = now
 	}
-	s.lastCall = time.Now().Add(wait)
+	if s.rateLimitUntil.After(nextSlot) {
+		nextSlot = s.rateLimitUntil
+	}
+	s.lastCall = nextSlot
+	wait := time.Until(nextSlot)
 	s.mu.Unlock()
 
 	if wait <= 0 {
@@ -1239,38 +1413,53 @@ func (s *Service) waitRateLimit(ctx context.Context) error {
 }
 
 func (s *Service) fetchJSON(ctx context.Context, targetURL, apiKey string, out any) error {
+	return s.doJSONRequest(ctx, http.MethodGet, targetURL, apiKey, nil, out)
+}
+
+func (s *Service) doJSONRequest(ctx context.Context, method, targetURL, apiKey string, reqBody []byte, out any) error {
 	if !s.testSkipHosts {
 		if _, err := safenet.ValidateHTTPSURL(targetURL, cfAPIAllowedHosts); err != nil {
 			return err
 		}
 	}
 
+	isGET := method == http.MethodGet
 	cacheKey := targetURL
 	if apiKey != "" {
 		cacheKey = "byok|" + targetURL
 	}
 
-	s.mu.Lock()
-	if entry, ok := s.cache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+	if isGET {
+		s.mu.Lock()
+		if entry, ok := s.cache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			s.mu.Unlock()
+			return json.Unmarshal(entry.data, out)
+		}
 		s.mu.Unlock()
-		return json.Unmarshal(entry.data, out)
 	}
-	s.mu.Unlock()
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := s.waitRateLimit(ctx); err != nil {
 			return err
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+		var bodyReader io.Reader
+		if reqBody != nil {
+			bodyReader = bytes.NewReader(reqBody)
+		}
+		req, err := http.NewRequestWithContext(reqCtx, method, targetURL, bodyReader)
 		if err != nil {
 			cancel()
 			return err
 		}
 		req.Header.Set("User-Agent", userAgent)
 		req.Header.Set("Accept", "application/json")
+		if reqBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		if apiKey != "" {
 			req.Header.Set("x-api-key", apiKey)
 		}
@@ -1282,7 +1471,10 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL, apiKey string, out a
 				return context.Canceled
 			}
 			lastErr = fmt.Errorf("error de red al consultar CurseForge: %w", err)
-			t := time.NewTimer(time.Duration(attempt+1) * 600 * time.Millisecond)
+			if attempt == maxAttempts-1 {
+				break
+			}
+			t := time.NewTimer(exponentialRetryBackoff(attempt))
 			select {
 			case <-ctx.Done():
 				t.Stop()
@@ -1308,14 +1500,22 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL, apiKey string, out a
 		if resp.StatusCode == http.StatusServiceUnavailable && apiKey == "" {
 			return errors.New("el proxy de CurseForge en CraftDeck aún no está configurado en el servidor; puedes agregar tu API key en Ajustes globales mientras tanto")
 		}
+		if method == http.MethodPost && apiKey == "" &&
+			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+			return ErrBatchUnsupported
+		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("CurseForge respondió HTTP %d", resp.StatusCode)
-			wait := time.Duration(attempt+1) * 800 * time.Millisecond
-			if ra := resp.Header.Get("Retry-After"); ra != "" {
-				if secs, perr := strconv.Atoi(strings.TrimSpace(ra)); perr == nil && secs > 0 && secs <= 10 {
-					wait = time.Duration(secs) * time.Second
-				}
+			wait := exponentialRetryBackoff(attempt)
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), 65); ok {
+				wait = d
+			}
+			if resp.StatusCode == http.StatusTooManyRequests {
+				s.noteRateLimit(wait)
+			}
+			if attempt == maxAttempts-1 {
+				break
 			}
 			t := time.NewTimer(wait)
 			select {
@@ -1339,38 +1539,71 @@ func (s *Service) fetchJSON(ctx context.Context, targetURL, apiKey string, out a
 			return err
 		}
 
-		s.mu.Lock()
-		now := time.Now()
-		for k, v := range s.cache {
-			if now.After(v.expiresAt) {
-				delete(s.cache, k)
-			}
-		}
-		for len(s.cache) >= maxCacheEntries {
-			var oldestKey string
-			var oldestTime time.Time
-			first := true
+		if isGET {
+			s.mu.Lock()
+			now := time.Now()
 			for k, v := range s.cache {
-				if first || v.expiresAt.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = v.expiresAt
-					first = false
+				if now.After(v.expiresAt) {
+					delete(s.cache, k)
 				}
 			}
-			if oldestKey == "" {
-				break
+			for len(s.cache) >= maxCacheEntries {
+				var oldestKey string
+				var oldestTime time.Time
+				first := true
+				for k, v := range s.cache {
+					if first || v.expiresAt.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = v.expiresAt
+						first = false
+					}
+				}
+				if oldestKey == "" {
+					break
+				}
+				delete(s.cache, oldestKey)
 			}
-			delete(s.cache, oldestKey)
+			s.cache[cacheKey] = jsonCacheEntry{data: body, expiresAt: now.Add(apiCacheTTL)}
+			s.mu.Unlock()
 		}
-		s.cache[cacheKey] = jsonCacheEntry{data: body, expiresAt: now.Add(apiCacheTTL)}
-		s.mu.Unlock()
 		return nil
 	}
 
 	return lastErr
 }
 
+type progressTrackingWriter struct {
+	w          io.Writer
+	total      int64
+	written    int64
+	lastReport time.Time
+	onProgress func(downloaded, total int64)
+}
+
+func (pw *progressTrackingWriter) Write(p []byte) (int, error) {
+	n, err := pw.w.Write(p)
+	if n > 0 {
+		pw.written += int64(n)
+		if pw.onProgress != nil && time.Since(pw.lastReport) >= 150*time.Millisecond {
+			pw.lastReport = time.Now()
+			pw.onProgress(pw.written, pw.total)
+		}
+	}
+	return n, err
+}
+
 func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, expectedSHA1 string) error {
+	return s.downloadVerifiedWithOptions(ctx, targetURL, destPath, expectedSHA1, maxAddonDownloadBytes, addonDownloadTimeout, 4, nil)
+}
+
+func (s *Service) downloadVerifiedWithOptions(
+	ctx context.Context,
+	targetURL, destPath, expectedSHA1 string,
+	maxBytes int64,
+	timeout time.Duration,
+	maxAttempts int,
+	onProgress func(downloaded, total int64),
+) error {
 	if !sha1HexRe.MatchString(expectedSHA1) {
 		return errors.New("hash SHA-1 inválido")
 	}
@@ -1379,91 +1612,123 @@ func (s *Service) downloadVerified(ctx context.Context, targetURL, destPath, exp
 			return err
 		}
 	}
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			t := time.NewTimer(time.Duration(attempt) * 800 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return ctx.Err()
-			case <-t.C:
-			}
-		}
-		retryable, err := s.downloadVerifiedOnce(ctx, targetURL, destPath, expectedSHA1)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		retryable, retryWait, err := s.downloadVerifiedOnce(ctx, targetURL, destPath, expectedSHA1, maxBytes, timeout, onProgress)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-		if !retryable || ctx.Err() != nil {
+		if !retryable || ctx.Err() != nil || attempt == maxAttempts-1 {
 			break
+		}
+		if retryWait <= 0 {
+			retryWait = exponentialRetryBackoff(attempt)
+		}
+		t := time.NewTimer(retryWait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
 		}
 	}
 	return lastErr
 }
 
-func (s *Service) downloadVerifiedOnce(ctx context.Context, targetURL, destPath, expectedSHA1 string) (bool, error) {
+func (s *Service) downloadVerifiedOnce(
+	ctx context.Context,
+	targetURL, destPath, expectedSHA1 string,
+	maxBytes int64,
+	timeout time.Duration,
+	onProgress func(downloaded, total int64),
+) (bool, time.Duration, error) {
 	if !s.testSkipHosts {
 		if _, err := safenet.ValidateHTTPSURL(targetURL, cfDownloadAllowedHosts); err != nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 
-	dlCtx, cancel := context.WithTimeout(ctx, addonDownloadTimeout)
+	dlCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			return false, context.Canceled
+			return false, 0, context.Canceled
 		}
-		return true, fmt.Errorf("error descargando archivo de CurseForge: %w", err)
+		return true, 0, fmt.Errorf("error descargando archivo de CurseForge: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return retryable, fmt.Errorf("error HTTP %d descargando archivo de CurseForge", resp.StatusCode)
+		var wait time.Duration
+		if retryable {
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), 30); ok {
+				wait = d
+			}
+		}
+		return retryable, wait, fmt.Errorf("error HTTP %d descargando archivo de CurseForge", resp.StatusCode)
 	}
 
 	out, err := os.CreateTemp(filepath.Dir(destPath), ".cd-cf-*.part")
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	tmpPath := out.Name()
 
 	hasher := sha1.New()
-	writer := io.MultiWriter(out, hasher)
-	n, copyErr := io.Copy(writer, io.LimitReader(resp.Body, maxAddonDownloadBytes+1))
+	var writer io.Writer = io.MultiWriter(out, hasher)
+	var pw *progressTrackingWriter
+	if onProgress != nil {
+		pw = &progressTrackingWriter{
+			w:          writer,
+			total:      resp.ContentLength,
+			onProgress: onProgress,
+		}
+		writer = pw
+	}
+	n, copyErr := io.Copy(writer, io.LimitReader(resp.Body, maxBytes+1))
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
 		if copyErr != nil {
-			return true, copyErr
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, 0, context.Canceled
+			}
+			return true, 0, copyErr
 		}
-		return false, closeErr
+		return false, 0, closeErr
 	}
-	if n > maxAddonDownloadBytes {
+	if n > maxBytes {
 		_ = os.Remove(tmpPath)
-		return false, errors.New("el complemento descargado excede el límite máximo permitido (256 MB)")
+		limitMB := maxBytes / (1024 * 1024)
+		return false, 0, fmt.Errorf("el archivo descargado excede el límite máximo permitido (%d MB)", limitMB)
+	}
+	if pw != nil && onProgress != nil {
+		onProgress(pw.written, pw.total)
 	}
 
 	got := hex.EncodeToString(hasher.Sum(nil))
 	if !strings.EqualFold(got, expectedSHA1) {
 		_ = os.Remove(tmpPath)
-		return true, errors.New("falló la verificación de integridad SHA-1 del archivo descargado de CurseForge")
+		return true, 0, errors.New("falló la verificación de integridad SHA-1 del archivo descargado de CurseForge")
 	}
 
 	_ = os.Remove(destPath)
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return false, err
+		return false, 0, err
 	}
-	return false, nil
+	return false, 0, nil
 }

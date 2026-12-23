@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,17 +26,20 @@ import (
 )
 
 // AppVersion holds the running CraftDeck build version (overridden via -ldflags in release builds).
-var AppVersion = "4.1.1"
+var AppVersion = "4.2.0"
 
 const (
-	githubReleaseAPI  = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
-	updateCacheTTL    = 10 * time.Minute
-	maxChecksumsBytes = 256 * 1024
-	maxInstallerBytes = 150 * 1024 * 1024
+	craftDeckUpdatesAPI = "https://craftdeck.space/api/updates"
+	githubReleaseAPI    = "https://api.github.com/repos/Th3Monarch/CraftDeck-V4/releases/latest"
+	updateCacheTTL      = 10 * time.Minute
+	maxChecksumsBytes   = 256 * 1024
+	maxInstallerBytes   = 150 * 1024 * 1024
 )
 
 var (
 	updateAllowedHosts = []string{
+		"craftdeck.space",
+		"craftdeck-minecraft.vercel.app",
 		"api.github.com",
 		"github.com",
 		"objects.githubusercontent.com",
@@ -44,10 +48,14 @@ var (
 	sha256HexRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
+type updateCacheEntry struct {
+	val   model.AppUpdateInfo
+	until time.Time
+}
+
 var (
-	updateCacheMu   sync.Mutex
-	updateCacheVal  model.AppUpdateInfo
-	updateCacheTill time.Time
+	updateCacheMu sync.Mutex
+	updateCaches  = map[string]updateCacheEntry{}
 )
 
 // CheckServerUpdate compares an instance's current version/build against the latest official release.
@@ -237,11 +245,95 @@ func newUpdateHTTPClient() *http.Client {
 	}
 }
 
-// CheckAppUpdate queries GitHub Releases (with a 10-minute TTL cache) to check whether a newer CraftDeck release exists.
-func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
+// ClearAppUpdateCache clears cached update manifests for all channels.
+func ClearAppUpdateCache() {
 	updateCacheMu.Lock()
-	if time.Now().Before(updateCacheTill) {
-		cached := updateCacheVal
+	updateCaches = map[string]updateCacheEntry{}
+	updateCacheMu.Unlock()
+}
+
+type craftDeckUpdateAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+type craftDeckUpdatesManifest struct {
+	Channel      string `json:"channel"`
+	Version      string `json:"version"`
+	Tag          string `json:"tag"`
+	Prerelease   bool   `json:"prerelease"`
+	ReleaseURL   string `json:"releaseUrl"`
+	ReleaseNotes string `json:"releaseNotes"`
+	ChecksumsURL string `json:"checksumsUrl"`
+	Assets       struct {
+		WindowsSetup    *craftDeckUpdateAsset `json:"windowsSetup"`
+		WindowsPortable *craftDeckUpdateAsset `json:"windowsPortable"`
+		LinuxAppImage   *craftDeckUpdateAsset `json:"linuxAppImage"`
+	} `json:"assets"`
+}
+
+func applyCraftDeckManifest(res *model.AppUpdateInfo, mf craftDeckUpdatesManifest, goos string) {
+	cleanLatest := strings.TrimPrefix(strings.TrimSpace(mf.Version), "v")
+	if cleanLatest == "" {
+		cleanLatest = strings.TrimPrefix(strings.TrimSpace(mf.Tag), "v")
+	}
+	if cleanLatest != "" {
+		res.LatestVersion = cleanLatest
+	}
+	if mf.Channel != "" {
+		res.Channel = mf.Channel
+	}
+	res.IsPrerelease = mf.Prerelease
+	if mf.ReleaseURL != "" {
+		res.ReleaseURL = mf.ReleaseURL
+	}
+	res.ReleaseNotes = mf.ReleaseNotes
+	res.ChecksumsURL = mf.ChecksumsURL
+	if version.Compare(res.LatestVersion, AppVersion) > 0 {
+		res.HasUpdate = true
+	}
+	res.UpdateMode = "manual"
+	switch goos {
+	case "windows":
+		if IsNSISInstalled() && mf.Assets.WindowsSetup != nil && mf.Assets.WindowsSetup.URL != "" {
+			res.InstallerName = mf.Assets.WindowsSetup.Name
+			res.InstallerURL = mf.Assets.WindowsSetup.URL
+			res.UpdateMode = "nsis"
+		} else if mf.Assets.WindowsPortable != nil && mf.Assets.WindowsPortable.URL != "" {
+			res.InstallerName = mf.Assets.WindowsPortable.Name
+			res.InstallerURL = mf.Assets.WindowsPortable.URL
+			res.UpdateMode = "portable"
+		} else if mf.Assets.WindowsSetup != nil && mf.Assets.WindowsSetup.URL != "" {
+			res.InstallerName = mf.Assets.WindowsSetup.Name
+			res.InstallerURL = mf.Assets.WindowsSetup.URL
+			res.UpdateMode = "nsis"
+		}
+	case "linux":
+		if mf.Assets.LinuxAppImage != nil && mf.Assets.LinuxAppImage.URL != "" {
+			res.InstallerName = mf.Assets.LinuxAppImage.Name
+			res.InstallerURL = mf.Assets.LinuxAppImage.URL
+			res.UpdateMode = "appimage"
+		}
+	}
+	res.CanAutoUpdate = res.HasUpdate && res.InstallerURL != "" && res.ChecksumsURL != "" && CanAutoUpdatePlatform()
+}
+
+// CheckAppUpdate queries the stable release channel.
+func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
+	return CheckAppUpdateForChannel(ctx, "stable")
+}
+
+// CheckAppUpdateForChannel queries CraftDeck's /api/updates endpoint for the selected channel ("stable" | "beta")
+// and falls back automatically to GitHub Releases if unavailable.
+func CheckAppUpdateForChannel(ctx context.Context, channel string) model.AppUpdateInfo {
+	normChannel := "stable"
+	if strings.EqualFold(strings.TrimSpace(channel), "beta") {
+		normChannel = "beta"
+	}
+
+	updateCacheMu.Lock()
+	if entry, ok := updateCaches[normChannel]; ok && time.Now().Before(entry.until) {
+		cached := entry.val
 		updateCacheMu.Unlock()
 		return cached
 	}
@@ -251,8 +343,36 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 		CurrentVersion: AppVersion,
 		LatestVersion:  AppVersion,
 		ReleaseURL:     "https://github.com/Th3Monarch/CraftDeck-V4/releases",
+		Channel:        normChannel,
 	}
 
+	client := newUpdateHTTPClient()
+
+	// 1. Primary: CraftDeck /api/updates (supports Stable/Beta channels + aggregate telemetry stats)
+	apiURL := fmt.Sprintf("%s?channel=%s&os=%s", craftDeckUpdatesAPI, normChannel, runtime.GOOS)
+	apiCtx, apiCancel := context.WithTimeout(ctx, 6*time.Second)
+	apiReq, err := http.NewRequestWithContext(apiCtx, http.MethodGet, apiURL, nil)
+	if err == nil {
+		apiReq.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+		if apiResp, derr := client.Do(apiReq); derr == nil {
+			if apiResp.StatusCode == http.StatusOK {
+				var mf craftDeckUpdatesManifest
+				if jerr := json.NewDecoder(io.LimitReader(apiResp.Body, 2*1024*1024)).Decode(&mf); jerr == nil && (mf.Version != "" || mf.Tag != "") {
+					_ = apiResp.Body.Close()
+					apiCancel()
+					applyCraftDeckManifest(&res, mf, runtime.GOOS)
+					updateCacheMu.Lock()
+					updateCaches[normChannel] = updateCacheEntry{val: res, until: time.Now().Add(updateCacheTTL)}
+					updateCacheMu.Unlock()
+					return res
+				}
+			}
+			_ = apiResp.Body.Close()
+		}
+	}
+	apiCancel()
+
+	// 2. Fallback: direct GitHub Releases API
 	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, githubReleaseAPI, nil)
@@ -261,7 +381,6 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 	}
 	req.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
 
-	client := newUpdateHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return res
@@ -272,10 +391,11 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 	}
 
 	var rel struct {
-		TagName string `json:"tag_name"`
-		HTMLURL string `json:"html_url"`
-		Body    string `json:"body"`
-		Assets  []releaseAssetLite `json:"assets"`
+		TagName    string             `json:"tag_name"`
+		HTMLURL    string             `json:"html_url"`
+		Body       string             `json:"body"`
+		Prerelease bool               `json:"prerelease"`
+		Assets     []releaseAssetLite `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&rel); err != nil || rel.TagName == "" {
 		return res
@@ -283,6 +403,7 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 
 	cleanLatest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
 	res.LatestVersion = cleanLatest
+	res.IsPrerelease = rel.Prerelease
 	if rel.HTMLURL != "" {
 		res.ReleaseURL = rel.HTMLURL
 	}
@@ -295,10 +416,43 @@ func CheckAppUpdate(ctx context.Context) model.AppUpdateInfo {
 	res.CanAutoUpdate = res.HasUpdate && res.InstallerURL != "" && res.ChecksumsURL != "" && CanAutoUpdatePlatform()
 
 	updateCacheMu.Lock()
-	updateCacheVal = res
-	updateCacheTill = time.Now().Add(updateCacheTTL)
+	updateCaches[normChannel] = updateCacheEntry{val: res, until: time.Now().Add(updateCacheTTL)}
 	updateCacheMu.Unlock()
 	return res
+}
+
+// RecordAppUpdateDownload sends an anonymous download/update event to /api/updates (best-effort, non-blocking).
+func RecordAppUpdateDownload(ctx context.Context, versionStr, channel, assetKind string) {
+	if strings.TrimSpace(versionStr) == "" {
+		return
+	}
+	normChannel := "stable"
+	if strings.EqualFold(strings.TrimSpace(channel), "beta") {
+		normChannel = "beta"
+	}
+	payload := map[string]string{
+		"version":   strings.TrimPrefix(strings.TrimSpace(versionStr), "v"),
+		"channel":   normChannel,
+		"platform":  runtime.GOOS,
+		"assetKind": assetKind,
+		"source":    "app",
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, craftDeckUpdatesAPI, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+	client := newUpdateHTTPClient()
+	if resp, derr := client.Do(req); derr == nil {
+		_ = resp.Body.Close()
+	}
 }
 
 type releaseAssetLite struct {
@@ -307,7 +461,9 @@ type releaseAssetLite struct {
 }
 
 func selectUpdateAssets(res *model.AppUpdateInfo, assets []releaseAssetLite, goos string) {
-	for _, a := range assets {
+	var setupAsset, portableAsset, appImageAsset *releaseAssetLite
+	for i := range assets {
+		a := &assets[i]
 		low := strings.ToLower(strings.TrimSpace(a.Name))
 		dlURL := strings.TrimSpace(a.BrowserDownloadURL)
 		if dlURL == "" {
@@ -317,20 +473,40 @@ func selectUpdateAssets(res *model.AppUpdateInfo, assets []releaseAssetLite, goo
 			res.ChecksumsURL = dlURL
 			continue
 		}
-		if res.InstallerURL != "" {
-			continue
-		}
 		switch goos {
 		case "windows":
-			if strings.Contains(low, "setup") && strings.HasSuffix(low, ".exe") {
-				res.InstallerName = strings.TrimSpace(a.Name)
-				res.InstallerURL = dlURL
+			if setupAsset == nil && strings.Contains(low, "setup") && strings.HasSuffix(low, ".exe") {
+				setupAsset = a
+			} else if portableAsset == nil && strings.Contains(low, "portable") && strings.HasSuffix(low, ".exe") {
+				portableAsset = a
 			}
 		case "linux":
-			if strings.HasSuffix(low, ".appimage") && !strings.Contains(low, "arm64") && !strings.Contains(low, "aarch64") {
-				res.InstallerName = strings.TrimSpace(a.Name)
-				res.InstallerURL = dlURL
+			if appImageAsset == nil && strings.HasSuffix(low, ".appimage") && !strings.Contains(low, "arm64") && !strings.Contains(low, "aarch64") {
+				appImageAsset = a
 			}
+		}
+	}
+	res.UpdateMode = "manual"
+	switch goos {
+	case "windows":
+		if IsNSISInstalled() && setupAsset != nil {
+			res.InstallerName = strings.TrimSpace(setupAsset.Name)
+			res.InstallerURL = strings.TrimSpace(setupAsset.BrowserDownloadURL)
+			res.UpdateMode = "nsis"
+		} else if portableAsset != nil {
+			res.InstallerName = strings.TrimSpace(portableAsset.Name)
+			res.InstallerURL = strings.TrimSpace(portableAsset.BrowserDownloadURL)
+			res.UpdateMode = "portable"
+		} else if setupAsset != nil {
+			res.InstallerName = strings.TrimSpace(setupAsset.Name)
+			res.InstallerURL = strings.TrimSpace(setupAsset.BrowserDownloadURL)
+			res.UpdateMode = "nsis"
+		}
+	case "linux":
+		if appImageAsset != nil {
+			res.InstallerName = strings.TrimSpace(appImageAsset.Name)
+			res.InstallerURL = strings.TrimSpace(appImageAsset.BrowserDownloadURL)
+			res.UpdateMode = "appimage"
 		}
 	}
 }

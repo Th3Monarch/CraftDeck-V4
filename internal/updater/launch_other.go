@@ -15,3 +15,9 @@ func LaunchNSISUpdate(_ string) error {
 func ApplyAppImageUpdate(_ string) error {
 	return errors.New("actualización automática AppImage solo disponible en Linux")
 }
+
+func CleanupOldPortableExe() {}
+
+func ApplyPortableExeUpdate(_ string) error {
+	return errors.New("actualización automática portable solo disponible en Windows")
+}

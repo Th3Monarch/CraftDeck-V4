@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"minecraft-server-manager/internal/curseforge"
@@ -828,5 +829,254 @@ func TestCurseForgeMultiVersionSelectionAndExplicitVersionID(t *testing.T) {
 	}
 	if pkg.meta.MCVersion != "1.20.1" || pkg.meta.ServerType != model.TypeForge {
 		t.Fatalf("expected resolved CF 1.20.1 forge package, got %+v", pkg.meta)
+	}
+}
+
+func TestCurseForgeMegaModpack750ModsBatchAndResume(t *testing.T) {
+	const totalMods = 750
+	const manualModsCount = 5
+	const failTargetID = 600
+
+	manifestFiles := make([]map[string]any, 0, totalMods)
+	fileMeta := make(map[int]map[string]any, totalMods)
+	modBytes := make(map[int][]byte, totalMods)
+
+	var srv *httptest.Server
+	var filesBatchCalls int32
+	var modsBatchCalls int32
+	var singleFileCalls int32
+	var cdnDownloads int32
+	var failOnce int32 = 1
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		act := r.URL.Query().Get("action")
+		switch {
+		case r.Method == http.MethodPost && act == "filesBatch":
+			atomic.AddInt32(&filesBatchCalls, 1)
+			var body struct {
+				FileIDs []int `json:"fileIds"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			data := make([]map[string]any, 0, len(body.FileIDs))
+			for _, id := range body.FileIDs {
+				if m, ok := fileMeta[id]; ok {
+					data = append(data, m)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		case r.Method == http.MethodPost && act == "modsBatch":
+			atomic.AddInt32(&modsBatchCalls, 1)
+			var body struct {
+				ModIDs []int `json:"modIds"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			data := make([]map[string]any, 0, len(body.ModIDs))
+			for _, pid := range body.ModIDs {
+				data = append(data, map[string]any{
+					"id":      pid,
+					"gameId":  432,
+					"classId": 6,
+					"name":    fmt.Sprintf("Manual Mod %d", pid),
+					"slug":    fmt.Sprintf("manual-mod-%d", pid),
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		case act == "file":
+			atomic.AddInt32(&singleFileCalls, 1)
+			http.Error(w, "should use batch", http.StatusInternalServerError)
+		case strings.HasPrefix(r.URL.Path, "/cdn/mod-"):
+			atomic.AddInt32(&cdnDownloads, 1)
+			idStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/cdn/mod-"), ".jar")
+			var id int
+			_, _ = fmt.Sscanf(idStr, "%d", &id)
+			if id == failTargetID && atomic.LoadInt32(&failOnce) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(modBytes[id])
+		case r.URL.Path == "/cdn/pack.zip":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for i := 1; i <= totalMods; i++ {
+		pid := 10000 + i
+		fid := 20000 + i
+		manifestFiles = append(manifestFiles, map[string]any{"projectId": pid, "fileId": fid, "required": true})
+		if i > totalMods-manualModsCount {
+			fileMeta[fid] = map[string]any{
+				"id":          fid,
+				"modId":       pid,
+				"fileName":    fmt.Sprintf("manual-%d.jar", i),
+				"downloadUrl": "",
+			}
+			continue
+		}
+		data := []byte(fmt.Sprintf("fake-jar-bytes-%d", i))
+		modBytes[i] = data
+		fileMeta[fid] = map[string]any{
+			"id":          fid,
+			"modId":       pid,
+			"fileName":    fmt.Sprintf("mod-%d.jar", i),
+			"downloadUrl": fmt.Sprintf("%s/cdn/mod-%d.jar", srv.URL, i),
+			"hashes":      []map[string]any{{"value": sha1Hex(data), "algo": 1}},
+		}
+	}
+
+	manifestBytes, _ := json.Marshal(map[string]any{
+		"minecraft": map[string]any{
+			"version":    "1.20.1",
+			"modLoaders": []map[string]any{{"id": "forge-47.2.0", "primary": true}},
+		},
+		"name":      "MegaPack 750",
+		"version":   "1.0",
+		"overrides": "overrides",
+		"files":     manifestFiles,
+	})
+	zipPath := filepath.Join(t.TempDir(), "megapack-750.zip")
+	buildTestZip(t, zipPath, map[string][]byte{
+		"manifest.json":            manifestBytes,
+		"overrides/config/ok.toml": []byte("mega=true\n"),
+	})
+
+	cfSvc := curseforge.NewTestClient(srv.URL, srv.Client())
+	svc := &Service{
+		modrinth:      modrinth.NewService(),
+		curseforge:    cfSvc,
+		downloader:    downloader.NewService(),
+		client:        srv.Client(),
+		testSkipHosts: true,
+	}
+
+	srvDir := t.TempDir()
+	modsDir := filepath.Join(srvDir, "mods")
+	_ = os.MkdirAll(modsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(modsDir, "stale-old-mod.jar"), []byte("stale"), 0o644)
+
+	inst := model.ServerInstance{Dir: srvDir, Type: model.TypeForge, MCVersion: "1.20.1"}
+
+	// First attempt fails on mod #600; stale-old-mod.jar AND already downloaded JARs must still exist!
+	_, err := svc.ApplyToExistingServer(context.Background(), inst, "local", "", zipPath, false, nil)
+	if err == nil {
+		t.Fatal("expected first run to fail on mod #600")
+	}
+	if atomic.LoadInt32(&singleFileCalls) != 0 {
+		t.Fatalf("expected 0 individual GET file calls, got %d", singleFileCalls)
+	}
+	if got := atomic.LoadInt32(&filesBatchCalls); got != 15 {
+		t.Fatalf("expected 15 filesBatch calls for 750 mods, got %d", got)
+	}
+	if got := atomic.LoadInt32(&modsBatchCalls); got != 1 {
+		t.Fatalf("expected 1 modsBatch call for 5 manual mods, got %d", got)
+	}
+	if _, statErr := os.Stat(filepath.Join(modsDir, "stale-old-mod.jar")); statErr != nil {
+		t.Fatal("stale mod should NOT be deleted before installation succeeds")
+	}
+	firstRunDownloads := atomic.LoadInt32(&cdnDownloads)
+	if firstRunDownloads < 500 {
+		t.Fatalf("expected hundreds of mods downloaded before failure, got %d", firstRunDownloads)
+	}
+
+	// Second attempt succeeds, skips already-verified JARs (instant resume!), and prunes stale-old-mod.jar.
+	atomic.StoreInt32(&failOnce, 0)
+	atomic.StoreInt32(&cdnDownloads, 0)
+	res, err := svc.ApplyToExistingServer(context.Background(), inst, "local", "", zipPath, false, nil)
+	if err != nil {
+		t.Fatalf("second attempt failed: %v", err)
+	}
+	if res.InstalledFiles != totalMods-manualModsCount {
+		t.Fatalf("expected %d installed mods, got %d", totalMods-manualModsCount, res.InstalledFiles)
+	}
+	if len(res.ManualMods) != manualModsCount {
+		t.Fatalf("expected %d manual mods, got %d", manualModsCount, len(res.ManualMods))
+	}
+	secondRunDownloads := atomic.LoadInt32(&cdnDownloads)
+	if secondRunDownloads >= int32(totalMods-manualModsCount-100) {
+		t.Fatalf("expected resume to skip already-downloaded verified JARs, but downloaded %d", secondRunDownloads)
+	}
+	if _, statErr := os.Stat(filepath.Join(modsDir, "stale-old-mod.jar")); !os.IsNotExist(statErr) {
+		t.Fatal("expected stale-old-mod.jar to be pruned after successful install")
+	}
+}
+
+func TestServerPackSkipsBlockedScriptsWithoutAborting(t *testing.T) {
+	spPath := filepath.Join(t.TempDir(), "serverpack-with-scripts.zip")
+	buildTestZip(t, spPath, map[string][]byte{
+		"ServerFiles/start.bat":        []byte("@echo off\r\njava -jar server.jar\r\n"),
+		"ServerFiles/run.sh":           []byte("#!/bin/sh\njava -jar server.jar\n"),
+		"ServerFiles/mods/cool-mod.jar": []byte("cool-jar"),
+		"ServerFiles/config/cfg.toml":  []byte("enabled=true\n"),
+	})
+
+	zr, err := zip.OpenReader(spPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	dest := t.TempDir()
+	count, err := extractArchiveEntries(&zr.Reader, dest, nil, true)
+	if err != nil {
+		t.Fatalf("extractArchiveEntries should skip .bat/.sh cleanly, got error: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 safe files extracted, got %d", count)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "mods", "cool-mod.jar")); err != nil {
+		t.Fatalf("expected cool-mod.jar extracted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "config", "cfg.toml")); err != nil {
+		t.Fatalf("expected cfg.toml extracted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "start.bat")); !os.IsNotExist(err) {
+		t.Fatal("start.bat must be skipped")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "run.sh")); !os.IsNotExist(err) {
+		t.Fatal("run.sh must be skipped")
+	}
+}
+
+func TestModrinthTransientRetry(t *testing.T) {
+	modData := []byte("modrinth-retry-jar")
+	hash := sha512Hex(modData)
+	var hits int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&hits, 1)
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(modData)
+	}))
+	defer srv.Close()
+
+	svc := &Service{
+		modrinth:      modrinth.NewService(),
+		curseforge:    curseforge.NewService(nil),
+		downloader:    downloader.NewService(),
+		client:        srv.Client(),
+		testSkipHosts: true,
+	}
+
+	dest := t.TempDir()
+	files := []mrpackFile{
+		{
+			Path:      "mods/retry-mod.jar",
+			Hashes:    map[string]string{"sha512": hash},
+			Downloads: []string{srv.URL + "/retry.jar"},
+		},
+	}
+	cnt, err := svc.downloadMRPackFiles(context.Background(), files, dest, nil, 0, 1)
+	if err != nil {
+		t.Fatalf("downloadMRPackFiles transient retry failed: %v", err)
+	}
+	if cnt != 1 || atomic.LoadInt32(&hits) != 2 {
+		t.Fatalf("expected 1 file installed in 2 hits, got cnt=%d hits=%d", cnt, hits)
 	}
 }

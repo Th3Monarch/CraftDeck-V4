@@ -5,12 +5,15 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/safenet"
@@ -406,5 +409,170 @@ func TestCurseForgePluginModeRejectsModsAndModLoaderJars(t *testing.T) {
 	}
 	if res.FileName != "worldedit-bukkit-7.4.6.jar" {
 		t.Fatalf("expected bukkit jar instead of fabric jar, got %q", res.FileName)
+	}
+}
+
+func TestFetchRemoteFilesBatchChunkingAndModsBatch(t *testing.T) {
+	var fileBatchCalls []int
+	var modBatchCalls []int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "filesBatch":
+			var body struct {
+				FileIDs []int `json:"fileIds"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode filesBatch body: %v", err)
+			}
+			fileBatchCalls = append(fileBatchCalls, len(body.FileIDs))
+			items := make([]map[string]any, 0, len(body.FileIDs))
+			for _, id := range body.FileIDs {
+				items = append(items, map[string]any{
+					"id":          id,
+					"modId":       id + 1000,
+					"fileName":    fmt.Sprintf("mod-%d.jar", id),
+					"fileLength":  12345,
+					"downloadUrl": "",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": items})
+		case "modsBatch":
+			var body struct {
+				ModIDs []int `json:"modIds"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode modsBatch body: %v", err)
+			}
+			modBatchCalls = append(modBatchCalls, len(body.ModIDs))
+			items := make([]map[string]any, 0, len(body.ModIDs))
+			for _, id := range body.ModIDs {
+				items = append(items, map[string]any{
+					"id":      id,
+					"gameId":  432,
+					"classId": 6,
+					"name":    fmt.Sprintf("Project %d", id),
+					"slug":    fmt.Sprintf("project-%d", id),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": items})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc := newTestService(srv.URL, srv.URL, func() string { return "" }, srv.Client())
+	ids := make([]int, 0, 125)
+	for i := 1; i <= 120; i++ {
+		ids = append(ids, i)
+	}
+	ids = append(ids, 1, 2, 3, 4, 5) // duplicates must be deduped
+
+	var chunksDone int
+	files, err := svc.FetchRemoteFilesBatch(context.Background(), ids, func(done, total int) {
+		chunksDone = done
+	})
+	if err != nil {
+		t.Fatalf("FetchRemoteFilesBatch failed: %v", err)
+	}
+	if len(files) != 120 || chunksDone != 120 {
+		t.Fatalf("expected 120 unique files, got len=%d chunksDone=%d", len(files), chunksDone)
+	}
+	if len(fileBatchCalls) != 3 || fileBatchCalls[0] != 50 || fileBatchCalls[1] != 50 || fileBatchCalls[2] != 20 {
+		t.Fatalf("expected chunk sizes [50 50 20], got %v", fileBatchCalls)
+	}
+	if files[42].FileLength != 12345 {
+		t.Fatalf("expected FileLength=12345, got %d", files[42].FileLength)
+	}
+
+	mods, err := svc.FetchRemoteModsBatch(context.Background(), []int{101, 102, 101})
+	if err != nil {
+		t.Fatalf("FetchRemoteModsBatch failed: %v", err)
+	}
+	if len(modBatchCalls) != 1 || modBatchCalls[0] != 2 || mods[101].Name != "Project 101" {
+		t.Fatalf("unexpected modsBatch result: calls=%v mods=%+v", modBatchCalls, mods)
+	}
+}
+
+func TestFetchJSONRespectsRetryAfterOver10s(t *testing.T) {
+	if d, ok := parseRetryAfter("60", 65); !ok || d != 60*time.Second {
+		t.Fatalf("expected parseRetryAfter(60,65)=60s, got %v ok=%v", d, ok)
+	}
+	if d, ok := parseRetryAfter("120", 65); !ok || d != 65*time.Second {
+		t.Fatalf("expected parseRetryAfter(120,65) capped at 65s, got %v ok=%v", d, ok)
+	}
+	if _, ok := parseRetryAfter("abc", 65); ok {
+		t.Fatal("expected invalid Retry-After to return ok=false")
+	}
+
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limit"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"id":10,"gameId":432,"classId":6,"name":"OK Mod"}}`))
+	}))
+	defer srv.Close()
+
+	svc := newTestService(srv.URL, srv.URL, func() string { return "" }, srv.Client())
+	start := time.Now()
+	rm, err := svc.FetchRemoteMod(context.Background(), "10")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("FetchRemoteMod after 429 failed: %v", err)
+	}
+	if rm.Name != "OK Mod" || atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("expected 2 calls and 'OK Mod', got calls=%d rm=%+v", calls, rm)
+	}
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("expected client to wait for Retry-After=1s, elapsed=%v", elapsed)
+	}
+}
+
+func TestDownloadVerifiedArchiveLargeCapAndProgress(t *testing.T) {
+	payload := []byte(strings.Repeat("CraftDeckServerPackData!", 4096)) // ~98 KB
+	hash := sha1Hex(payload)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	svc := newTestService(srv.URL, srv.URL, func() string { return "" }, srv.Client())
+	dest := filepath.Join(t.TempDir(), "serverpack.zip")
+
+	var lastDL, lastTotal int64
+	var callbacks int32
+	if err := svc.DownloadVerifiedArchive(context.Background(), srv.URL+"/sp.zip", dest, hash, 1024*1024, func(dl, tot int64) {
+		atomic.AddInt32(&callbacks, 1)
+		lastDL = dl
+		lastTotal = tot
+	}); err != nil {
+		t.Fatalf("DownloadVerifiedArchive failed: %v", err)
+	}
+	if callbacks == 0 || lastDL != int64(len(payload)) || lastTotal != int64(len(payload)) {
+		t.Fatalf("unexpected progress: callbacks=%d dl=%d total=%d want=%d", callbacks, lastDL, lastTotal, len(payload))
+	}
+
+	// Enforce custom maxBytes cap
+	dest2 := filepath.Join(t.TempDir(), "too-big.zip")
+	if err := svc.DownloadVerifiedArchive(context.Background(), srv.URL+"/sp.zip", dest2, hash, 1024, nil); err == nil {
+		t.Fatal("expected DownloadVerifiedArchive to fail when exceeding maxBytes cap")
+	}
+	if _, err := os.Stat(dest2); !os.IsNotExist(err) {
+		t.Fatal("oversized archive must not remain on disk")
 	}
 }

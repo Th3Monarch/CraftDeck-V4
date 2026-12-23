@@ -119,13 +119,70 @@ func TestSelectUpdateAssetsByPlatform(t *testing.T) {
 
 	var win model.AppUpdateInfo
 	selectUpdateAssets(&win, assets, "windows")
-	if win.InstallerName != "CraftDeck-Setup-v4.0.5.exe" || win.ChecksumsURL == "" {
-		t.Fatalf("unexpected windows asset selection: %+v", win)
+	if IsNSISInstalled() {
+		if win.InstallerName != "CraftDeck-Setup-v4.0.5.exe" || win.UpdateMode != "nsis" || win.ChecksumsURL == "" {
+			t.Fatalf("unexpected windows NSIS asset selection: %+v", win)
+		}
+	} else {
+		if win.InstallerName != "CraftDeck-Portable-v4.0.5.exe" || win.UpdateMode != "portable" || win.ChecksumsURL == "" {
+			t.Fatalf("unexpected windows portable asset selection: %+v", win)
+		}
 	}
 
 	var lin model.AppUpdateInfo
 	selectUpdateAssets(&lin, assets, "linux")
-	if lin.InstallerName != "CraftDeck-v4.0.5-linux-x86_64.AppImage" || lin.ChecksumsURL == "" {
+	if lin.InstallerName != "CraftDeck-v4.0.5-linux-x86_64.AppImage" || lin.UpdateMode != "appimage" || lin.ChecksumsURL == "" {
 		t.Fatalf("unexpected linux asset selection: %+v", lin)
+	}
+}
+
+func TestSwapPortableExeFiles(t *testing.T) {
+	dir := t.TempDir()
+	curExe := dir + string(os.PathSeparator) + "CraftDeck.exe"
+	newExe := dir + string(os.PathSeparator) + "downloaded.exe"
+	if err := os.WriteFile(curExe, []byte("OLD_BINARY"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newExe, []byte("NEW_BINARY"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := swapPortableExeFiles(curExe, newExe); err != nil {
+		t.Fatalf("swapPortableExeFiles failed: %v", err)
+	}
+	got, err := os.ReadFile(curExe)
+	if err != nil || string(got) != "NEW_BINARY" {
+		t.Fatalf("expected NEW_BINARY at currentExe, got %q err=%v", string(got), err)
+	}
+	oldBak, err := os.ReadFile(curExe + ".old")
+	if err != nil || string(oldBak) != "OLD_BINARY" {
+		t.Fatalf("expected OLD_BINARY at .old backup, got %q err=%v", string(oldBak), err)
+	}
+	if _, err := os.Stat(newExe); err == nil {
+		t.Fatal("expected downloaded temp file to be removed after swap")
+	}
+}
+
+func TestParseCraftDeckUpdatesManifest(t *testing.T) {
+	mf := craftDeckUpdatesManifest{
+		Channel:      "beta",
+		Version:      "99.0.0-beta.1",
+		Tag:          "v99.0.0-beta.1",
+		Prerelease:   true,
+		ReleaseURL:   "https://github.com/Th3Monarch/CraftDeck-V4/releases/tag/v99.0.0-beta.1",
+		ChecksumsURL: "https://github.com/Th3Monarch/CraftDeck-V4/releases/download/v99.0.0-beta.1/SHA256SUMS.txt",
+	}
+	mf.Assets.WindowsSetup = &craftDeckUpdateAsset{Name: "CraftDeck-Setup-v99.0.0-beta.1.exe", URL: "https://github.com/x/setup.exe"}
+	mf.Assets.LinuxAppImage = &craftDeckUpdateAsset{Name: "CraftDeck-v99.0.0-beta.1-linux-x86_64.AppImage", URL: "https://github.com/x/app.AppImage"}
+
+	var win model.AppUpdateInfo
+	applyCraftDeckManifest(&win, mf, "windows")
+	if !win.HasUpdate || win.Channel != "beta" || !win.IsPrerelease || win.InstallerName != "CraftDeck-Setup-v99.0.0-beta.1.exe" {
+		t.Fatalf("unexpected windows manifest result: %+v", win)
+	}
+
+	var lin model.AppUpdateInfo
+	applyCraftDeckManifest(&lin, mf, "linux")
+	if !lin.HasUpdate || lin.Channel != "beta" || !lin.IsPrerelease || lin.InstallerName != "CraftDeck-v99.0.0-beta.1-linux-x86_64.AppImage" {
+		t.Fatalf("unexpected linux manifest result: %+v", lin)
 	}
 }

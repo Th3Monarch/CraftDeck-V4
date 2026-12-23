@@ -1,4 +1,6 @@
 import {
+  ApplyServerCustomIcon,
+  ApplyServerWorldIcon,
   BrowseDirectory,
   CancelInstall,
   CheckJavaForVersion,
@@ -31,6 +33,7 @@ import {
 } from '../utils/dom';
 import { createServerEmblem, defaultIconForType, icon, SERVER_ICONS } from '../utils/icons';
 import { formatJavaCheckMessage, localizeProgressMessage } from '../utils/localize';
+import { openIconConverterFlow, PendingIconSelection } from './iconConverterModal';
 import { buildManualModsNotice, buildModpackMetaCard, buildModpackVersionSelect, mergePageProjects } from './modpackModal';
 import { showToast } from './toast';
 
@@ -106,6 +109,8 @@ export function openCreateWizard(
     type: 'papermc' as string,
     arclightSubLoader: 'fabric' as ArclightSubLoader,
     icon: defaultIconForType('papermc') as string,
+    pendingCustomIcon: null as PendingIconSelection | null,
+    pendingWorldIcon: null as PendingIconSelection | null,
     versions: [] as model.VersionEntry[],
     versionFilter: 'release' as 'release' | 'snapshot' | 'all',
     versionSearch: '',
@@ -128,6 +133,7 @@ export function openCreateWizard(
     versionsLoadSeq: 0,
     versionSelectSeq: 0,
     installing: false,
+    installError: '',
     progress: null as DownloadProgressEvent | null,
     mode: (opts?.initialMode || 'standard') as 'standard' | 'modpack',
     modpackSource: (opts?.initialModpackSource || 'modrinth') as 'modrinth' | 'curseforge' | 'local',
@@ -538,6 +544,7 @@ export function openCreateWizard(
     }
 
     state.installing = true;
+    state.installError = '';
     state.progress = {
       phase: 'downloading',
       message: t('wizard.startingInstall'),
@@ -569,6 +576,41 @@ export function openCreateWizard(
         const res = await CreateServerFromModpack(req);
         const created = res.instance;
         if (created) {
+          let iconWarn = false;
+          if (state.pendingCustomIcon) {
+            try {
+              const r = await ApplyServerCustomIcon(
+                created.id,
+                state.pendingCustomIcon.srcPath,
+                state.pendingCustomIcon.fitMode,
+                state.pendingCustomIcon.pixelArt,
+                state.pendingCustomIcon.rotateDeg,
+                state.pendingCustomIcon.flipH,
+                state.pendingCustomIcon.flipV,
+              );
+              created.customIcon = r.fileName;
+            } catch {
+              iconWarn = true;
+            }
+          }
+          if (state.pendingWorldIcon) {
+            try {
+              await ApplyServerWorldIcon(
+                created.id,
+                state.pendingWorldIcon.srcPath,
+                state.pendingWorldIcon.fitMode,
+                state.pendingWorldIcon.pixelArt,
+                state.pendingWorldIcon.rotateDeg,
+                state.pendingWorldIcon.flipH,
+                state.pendingWorldIcon.flipV,
+              );
+            } catch {
+              iconWarn = true;
+            }
+          }
+          if (iconWarn) {
+            showToast(t('iconConv.wizardIconApplyWarn'), 'warn', 5000);
+          }
           onCreated(created);
         }
         if (res.manualMods && res.manualMods.length > 0) {
@@ -600,11 +642,49 @@ export function openCreateWizard(
       });
 
       const created = await CreateServer(req);
+      let iconWarn = false;
+      if (state.pendingCustomIcon) {
+        try {
+          const r = await ApplyServerCustomIcon(
+            created.id,
+            state.pendingCustomIcon.srcPath,
+            state.pendingCustomIcon.fitMode,
+            state.pendingCustomIcon.pixelArt,
+            state.pendingCustomIcon.rotateDeg,
+            state.pendingCustomIcon.flipH,
+            state.pendingCustomIcon.flipV,
+          );
+          created.customIcon = r.fileName;
+        } catch {
+          iconWarn = true;
+        }
+      }
+      if (state.pendingWorldIcon) {
+        try {
+          await ApplyServerWorldIcon(
+            created.id,
+            state.pendingWorldIcon.srcPath,
+            state.pendingWorldIcon.fitMode,
+            state.pendingWorldIcon.pixelArt,
+            state.pendingWorldIcon.rotateDeg,
+            state.pendingWorldIcon.flipH,
+            state.pendingWorldIcon.flipV,
+          );
+        } catch {
+          iconWarn = true;
+        }
+      }
+      if (iconWarn) {
+        showToast(t('iconConv.wizardIconApplyWarn'), 'warn', 5000);
+      }
       showToast(t('wizard.readyToast', { name: created.name }), 'success');
       cleanup();
       onCreated(created);
     } catch (err) {
-      showToast(errorMessage(err), 'error', 5000);
+      const msg = errorMessage(err);
+      state.installError = msg;
+      state.progress = null;
+      showToast(msg, 'error', 8000);
       state.installing = false;
       render();
     }
@@ -1294,16 +1374,120 @@ export function openCreateWizard(
       }
     });
 
+    const profileThumb = el(
+      'div',
+      { className: 'icon-conv-checker wizard-icon-thumb' },
+      state.pendingCustomIcon
+        ? el('img', {
+            src: state.pendingCustomIcon.previewDataUrl,
+            alt: '',
+            className: state.pendingCustomIcon.pixelArt ? 'is-pixel-art' : '',
+          })
+        : createServerEmblem(state.icon, state.type, 36),
+    );
+    const pickProfileBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-sm', disabled: state.installing },
+      icon('upload', 13),
+      t('iconConv.wizardUploadPhotoBtn'),
+    );
+    pickProfileBtn.addEventListener('click', () => {
+      void openIconConverterFlow({
+        mode: 'craftdeck',
+        onConfirm: (sel) => {
+          state.pendingCustomIcon = sel;
+          render();
+        },
+      });
+    });
+    const clearProfileBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-ghost btn-sm', disabled: state.installing || !state.pendingCustomIcon },
+      icon('trash', 13),
+      t('common.remove'),
+    );
+    clearProfileBtn.addEventListener('click', () => {
+      state.pendingCustomIcon = null;
+      render();
+    });
+
+    const worldThumb = el(
+      'div',
+      { className: 'icon-conv-checker wizard-icon-thumb' },
+      state.pendingWorldIcon
+        ? el('img', {
+            src: state.pendingWorldIcon.previewDataUrl,
+            alt: '',
+            className: state.pendingWorldIcon.pixelArt ? 'is-pixel-art' : '',
+          })
+        : icon('image', 22),
+    );
+    const pickWorldBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-sm', disabled: state.installing },
+      icon('upload', 13),
+      t('iconConv.wizardUpload64Btn'),
+    );
+    pickWorldBtn.addEventListener('click', () => {
+      void openIconConverterFlow({
+        mode: 'minecraft',
+        onConfirm: (sel) => {
+          state.pendingWorldIcon = sel;
+          render();
+        },
+      });
+    });
+    const clearWorldBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-ghost btn-sm', disabled: state.installing || !state.pendingWorldIcon },
+      icon('trash', 13),
+      t('common.remove'),
+    );
+    clearWorldBtn.addEventListener('click', () => {
+      state.pendingWorldIcon = null;
+      render();
+    });
+
+    const customIconsRow = el(
+      'div',
+      { className: 'wizard-custom-icons-grid' },
+      el(
+        'div',
+        { className: 'wizard-icon-card' },
+        profileThumb,
+        el(
+          'div',
+          { className: 'wizard-icon-meta' },
+          el('div', { className: 'wizard-icon-title' }, t('iconConv.wizardProfileIconTitle')),
+          el('div', { className: 'field-hint' }, t('iconConv.wizardProfileIconSub')),
+          el('div', { className: 'input-row' }, pickProfileBtn, clearProfileBtn),
+        ),
+      ),
+      el(
+        'div',
+        { className: 'wizard-icon-card' },
+        worldThumb,
+        el(
+          'div',
+          { className: 'wizard-icon-meta' },
+          el('div', { className: 'wizard-icon-title' }, t('iconConv.wizardWorldIconTitle')),
+          el('div', { className: 'field-hint' }, t('iconConv.wizardWorldIconSub')),
+          el('div', { className: 'input-row' }, pickWorldBtn, clearWorldBtn),
+        ),
+      ),
+    );
+
     const iconPicker = el('div', { className: 'icon-picker-grid' });
     for (const ic of SERVER_ICONS) {
       const b = el(
         'button',
-        { className: `icon-choice${state.icon === ic.key ? ' active' : ''}`, disabled: state.installing },
+        { className: `icon-choice${!state.pendingCustomIcon && state.icon === ic.key ? ' active' : ''}`, disabled: state.installing },
         createServerEmblem(ic.key, state.type, 30),
         el('span', {}, t(`icons.${ic.key}`)),
       );
       b.addEventListener('click', () => {
         state.icon = ic.key;
+        state.pendingCustomIcon = null;
         render();
       });
       iconPicker.appendChild(b);
@@ -1321,7 +1505,7 @@ export function openCreateWizard(
           el('div', { className: 'input-row' }, dirInput, browseBtn),
         ),
       ),
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.iconLabel')), iconPicker),
+      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('wizard.iconLabel')), customIconsRow, iconPicker),
     );
 
     const maxRam = Math.max(2048, sysInfo.recommendedMaxMB || 8192);
@@ -1406,6 +1590,12 @@ export function openCreateWizard(
     nodes.push(
       el('label', { className: 'checkbox-line' }, eulaCheck, el('span', {}, t('wizard.acceptEula'))),
     );
+
+    if (state.installError && !state.installing) {
+      nodes.push(
+        el('div', { className: 'alert alert-err', style: 'margin-top:10px;' }, el('span', {}, state.installError)),
+      );
+    }
 
     if (state.installing || state.progress) {
       progressFillEl = el('div', { className: 'progress-fill' });

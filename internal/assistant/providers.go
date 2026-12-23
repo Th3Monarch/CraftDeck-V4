@@ -26,17 +26,17 @@ import (
 
 const (
 	// DefaultProxyURL points to CraftDeck's official zero-RAM Cloudflare Workers AI proxy on Vercel.
-	DefaultProxyURL = "https://craftdeck-minecraft.vercel.app/api/ai"
+	DefaultProxyURL = "https://craftdeck.space/api/ai"
 	// DefaultFreeModelID is the verified fast Cloudflare Workers AI default model.
 	DefaultFreeModelID = "@cf/meta/llama-4-scout-17b-16e-instruct"
 
-	cloudUserAgent = "CraftDeck/4.1 (https://github.com/Th3Monarch/CraftDeck-V4)"
+	cloudUserAgent = "CraftDeck/4.2 (https://github.com/Th3Monarch/CraftDeck-V4)"
 	modelsCacheTTL = 10 * time.Minute
 )
 
 var (
 	// CloudAllowedHosts restricts redirects for outbound assistant requests via safenet.
-	CloudAllowedHosts = []string{"craftdeck-minecraft.vercel.app"}
+	CloudAllowedHosts = []string{"craftdeck.space", "craftdeck-minecraft.vercel.app"}
 	cfModelIDRe       = regexp.MustCompile(`^@cf/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$`)
 )
 
@@ -164,9 +164,10 @@ type proxyChatRequest struct {
 }
 
 type proxyChatResponse struct {
-	Reply string `json:"reply"`
-	Model string `json:"model"`
-	Error string `json:"error"`
+	Reply string                    `json:"reply"`
+	Model string                    `json:"model"`
+	Error string                    `json:"error"`
+	Quota *model.AssistantQuotaInfo `json:"quota,omitempty"`
 }
 
 // CallProxyChat sends a chat turn to CraftDeck's official zero-RAM Cloudflare Workers AI proxy on Vercel.
@@ -179,7 +180,8 @@ func CallProxyChat(
 	systemContext string,
 	history []model.AssistantChatMessage,
 	userMsg string,
-) (reply, usedModel string, err error) {
+	bearerToken string,
+) (reply, usedModel string, quota *model.AssistantQuotaInfo, err error) {
 	if !IsValidFreeModelID(modelID) {
 		modelID = DefaultFreeModelID
 	}
@@ -218,20 +220,23 @@ func CallProxyChat(
 		Messages:      msgs,
 	})
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyURL, bytes.NewReader(body))
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", cloudUserAgent)
+	if tok := strings.TrimSpace(bearerToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	defer resp.Body.Close()
 
@@ -243,18 +248,18 @@ func CallProxyChat(
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return "", "", errors.New(msg)
+		return "", "", nil, errors.New(msg)
 	}
 
 	replyText := stripThinkTags(parsed.Reply)
 	if replyText == "" {
-		return "", "", errors.New("respuesta vacía del servicio IA")
+		return "", "", nil, errors.New("respuesta vacía del servicio IA")
 	}
 	used := strings.TrimSpace(parsed.Model)
 	if used == "" {
 		used = modelID
 	}
-	return replyText, used, nil
+	return replyText, used, parsed.Quota, nil
 }
 
 func stripThinkTags(s string) string {

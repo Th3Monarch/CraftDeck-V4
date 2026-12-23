@@ -81,6 +81,11 @@ func NewManager(cb EventCallbacks) *Manager {
 
 // BuildJVMArgs produces the JVM argument slice based on memory, preset, and launch mode.
 func BuildJVMArgs(inst model.ServerInstance) []string {
+	return BuildJVMArgsWithExtra(inst, nil)
+}
+
+// BuildJVMArgsWithExtra prepends validated extra JVM flags (e.g. Geyser NetherNet properties) before -jar/@argsFile.
+func BuildJVMArgsWithExtra(inst model.ServerInstance, extraArgs []string) []string {
 	mem := inst.MemoryMB
 	if mem < 512 {
 		mem = 2048
@@ -124,6 +129,51 @@ func BuildJVMArgs(inst model.ServerInstance) []string {
 		args = []string{memFlagMax}
 	}
 
+	if len(extraArgs) > 0 {
+		overrideKeys := make(map[string]bool, len(extraArgs))
+		cleaned := make([]string, 0, len(extraArgs))
+		for _, flag := range extraArgs {
+			f := strings.TrimSpace(flag)
+			if f == "" {
+				continue
+			}
+			if strings.HasPrefix(f, "-D") {
+				if eq := strings.IndexByte(f, '='); eq > 2 {
+					overrideKeys[f[:eq]] = true
+				}
+			}
+			cleaned = append(cleaned, f)
+		}
+		if len(overrideKeys) > 0 {
+			dedup := make([]string, 0, len(args))
+			for _, existing := range args {
+				if strings.HasPrefix(existing, "-D") {
+					if eq := strings.IndexByte(existing, '='); eq > 2 && overrideKeys[existing[:eq]] {
+						continue
+					}
+				}
+				dedup = append(dedup, existing)
+			}
+			args = dedup
+		}
+		// Deduplicate within extraArgs itself (last wins) while keeping every flag strictly before -jar / @argsFile.
+		seenExtra := make(map[string]int, len(cleaned))
+		for _, f := range cleaned {
+			key := f
+			if strings.HasPrefix(f, "-D") {
+				if eq := strings.IndexByte(f, '='); eq > 2 {
+					key = f[:eq]
+				}
+			}
+			if idx, exists := seenExtra[key]; exists {
+				args[idx] = f
+				continue
+			}
+			seenExtra[key] = len(args)
+			args = append(args, f)
+		}
+	}
+
 	if inst.LaunchMode == model.LaunchModeArgsFile && inst.ArgsFile != "" {
 		argsFile := inst.ArgsFile
 		// Automatically translate win_args.txt <-> unix_args.txt when a server is moved between Windows and Linux
@@ -147,6 +197,11 @@ func BuildJVMArgs(inst model.ServerInstance) []string {
 
 // Start launches a Minecraft server instance.
 func (m *Manager) Start(inst model.ServerInstance) error {
+	return m.StartWithExtraArgs(inst, nil)
+}
+
+// StartWithExtraArgs launches a Minecraft server instance with optional extra JVM flags (e.g. Geyser properties).
+func (m *Manager) StartWithExtraArgs(inst model.ServerInstance, extraArgs []string) error {
 	m.mu.Lock()
 	if existing, ok := m.servers[inst.ID]; ok {
 		existing.mu.RLock()
@@ -175,7 +230,7 @@ func (m *Manager) Start(inst model.ServerInstance) error {
 		return errors.New("no se encontró Java instalado en el sistema")
 	}
 
-	args := BuildJVMArgs(inst)
+	args := BuildJVMArgsWithExtra(inst, extraArgs)
 	cmd := exec.Command(javaCheck.SelectedPath, args...)
 	cmd.Dir = inst.Dir
 	cmd.Env = append(os.Environ(), "NO_COLOR=1", "TERM=dumb")
@@ -359,13 +414,18 @@ func (m *Manager) Stop(serverID string, force bool) error {
 
 // Restart cleanly stops and restarts a server.
 func (m *Manager) Restart(inst model.ServerInstance) error {
+	return m.RestartWithExtraArgs(inst, nil)
+}
+
+// RestartWithExtraArgs cleanly stops and restarts a server with optional extra JVM flags.
+func (m *Manager) RestartWithExtraArgs(inst model.ServerInstance, extraArgs []string) error {
 	if m.IsRunning(inst.ID) {
 		if err := m.Stop(inst.ID, false); err != nil {
 			return err
 		}
 		time.Sleep(800 * time.Millisecond)
 	}
-	return m.Start(inst)
+	return m.StartWithExtraArgs(inst, extraArgs)
 }
 
 // StopAll gracefully stops every running server (called on application exit).

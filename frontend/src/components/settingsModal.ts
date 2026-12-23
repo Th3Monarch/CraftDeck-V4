@@ -5,17 +5,28 @@ import {
   DetectAssistantProviders,
   DetectJavaInstallations,
   ExportThemeProfile,
+  GetAccountStatus,
   GetAssistantStatus,
   GetDiscordStatus,
+  GetGoogleDriveStatus,
   ImportThemeProfile,
-  InstallAppUpdate,
   InstallPortableJava,
+  LinkMinecraftAccount,
   ListAssistantFreeModels,
+  LoginGoogleDrive,
+  LoginWithCraftDeckAccount,
   LoginWithDiscord,
+  LogoutCraftDeckAccount,
   LogoutDiscord,
+  LogoutGoogleDrive,
   OpenExternalURL,
+  RefreshCraftDeckAccount,
   RemovePortableJava,
   SaveAppSettings,
+  SaveGoogleDriveClientConfig,
+  SetUpdateChannel,
+  SyncCloudPreferences,
+  UnlinkMinecraftAccount,
   UploadAppWallpaper,
 } from '../../wailsjs/go/main/App';
 import { model } from '../../wailsjs/go/models';
@@ -24,11 +35,12 @@ import { setLanguage, t } from '../i18n';
 import { clearChildren, el, errorMessage, formatBytes, formatSpeed } from '../utils/dom';
 import { createPlayerAvatar, icon } from '../utils/icons';
 import { localizeProgressMessage } from '../utils/localize';
-import { buildSocialLinksRow, createDiscordAvatarEl } from '../utils/socialLinks';
-import { playEventSound } from '../utils/sounds';
+import { buildSocialLinksRow, createAccountAvatarEl, createDiscordAvatarEl } from '../utils/socialLinks';
+import { EventSoundKind, playEventSound } from '../utils/sounds';
 import { ACCENT_SWATCHES, applyAppearance, getResolvedAccentPreviewHex, resolveWallpaperUrl, THEME_PRESETS, WALLPAPER_PRESETS } from '../utils/theme';
 import { closeActiveColorPicker, createColorPicker } from './colorPicker';
 import { showConfirmDialog, showToast } from './toast';
+import { openUpdateModal } from './updateModal';
 
 interface ProgressPayload {
   phase: string;
@@ -39,7 +51,7 @@ interface ProgressPayload {
   speedBps: number;
 }
 
-type SettingsTab = 'general' | 'appearance' | 'java' | 'assistant';
+type SettingsTab = 'general' | 'accounts' | 'notifications' | 'appearance' | 'java' | 'assistant';
 
 const MANAGED_JAVAS = [
   { major: 25, desc: 'Minecraft 26.1+' },
@@ -58,6 +70,7 @@ export function openSettingsModal(
   onJavaChanged: (list: model.JavaInstallation[]) => void,
   initialTab: SettingsTab = 'general',
   traySupported = true,
+  connectLabEnabled = false,
 ): void {
   const backdrop = el('div', { className: 'modal-backdrop' });
   let settings = new model.AppSettings({ ...currentSettings });
@@ -74,6 +87,18 @@ export function openSettingsModal(
   let discordStatus: model.DiscordStatus | null = null;
   let discordLoaded = false;
   let discordLoggingIn = false;
+  let accountStatus: model.AccountStatus | null = null;
+  let accountLoaded = false;
+  let accountBusy = false;
+  let accountBusyAction = '';
+  let mcLinkDraft = '';
+  let gdriveStatus: model.GoogleDriveStatus | null = null;
+  let gdriveLoaded = false;
+  let gdriveBusy = false;
+  let gdriveBusyAction = '';
+  let gdriveConfigOpen = false;
+  let gdriveClientIdDraft = '';
+  let gdriveClientSecretDraft = '';
 
   const progressWrap = el('div', { className: 'progress-wrap' });
   progressWrap.style.display = 'none';
@@ -87,12 +112,24 @@ export function openSettingsModal(
 
   let unsubAiStatus: (() => void) | null = null;
   let unsubDiscordStatus: (() => void) | null = null;
+  let unsubAccountStatus: (() => void) | null = null;
+  let unsubGdriveStatus: (() => void) | null = null;
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && installingMajor === 0) {
+      cleanup();
+    }
+  };
+  document.addEventListener('keydown', onKeyDown);
 
   const cleanup = () => {
+    document.removeEventListener('keydown', onKeyDown);
     closeActiveColorPicker();
     EventsOff('java:install-progress');
     if (unsubAiStatus) unsubAiStatus();
     if (unsubDiscordStatus) unsubDiscordStatus();
+    if (unsubAccountStatus) unsubAccountStatus();
+    if (unsubGdriveStatus) unsubGdriveStatus();
     backdrop.remove();
   };
 
@@ -108,7 +145,24 @@ export function openSettingsModal(
     } else if (st.loggedIn === false) {
       settings.discordProfile = undefined;
     }
-    if (activeTab === 'general') render();
+    if (activeTab === 'accounts') render();
+  });
+
+  unsubAccountStatus = EventsOn('account:status', (st: model.AccountStatus) => {
+    accountStatus = st;
+    if (st.profile) {
+      settings.accountProfile = st.profile;
+      settings.updateChannel = st.profile.betaChannel ? 'beta' : 'stable';
+    } else if (st.loggedIn === false) {
+      settings.accountProfile = undefined;
+      settings.updateChannel = 'stable';
+    }
+    if (activeTab === 'accounts') render();
+  });
+
+  unsubGdriveStatus = EventsOn('gdrive:status', (st: model.GoogleDriveStatus) => {
+    gdriveStatus = st;
+    if (activeTab === 'accounts') render();
   });
 
   EventsOn('java:install-progress', (p: ProgressPayload) => {
@@ -129,9 +183,15 @@ export function openSettingsModal(
   });
 
   const modalTitle = el('h3', {}, t('settings.title'));
-  const tabsHost = el('div', { className: 'settings-tabs' });
-  const body = el('div', { className: 'modal-body' });
+  const navHost = el('nav', { className: 'settings-nav' });
+  const body = el('div', { className: 'settings-content' });
   const closeBtn = el('button', { className: 'btn btn-primary' }, t('common.close'));
+  const closeIconBtn = el(
+    'button',
+    { type: 'button', className: 'modal-close-icon', title: t('common.close'), 'aria-label': t('common.close') },
+    icon('close', 16),
+  );
+  const footerMeta = el('span', { className: 'field-hint' }, `CraftDeck v${appVersion} · Go + Wails v2`);
 
   let saveTimer: number | null = null;
   let saveSeq = 0;
@@ -181,26 +241,65 @@ export function openSettingsModal(
     );
   };
 
-  const renderTabsBar = () => {
-    clearChildren(tabsHost);
-    const tabs: Array<{ id: SettingsTab; label: string; ico: 'settings' | 'palette' | 'cpu' | 'sparkles' }> = [
-      { id: 'general', label: t('settings.tabGeneral'), ico: 'settings' },
-      { id: 'appearance', label: t('settings.tabAppearance'), ico: 'palette' },
-      { id: 'java', label: t('settings.tabJava'), ico: 'cpu' },
-      { id: 'assistant', label: t('settings.tabAssistant'), ico: 'sparkles' },
+  const makePaneHeader = (title: string, subtitle: string) =>
+    el(
+      'div',
+      { className: 'settings-pane-header' },
+      el('h4', { className: 'settings-pane-title' }, title),
+      el('p', { className: 'settings-pane-sub' }, subtitle),
+    );
+
+  const makeSection = (title: string, actionEl: HTMLElement | null, ...children: Array<Node | null | undefined | false>) => {
+    const valid = children.filter(Boolean) as Node[];
+    return el(
+      'section',
+      { className: 'settings-section' },
+      el('div', { className: 'settings-section-head' }, el('h5', { className: 'settings-section-title' }, title), actionEl || null),
+      ...valid,
+    );
+  };
+
+  const renderNavBar = () => {
+    clearChildren(navHost);
+    const groups: Array<{
+      label: string;
+      items: Array<{ id: SettingsTab; label: string; ico: 'settings' | 'palette' | 'users' | 'bell' | 'cpu' | 'sparkles' }>;
+    }> = [
+      {
+        label: t('settings.navGroupApp'),
+        items: [
+          { id: 'general', label: t('settings.tabGeneral'), ico: 'settings' },
+          { id: 'appearance', label: t('settings.tabAppearance'), ico: 'palette' },
+          { id: 'notifications', label: t('settings.tabNotifications'), ico: 'bell' },
+        ],
+      },
+      {
+        label: t('settings.navGroupConnections'),
+        items: [{ id: 'accounts', label: t('settings.tabAccounts'), ico: 'users' }],
+      },
+      {
+        label: t('settings.navGroupSystem'),
+        items: [
+          { id: 'java', label: t('settings.tabJava'), ico: 'cpu' },
+          { id: 'assistant', label: t('settings.tabAssistant'), ico: 'sparkles' },
+        ],
+      },
     ];
-    for (const tb of tabs) {
-      const btn = el(
-        'button',
-        { className: `settings-tab-btn${activeTab === tb.id ? ' active' : ''}` },
-        icon(tb.ico, 14),
-        tb.label,
-      );
-      btn.addEventListener('click', () => {
-        activeTab = tb.id;
-        render();
-      });
-      tabsHost.appendChild(btn);
+    for (const grp of groups) {
+      navHost.appendChild(el('div', { className: 'settings-nav-group' }, grp.label));
+      for (const tb of grp.items) {
+        const btn = el(
+          'button',
+          { type: 'button', className: `settings-nav-btn${activeTab === tb.id ? ' active' : ''}` },
+          icon(tb.ico, 15),
+          el('span', {}, tb.label),
+        );
+        btn.addEventListener('click', () => {
+          activeTab = tb.id;
+          render();
+        });
+        navHost.appendChild(btn);
+      }
     }
   };
 
@@ -212,14 +311,51 @@ export function openSettingsModal(
     } catch {
       // Keep UI responsive
     }
-    if (activeTab === 'general') render();
+    if (activeTab === 'accounts') render();
+  };
+
+  const loadAccountStatus = async () => {
+    accountLoaded = true;
+    try {
+      accountStatus = await GetAccountStatus();
+      settings.accountProfile = accountStatus.profile;
+    } catch {
+      // Keep UI responsive
+    }
+    if (activeTab === 'accounts') render();
+  };
+
+  const loadGdriveStatus = async () => {
+    gdriveLoaded = true;
+    try {
+      gdriveStatus = await GetGoogleDriveStatus();
+    } catch {
+      // Keep UI responsive
+    }
+    if (activeTab === 'accounts') render();
+  };
+
+  const makeCheckUpdatesBtn = () => {
+    const checkUpdBtn = el('button', { type: 'button', className: 'btn btn-sm' }, icon('refresh', 13), t('settings.checkUpdatesBtn'));
+    checkUpdBtn.addEventListener('click', async () => {
+      checkUpdBtn.disabled = true;
+      try {
+        const res = await CheckAppUpdate();
+        if (res.hasUpdate) {
+          openUpdateModal(res, (url) => void OpenExternalURL(url));
+        } else {
+          showToast(t('settings.upToDateToast', { version: res.currentVersion }), 'info');
+        }
+      } catch (err) {
+        showToast(errorMessage(err), 'error');
+      } finally {
+        checkUpdBtn.disabled = false;
+      }
+    });
+    return checkUpdBtn;
   };
 
   const renderGeneralTab = () => {
-    if (!discordLoaded) {
-      void loadDiscordStatus();
-    }
-
     const langGrid = el('div', { className: 'lang-grid-5' });
     for (const ln of [
       { id: 'es', label: 'Español', sub: t('settings.langEsSub') },
@@ -230,7 +366,7 @@ export function openSettingsModal(
     ]) {
       const b = el(
         'button',
-        { className: `choice-card${settings.language === ln.id ? ' active' : ''}` },
+        { type: 'button', className: `choice-card${settings.language === ln.id ? ' active' : ''}` },
         el('span', {}, ln.label),
         el('span', { className: 'choice-sub' }, ln.sub),
       );
@@ -240,6 +376,108 @@ export function openSettingsModal(
         render();
       });
       langGrid.appendChild(b);
+    }
+
+    const avatarWrap = el('div', { style: 'flex-shrink:0;' });
+    const updateAvatar = (nick: string) => {
+      clearChildren(avatarWrap);
+      avatarWrap.appendChild(createPlayerAvatar(nick.trim() || 'CraftDeck', 38));
+    };
+    updateAvatar(settings.userNickname || '');
+
+    const nickInput = el('input', {
+      type: 'text',
+      className: 'input',
+      maxlength: '24',
+      value: settings.userNickname || '',
+      placeholder: t('settings.nicknamePlaceholder'),
+    }) as HTMLInputElement;
+    nickInput.addEventListener('input', () => {
+      updateAvatar(nickInput.value);
+      settings.userNickname = nickInput.value;
+      void persist(false);
+    });
+
+    const dashTitleInput = el('input', {
+      type: 'text',
+      className: 'input',
+      maxlength: '64',
+      value: settings.dashboardTitle || '',
+      placeholder: t('settings.dashboardTitlePlaceholder'),
+    }) as HTMLInputElement;
+    dashTitleInput.addEventListener('input', () => {
+      settings.dashboardTitle = dashTitleInput.value;
+      void persist(false);
+    });
+
+    const profileBox = el(
+      'div',
+      { className: 'grid-2' },
+      el(
+        'div',
+        { className: 'field' },
+        el('label', { className: 'field-label' }, t('settings.nicknameLabel')),
+        el('div', { className: 'input-row' }, avatarWrap, nickInput),
+      ),
+      el(
+        'div',
+        { className: 'field' },
+        el('label', { className: 'field-label' }, t('settings.dashboardTitleLabel')),
+        dashTitleInput,
+      ),
+    );
+
+    const behaviorGrid = el(
+      'div',
+      { className: 'toggle-grid' },
+      makeToggleRow(
+        t('settings.trayTitle'),
+        traySupported ? t('settings.trayDesc') : t('settings.trayUnsupportedHint'),
+        Boolean(settings.minimizeToTray),
+        (v) => {
+          settings.minimizeToTray = v;
+          void persist(true);
+        },
+      ),
+      makeToggleRow(t('settings.updatesTitle'), t('settings.updatesDesc'), Boolean(settings.checkUpdates), (v) => {
+        settings.checkUpdates = v;
+        void persist(true);
+      }),
+      connectLabEnabled
+        ? makeToggleRow(
+            t('settings.showLegacyTunnels'),
+            t('settings.showLegacyTunnelsDesc'),
+            settings.showLegacyTunnels !== false,
+            (v) => {
+              settings.showLegacyTunnels = v;
+              void persist(true);
+            },
+          )
+        : null,
+    );
+
+    body.append(
+      makePaneHeader(t('settings.tabGeneral'), t('settings.generalSubtitle')),
+      makeSection(t('settings.langLabel'), null, langGrid),
+      makeSection(t('settings.profileTitle'), null, profileBox),
+      makeSection(t('settings.behaviorTitle'), null, behaviorGrid),
+      makeSection(
+        t('settings.aboutTitle'),
+        makeCheckUpdatesBtn(),
+        el('p', { className: 'settings-section-desc' }, `CraftDeck v${appVersion} · Go + Wails v2`),
+      ),
+    );
+  };
+
+  const renderAccountsTab = () => {
+    if (!discordLoaded) {
+      void loadDiscordStatus();
+    }
+    if (!accountLoaded) {
+      void loadAccountStatus();
+    }
+    if (!gdriveLoaded) {
+      void loadGdriveStatus();
     }
 
     // Discord Profile & Rich Presence Panel
@@ -304,7 +542,7 @@ export function openSettingsModal(
         activityPreview,
         el(
           'div',
-          { className: 'toggle-grid', style: 'margin-top:8px;' },
+          { className: 'toggle-grid', style: 'margin-top:4px;' },
           makeToggleRow(t('discord.rpcToggleTitle'), t('discord.rpcToggleDesc'), Boolean(settings.discordEnabled), (v) => {
             settings.discordEnabled = v;
             void persist(true);
@@ -322,7 +560,7 @@ export function openSettingsModal(
     } else {
       const loginBtn = el(
         'button',
-        { type: 'button', className: 'btn discord-login-btn', disabled: discordLoggingIn },
+        { type: 'button', className: `btn discord-login-btn${discordLoggingIn ? ' btn-loading' : ''}`, disabled: discordLoggingIn },
         icon('discord', 15),
         discordLoggingIn ? t('discord.loggingIn') : t('discord.loginBtn'),
       ) as HTMLButtonElement;
@@ -340,7 +578,7 @@ export function openSettingsModal(
           showToast(errorMessage(err), 'error', 5500);
         } finally {
           discordLoggingIn = false;
-          if (activeTab === 'general') render();
+          if (activeTab === 'accounts') render();
         }
       });
 
@@ -362,90 +600,6 @@ export function openSettingsModal(
       );
     }
 
-    // Personal Profile (Nickname + Custom Dashboard Title)
-    const avatarWrap = el('div', { style: 'flex-shrink:0;' });
-    const updateAvatar = (nick: string) => {
-      clearChildren(avatarWrap);
-      avatarWrap.appendChild(createPlayerAvatar(nick.trim() || 'CraftDeck', 38));
-    };
-    updateAvatar(settings.userNickname || '');
-
-    const nickInput = el('input', {
-      type: 'text',
-      className: 'input',
-      maxlength: '24',
-      value: settings.userNickname || '',
-      placeholder: t('settings.nicknamePlaceholder'),
-    }) as HTMLInputElement;
-    nickInput.addEventListener('input', () => {
-      updateAvatar(nickInput.value);
-      settings.userNickname = nickInput.value;
-      void persist(false);
-    });
-
-    const dashTitleInput = el('input', {
-      type: 'text',
-      className: 'input',
-      maxlength: '64',
-      value: settings.dashboardTitle || '',
-      placeholder: t('settings.dashboardTitlePlaceholder'),
-    }) as HTMLInputElement;
-    dashTitleInput.addEventListener('input', () => {
-      settings.dashboardTitle = dashTitleInput.value;
-      void persist(false);
-    });
-
-    const profileBox = el(
-      'div',
-      { className: 'grid-2' },
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { className: 'field-label' }, t('settings.nicknameLabel')),
-        el('div', { className: 'input-row' }, avatarWrap, nickInput),
-      ),
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { className: 'field-label' }, t('settings.dashboardTitleLabel')),
-        dashTitleInput,
-      ),
-    );
-
-    const testSoundBtn = el('button', { className: 'btn btn-sm' }, icon('volume', 13), t('settings.testSoundBtn'));
-    testSoundBtn.addEventListener('click', () => playEventSound('test', true));
-
-    const checkUpdBtn = el('button', { className: 'btn btn-sm' }, icon('refresh', 13), t('settings.checkUpdatesBtn'));
-    checkUpdBtn.addEventListener('click', async () => {
-      checkUpdBtn.disabled = true;
-      try {
-        const res = await CheckAppUpdate();
-        if (res.hasUpdate) {
-          if (res.canAutoUpdate) {
-            const { confirmed } = await showConfirmDialog({
-              title: t('settings.autoUpdateTitle'),
-              message: t('settings.autoUpdateConfirm', { version: res.latestVersion }),
-              confirmText: t('settings.autoUpdateNowBtn'),
-              cancelText: t('common.cancel'),
-            });
-            if (confirmed) {
-              showToast(t('home.updateStartedToast'), 'info', 4500);
-              await InstallAppUpdate();
-            }
-          } else {
-            showToast(t('settings.newVersionToast', { version: res.latestVersion }), 'success', 5000);
-            await OpenExternalURL(res.releaseUrl);
-          }
-        } else {
-          showToast(t('settings.upToDateToast', { version: res.currentVersion }), 'info');
-        }
-      } catch (err) {
-        showToast(errorMessage(err), 'error');
-      } finally {
-        checkUpdBtn.disabled = false;
-      }
-    });
-
     const cfKeyInput = el('input', {
       type: 'password',
       className: 'input',
@@ -464,73 +618,602 @@ export function openSettingsModal(
       void OpenExternalURL('https://console.curseforge.com/');
     });
 
-    body.append(
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.langLabel')), langGrid),
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('discord.sectionLabel')), discordCard),
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.profileTitle')), profileBox),
+    // CraftDeck Cloud Account Panel (distinct accent card)
+    const accProfile = accountStatus?.profile || settings.accountProfile || null;
+    const accCard = el('div', { className: 'account-card' });
+    if (accProfile && accProfile.id) {
+      const aName = accProfile.displayName || accProfile.username || accProfile.email || 'CraftDeck';
+      const roleLabel =
+        accProfile.role === 'staff'
+          ? 'Staff'
+          : accProfile.role === 'founder'
+            ? t('account.roleFounder')
+            : accProfile.role === 'beta_tester'
+              ? 'Beta Tester'
+              : t('account.roleMember');
+
+      const portalBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-xs' }, icon('globe', 12), t('account.portalBtn'));
+      portalBtn.addEventListener('click', () => {
+        void OpenExternalURL(accountStatus?.portalUrl || 'https://craftdeck.space/account');
+      });
+
+      const refreshAccBtn = el('button', { type: 'button', className: `btn btn-ghost btn-xs${accountBusyAction === 'refresh' ? ' btn-loading' : ''}`, disabled: accountBusy }, icon('refresh', 12), t('common.refresh')) as HTMLButtonElement;
+      refreshAccBtn.addEventListener('click', async () => {
+        accountBusy = true;
+        accountBusyAction = 'refresh';
+        render();
+        try {
+          const st = await RefreshCraftDeckAccount();
+          accountStatus = st;
+          settings.accountProfile = st.profile;
+          settings.updateChannel = st.profile?.betaChannel ? 'beta' : 'stable';
+          onSettingsChanged(settings);
+          showToast(t('account.refreshedToast'), 'success');
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        } finally {
+          accountBusy = false;
+          accountBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+
+      const accLogoutBtn = el('button', { type: 'button', className: `btn btn-danger btn-xs${accountBusyAction === 'logout' ? ' btn-loading' : ''}`, disabled: accountBusy }, t('account.logoutBtn')) as HTMLButtonElement;
+      accLogoutBtn.addEventListener('click', async () => {
+        accountBusy = true;
+        accountBusyAction = 'logout';
+        render();
+        try {
+          await LogoutCraftDeckAccount();
+          accountStatus = null;
+          settings.accountProfile = undefined;
+          settings.updateChannel = 'stable';
+          onSettingsChanged(settings);
+          showToast(t('account.loggedOutToast'), 'info');
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        } finally {
+          accountBusy = false;
+          accountBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+
+      const mcInput = el('input', {
+        type: 'text',
+        className: 'input',
+        maxlength: '16',
+        value: mcLinkDraft,
+        placeholder: t('account.mcPlaceholder'),
+        disabled: accountBusy,
+      }) as HTMLInputElement;
+      mcInput.addEventListener('input', () => {
+        mcLinkDraft = mcInput.value;
+      });
+
+      const mcLinkBtn = el('button', { type: 'button', className: `btn btn-sm${accountBusyAction === 'mcLink' ? ' btn-loading' : ''}`, disabled: accountBusy }, t('account.mcLinkBtn')) as HTMLButtonElement;
+      mcLinkBtn.addEventListener('click', async () => {
+        const val = mcLinkDraft.trim();
+        if (!val) return;
+        accountBusy = true;
+        accountBusyAction = 'mcLink';
+        render();
+        try {
+          const st = await LinkMinecraftAccount(val);
+          accountStatus = st;
+          settings.accountProfile = st.profile;
+          mcLinkDraft = '';
+          onSettingsChanged(settings);
+          showToast(t('account.mcLinkedToast', { name: st.profile?.minecraftUsername || val }), 'success');
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        } finally {
+          accountBusy = false;
+          accountBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+
+      const mcUnlinkBtn = accProfile.minecraftUuid
+        ? (el('button', { type: 'button', className: `btn btn-ghost btn-xs${accountBusyAction === 'mcUnlink' ? ' btn-loading' : ''}`, disabled: accountBusy }, t('account.mcUnlinkBtn')) as HTMLButtonElement)
+        : null;
+      mcUnlinkBtn?.addEventListener('click', async () => {
+        accountBusy = true;
+        accountBusyAction = 'mcUnlink';
+        render();
+        try {
+          const st = await UnlinkMinecraftAccount();
+          accountStatus = st;
+          settings.accountProfile = st.profile;
+          onSettingsChanged(settings);
+          showToast(t('account.mcUnlinkedToast'), 'info');
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        } finally {
+          accountBusy = false;
+          accountBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+
+      const pushSyncBtn = el('button', { type: 'button', className: `btn btn-sm${accountBusyAction === 'push' ? ' btn-loading' : ''}`, disabled: accountBusy }, icon('upload', 13), t('account.syncPushBtn')) as HTMLButtonElement;
+      pushSyncBtn.addEventListener('click', async () => {
+        accountBusy = true;
+        accountBusyAction = 'push';
+        render();
+        try {
+          const res = await SyncCloudPreferences('push');
+          if (accountStatus) accountStatus.lastSyncAt = res.syncedAt;
+          if (settings.accountProfile) settings.accountProfile.lastSyncAt = res.syncedAt;
+          showToast(t('account.syncPushedToast'), 'success');
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        } finally {
+          accountBusy = false;
+          accountBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+
+      const pullSyncBtn = el('button', { type: 'button', className: `btn btn-ghost btn-sm${accountBusyAction === 'pull' ? ' btn-loading' : ''}`, disabled: accountBusy }, icon('download', 13), t('account.syncPullBtn')) as HTMLButtonElement;
+      pullSyncBtn.addEventListener('click', async () => {
+        accountBusy = true;
+        accountBusyAction = 'pull';
+        render();
+        try {
+          const res = await SyncCloudPreferences('pull');
+          settings = new model.AppSettings({ ...res.settings });
+          if (accountStatus) accountStatus.lastSyncAt = res.syncedAt;
+          applyAppearance(settings, mediaMap);
+          setLanguage(settings.language);
+          onSettingsChanged(settings);
+          showToast(t('account.syncPulledToast'), 'success');
+        } catch (err) {
+          showToast(errorMessage(err), 'error');
+        } finally {
+          accountBusy = false;
+          accountBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+
+      const syncAtRaw = accountStatus?.lastSyncAt || accProfile.lastSyncAt || '';
+      const syncHint = syncAtRaw
+        ? t('account.lastSync', { date: new Date(syncAtRaw).toLocaleString() })
+        : t('account.neverSynced');
+
+      accCard.append(
+        el(
+          'div',
+          { className: 'discord-profile-head' },
+          createAccountAvatarEl(accProfile.avatarUrl, accProfile.minecraftUuid, aName, 48),
+          el(
+            'div',
+            { className: 'discord-profile-meta' },
+            el('div', { className: 'discord-profile-name' }, aName),
+            el('div', { className: 'discord-profile-user' }, accProfile.username ? `@${accProfile.username}` : accProfile.email || ''),
+            el(
+              'div',
+              { className: 'discord-badges' },
+              el('span', { className: 'badge badge-ok' }, roleLabel),
+              el('span', { className: 'badge badge-neutral' }, `${(accProfile.plan || 'free').toUpperCase()} · ${accProfile.aiQuotaTier || 'standard'}`),
+              accountStatus?.storageBackend ? el('span', { className: 'badge badge-neutral' }, accountStatus.storageBackend) : null,
+            ),
+          ),
+          el('div', { className: 'discord-head-actions' }, portalBtn, refreshAccBtn, accLogoutBtn),
+        ),
+        el(
+          'div',
+          { className: 'field', style: 'margin-top:4px;' },
+          el(
+            'div',
+            { className: 'card-header' },
+            el('span', { className: 'field-hint' }, accProfile.minecraftUsername ? t('account.mcLinkedStatus', { name: accProfile.minecraftUsername }) : t('account.mcLabel')),
+            mcUnlinkBtn,
+          ),
+          el('div', { className: 'input-row' }, mcInput, mcLinkBtn),
+        ),
+        el(
+          'div',
+          { className: 'toggle-grid', style: 'margin-top:4px;' },
+          makeToggleRow(
+            t('account.betaChannelTitle'),
+            t('account.betaChannelDesc'),
+            Boolean(accProfile.betaChannel || settings.updateChannel === 'beta'),
+            async (v) => {
+              accountBusy = true;
+              render();
+              try {
+                const st = await SetUpdateChannel(v ? 'beta' : 'stable');
+                accountStatus = st;
+                settings.accountProfile = st.profile;
+                settings.updateChannel = v ? 'beta' : 'stable';
+                onSettingsChanged(settings);
+                showToast(v ? t('account.betaEnabledToast') : t('account.betaDisabledToast'), 'success');
+              } catch (err) {
+                showToast(errorMessage(err), 'error');
+              } finally {
+                accountBusy = false;
+                if (activeTab === 'accounts') render();
+              }
+            },
+          ),
+        ),
+        el(
+          'div',
+          { className: 'card-header', style: 'margin-top:4px;flex-wrap:wrap;gap:8px;' },
+          el('span', { className: 'field-hint' }, syncHint),
+          el('div', { className: 'input-row' }, pushSyncBtn, pullSyncBtn),
+        ),
+      );
+    } else {
+      const accLoginBtn = el(
+        'button',
+        { type: 'button', className: `btn btn-primary btn-sm${accountBusyAction === 'login' || Boolean(accountStatus?.loginPending) ? ' btn-loading' : ''}`, disabled: accountBusy || Boolean(accountStatus?.loginPending) },
+        icon('sparkles', 14),
+        accountBusy || accountStatus?.loginPending ? t('account.loggingIn') : t('account.loginBtn'),
+      ) as HTMLButtonElement;
+      accLoginBtn.addEventListener('click', async () => {
+        accountBusy = true;
+        accountBusyAction = 'login';
+        render();
+        try {
+          const st = await LoginWithCraftDeckAccount();
+          accountStatus = st;
+          settings.accountProfile = st.profile;
+          settings.updateChannel = st.profile?.betaChannel ? 'beta' : 'stable';
+          onSettingsChanged(settings);
+          showToast(t('account.loggedInToast', { name: st.profile?.displayName || st.profile?.email || 'CraftDeck' }), 'success');
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 5500);
+        } finally {
+          accountBusy = false;
+          accountBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+      accCard.append(
+        el(
+          'div',
+          { className: 'discord-loggedout-row' },
+          el(
+            'div',
+            { className: 'discord-loggedout-copy' },
+            el('div', { className: 'discord-profile-name' }, t('account.panelTitle')),
+            el('div', { className: 'field-hint', style: 'margin-top:3px;' }, t('account.panelDesc')),
+          ),
+          accLoginBtn,
+        ),
+      );
+    }
+
+    // Google Drive Direct Cloud Storage Card (zero Supabase/Vercel load)
+    const gdriveCard = el('div', { className: 'account-card' });
+    if (gdriveStatus?.connected) {
+      const gLogoutBtn = el('button', { type: 'button', className: `btn btn-danger-outline btn-sm${gdriveBusyAction === 'disconnect' ? ' btn-loading' : ''}`, disabled: gdriveBusy }, t('gdrive.disconnectBtn'));
+      gLogoutBtn.addEventListener('click', async () => {
+        gdriveBusy = true;
+        gdriveBusyAction = 'disconnect';
+        render();
+        try {
+          await LogoutGoogleDrive();
+          gdriveStatus = await GetGoogleDriveStatus();
+          showToast(t('gdrive.disconnectedToast'), 'info');
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 5000);
+        } finally {
+          gdriveBusy = false;
+          gdriveBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+      const gAvatar = gdriveStatus.avatarUrl
+        ? el('img', { src: gdriveStatus.avatarUrl, alt: gdriveStatus.email || 'Google', className: 'gdrive-avatar' })
+        : el('div', { className: 'pkg-dest-icon gdrive-avatar' }, icon('cloud', 18));
+      gdriveCard.append(
+        el(
+          'div',
+          { className: 'discord-profile-head' },
+          gAvatar,
+          el(
+            'div',
+            { className: 'discord-profile-meta' },
+            el('div', { className: 'discord-profile-name' }, gdriveStatus.displayName || gdriveStatus.email || 'Google Drive'),
+            el('div', { className: 'discord-profile-user' }, `${gdriveStatus.email || ''} · ${gdriveStatus.folderName || 'CraftDeck Servers'}`),
+            el(
+              'div',
+              { className: 'discord-badges' },
+              el('span', { className: 'badge badge-ok' }, t('gdrive.connectedLabel')),
+              el('span', { className: 'badge badge-neutral' }, 'drive.file'),
+              el('span', { className: 'badge badge-neutral' }, gdriveStatus.storageBackend || 'DPAPI'),
+            ),
+          ),
+          el('div', { className: 'discord-head-actions' }, gLogoutBtn),
+        ),
+      );
+    } else {
+      const gConnectBtn = el(
+        'button',
+        { type: 'button', className: `btn btn-primary btn-sm${gdriveBusyAction === 'connect' ? ' btn-loading' : ''}`, disabled: gdriveBusy || !gdriveStatus?.configured },
+        icon('cloud', 14),
+        gdriveBusy ? t('common.loading') : t('gdrive.connectBtn'),
+      );
+      gConnectBtn.addEventListener('click', async () => {
+        gdriveBusy = true;
+        gdriveBusyAction = 'connect';
+        render();
+        showToast(t('gdrive.connectingToast'), 'info', 4000);
+        try {
+          gdriveStatus = await LoginGoogleDrive();
+          showToast(t('gdrive.connectedToast', { email: gdriveStatus.email || 'Google Drive' }), 'success');
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 5500);
+        } finally {
+          gdriveBusy = false;
+          gdriveBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+      gdriveCard.append(
+        el(
+          'div',
+          { className: 'discord-loggedout-row' },
+          el(
+            'div',
+            { className: 'discord-loggedout-copy' },
+            el('div', { className: 'discord-profile-name' }, t('gdrive.panelTitle')),
+            el('div', { className: 'field-hint', style: 'margin-top:3px;' }, gdriveStatus?.configured ? t('gdrive.panelDesc') : t('gdrive.needClientIdPrompt')),
+          ),
+          gConnectBtn,
+        ),
+      );
+    }
+
+    const isPortalMode = gdriveStatus?.authMode === 'portal';
+    const toggleCfgBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-ghost btn-xs' },
+      icon('settings', 13),
+      gdriveConfigOpen
+        ? t('common.close')
+        : isPortalMode
+          ? t('gdrive.oauthAdvancedToggle')
+          : t('gdrive.oauthConfigToggle'),
+    );
+    toggleCfgBtn.addEventListener('click', () => {
+      gdriveConfigOpen = !gdriveConfigOpen;
+      render();
+    });
+    const footerHintLeft = el(
+      'div',
+      { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' },
+      isPortalMode ? el('span', { className: 'badge badge-ok' }, 'craftdeck.space OAuth') : null,
+      el(
+        'span',
+        { className: 'field-hint' },
+        isPortalMode
+          ? t('gdrive.portalReadyHint')
+          : gdriveStatus?.clientIdHint
+            ? `Client ID: ${gdriveStatus.clientIdHint}`
+            : t('gdrive.oauthConfigHint'),
+      ),
+    );
+    gdriveCard.appendChild(
       el(
         'div',
-        { className: 'field' },
-        el('label', { className: 'field-label' }, t('settings.communityTitle')),
-        el('span', { className: 'field-hint' }, t('settings.communityDesc')),
+        { className: 'gdrive-card-footer' },
+        footerHintLeft,
+        toggleCfgBtn,
+      ),
+    );
+    if (gdriveConfigOpen) {
+      const cidInput = el('input', {
+        type: 'text',
+        className: 'input',
+        value: gdriveClientIdDraft,
+        placeholder: '123456789-xxxx.apps.googleusercontent.com',
+      }) as HTMLInputElement;
+      cidInput.addEventListener('input', () => {
+        gdriveClientIdDraft = cidInput.value;
+      });
+      const csecInput = el('input', {
+        type: 'password',
+        className: 'input',
+        value: gdriveClientSecretDraft,
+        placeholder: 'GOCSPX-...',
+      }) as HTMLInputElement;
+      csecInput.addEventListener('input', () => {
+        gdriveClientSecretDraft = csecInput.value;
+      });
+      const saveOauthBtn = el('button', { type: 'button', className: `btn btn-primary btn-sm${gdriveBusyAction === 'saveOauth' ? ' btn-loading' : ''}`, disabled: gdriveBusy }, icon('save', 13), t('common.save'));
+      saveOauthBtn.addEventListener('click', async () => {
+        gdriveBusy = true;
+        gdriveBusyAction = 'saveOauth';
+        render();
+        try {
+          gdriveStatus = await SaveGoogleDriveClientConfig(gdriveClientIdDraft, gdriveClientSecretDraft);
+          gdriveClientSecretDraft = '';
+          showToast(t('gdrive.oauthSavedToast'), 'success');
+        } catch (err) {
+          showToast(errorMessage(err), 'error', 5000);
+        } finally {
+          gdriveBusy = false;
+          gdriveBusyAction = '';
+          if (activeTab === 'accounts') render();
+        }
+      });
+      const consoleLinkBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-xs' }, icon('globe', 12), 'Google Cloud Console');
+      consoleLinkBtn.addEventListener('click', () => void OpenExternalURL('https://console.cloud.google.com/apis/credentials'));
+      gdriveCard.appendChild(
+        el(
+          'div',
+          { className: 'gdrive-oauth-panel' },
+          el('div', { className: 'field-hint' }, t('gdrive.setupSteps')),
+          el('div', { className: 'field' }, el('label', { className: 'field-label' }, 'OAuth Client ID (Desktop App)'), cidInput),
+          el('div', { className: 'field' }, el('label', { className: 'field-label' }, 'Client Secret (opcional para Desktop)'), csecInput),
+          el('div', { className: 'input-row', style: 'justify-content:space-between;' }, consoleLinkBtn, saveOauthBtn),
+        ),
+      );
+    }
+
+    body.append(
+      makePaneHeader(t('settings.tabAccounts'), t('settings.accountsSubtitle')),
+      makeSection(t('account.sectionLabel'), null, accCard),
+      makeSection(t('gdrive.sectionLabel'), null, gdriveCard),
+      makeSection(t('discord.sectionLabel'), null, discordCard),
+      makeSection(
+        t('settings.curseForgeTitle'),
+        cfConsoleBtn,
+        cfKeyInput,
+        el('p', { className: 'settings-section-desc' }, t('settings.curseForgeDesc')),
+      ),
+      makeSection(
+        t('settings.communityTitle'),
+        null,
+        el('p', { className: 'settings-section-desc' }, t('settings.communityDesc')),
         buildSocialLinksRow(false),
       ),
-      el(
-        'div',
-        { className: 'field' },
-        el('div', { className: 'card-header' }, el('label', { className: 'field-label' }, t('settings.curseForgeTitle')), cfConsoleBtn),
-        cfKeyInput,
-        el('span', { className: 'field-hint' }, t('settings.curseForgeDesc')),
+    );
+  };
+
+  const renderNotificationsTab = () => {
+    const volNow = () => Math.max(5, Math.min(100, settings.soundVolume || 70));
+    const testSoundBtn = el('button', { type: 'button', className: 'btn btn-sm' }, icon('volume', 13), t('settings.testSoundBtn'));
+    testSoundBtn.addEventListener('click', () => playEventSound('test', true, volNow(), { bypassCooldown: true }));
+
+    const volValLabel = el('span', { className: 'sound-volume-value' }, `${volNow()}%`);
+    const volSlider = el('input', {
+      type: 'range',
+      className: 'range-input',
+      min: '5',
+      max: '100',
+      step: '5',
+      value: String(volNow()),
+    }) as HTMLInputElement;
+    volSlider.disabled = !settings.soundEnabled;
+    volSlider.addEventListener('input', () => {
+      const v = Number(volSlider.value);
+      settings.soundVolume = v;
+      volValLabel.textContent = `${v}%`;
+    });
+    volSlider.addEventListener('change', () => {
+      const v = Number(volSlider.value);
+      settings.soundVolume = v;
+      playEventSound('ready', true, v, { bypassCooldown: true });
+      void persist(true);
+    });
+
+    const makeSoundToggleRow = (
+      title: string,
+      desc: string,
+      kind: EventSoundKind,
+      checked: boolean,
+      onChange: (val: boolean) => void,
+    ) => {
+      const row = makeToggleRow(title, desc, checked, onChange);
+      const previewBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-ghost btn-xs sound-preview-btn',
+          title: t('settings.previewSoundBtn'),
+          'aria-label': t('settings.previewSoundBtn'),
+        },
+        icon('play', 11),
+      );
+      previewBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        playEventSound(kind, true, volNow(), { bypassCooldown: true });
+      });
+      const wrap = el('div', { className: 'sound-toggle-row' }, row, previewBtn);
+      return wrap;
+    };
+
+    body.append(
+      makePaneHeader(t('settings.tabNotifications'), t('settings.notificationsSubtitle')),
+      makeSection(
+        t('settings.soundTitle'),
+        testSoundBtn,
+        makeToggleRow(t('settings.soundTitle'), t('settings.soundDesc'), Boolean(settings.soundEnabled), (v) => {
+          settings.soundEnabled = v;
+          volSlider.disabled = !v;
+          if (v) playEventSound('test', true, volNow(), { bypassCooldown: true });
+          void persist(true);
+        }),
+        el(
+          'div',
+          { className: 'sound-volume-row' },
+          el('span', { className: 'sound-volume-label' }, icon('volume', 14), t('settings.soundVolumeLabel')),
+          volSlider,
+          volValLabel,
+        ),
       ),
-      el(
-        'div',
-        { className: 'field' },
-        el('div', { className: 'card-header' }, el('label', { className: 'field-label' }, t('settings.alertsTitle')), testSoundBtn),
+      makeSection(
+        t('settings.soundGroupLifecycle'),
+        null,
         el(
           'div',
           { className: 'toggle-grid' },
-          makeToggleRow(t('settings.soundTitle'), t('settings.soundDesc'), Boolean(settings.soundEnabled), (v) => {
-            settings.soundEnabled = v;
-            if (v) playEventSound('test', true);
-            void persist(true);
-          }),
-          makeToggleRow(t('settings.notifyStartTitle'), t('settings.notifyStartDesc'), Boolean(settings.notifyOnStart), (v) => {
+          makeSoundToggleRow(t('settings.notifyStartTitle'), t('settings.notifyStartDesc'), 'ready', Boolean(settings.notifyOnStart), (v) => {
             settings.notifyOnStart = v;
             void persist(true);
           }),
-          makeToggleRow(t('settings.notifyJoinTitle'), t('settings.notifyJoinDesc'), Boolean(settings.notifyOnPlayerJoin), (v) => {
-            settings.notifyOnPlayerJoin = v;
+          makeSoundToggleRow(t('settings.notifyStopTitle'), t('settings.notifyStopDesc'), 'stop', settings.notifyOnStop !== false, (v) => {
+            settings.notifyOnStop = v;
             void persist(true);
           }),
-          makeToggleRow(t('settings.notifyCrashTitle'), t('settings.notifyCrashDesc'), Boolean(settings.notifyOnCrash), (v) => {
+          makeSoundToggleRow(t('settings.notifyCrashTitle'), t('settings.notifyCrashDesc'), 'crash', Boolean(settings.notifyOnCrash), (v) => {
             settings.notifyOnCrash = v;
             void persist(true);
           }),
         ),
       ),
-      el(
-        'div',
-        { className: 'toggle-grid' },
-        makeToggleRow(
-          t('settings.trayTitle'),
-          traySupported ? t('settings.trayDesc') : t('settings.trayUnsupportedHint'),
-          Boolean(settings.minimizeToTray),
-          (v) => {
-            settings.minimizeToTray = v;
+      makeSection(
+        t('settings.soundGroupPlayers'),
+        null,
+        el(
+          'div',
+          { className: 'toggle-grid' },
+          makeSoundToggleRow(t('settings.notifyJoinTitle'), t('settings.notifyJoinDesc'), 'join', Boolean(settings.notifyOnPlayerJoin), (v) => {
+            settings.notifyOnPlayerJoin = v;
             void persist(true);
-          },
+          }),
+          makeSoundToggleRow(t('settings.notifyLeaveTitle'), t('settings.notifyLeaveDesc'), 'leave', settings.notifyOnPlayerLeave !== false, (v) => {
+            settings.notifyOnPlayerLeave = v;
+            void persist(true);
+          }),
+          makeSoundToggleRow(t('settings.notifyChatTitle'), t('settings.notifyChatDesc'), 'chat', settings.notifyOnChat !== false, (v) => {
+            settings.notifyOnChat = v;
+            void persist(true);
+          }),
         ),
-        makeToggleRow(t('settings.updatesTitle'), t('settings.updatesDesc'), Boolean(settings.checkUpdates), (v) => {
-          settings.checkUpdates = v;
-          void persist(true);
-        }),
       ),
-      el(
-        'div',
-        { className: 'card-header' },
-        el('span', { className: 'field-hint' }, `CraftDeck v${appVersion} · Go + Wails v2`),
-        checkUpdBtn,
+      makeSection(
+        t('settings.soundGroupConsole'),
+        null,
+        el(
+          'div',
+          { className: 'toggle-grid' },
+          makeSoundToggleRow(t('settings.notifyErrorTitle'), t('settings.notifyErrorDesc'), 'error', settings.notifyOnError !== false, (v) => {
+            settings.notifyOnError = v;
+            void persist(true);
+          }),
+          makeSoundToggleRow(t('settings.notifyWarnTitle'), t('settings.notifyWarnDesc'), 'warn', Boolean(settings.notifyOnWarn), (v) => {
+            settings.notifyOnWarn = v;
+            void persist(true);
+          }),
+          makeSoundToggleRow(t('settings.notifyLagTitle'), t('settings.notifyLagDesc'), 'lag', settings.notifyOnLag !== false, (v) => {
+            settings.notifyOnLag = v;
+            void persist(true);
+          }),
+          makeSoundToggleRow(t('settings.notifyCommandTitle'), t('settings.notifyCommandDesc'), 'command', settings.notifyOnCommand !== false, (v) => {
+            settings.notifyOnCommand = v;
+            void persist(true);
+          }),
+        ),
       ),
+      el('div', { className: 'field-hint', style: 'margin-top:-2px;' }, t('settings.soundCooldownNote')),
     );
   };
 
@@ -872,33 +1555,30 @@ export function openSettingsModal(
     });
 
     body.append(
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.themeLabel')), themeGrid),
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.accentLabel')), accentRow),
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { className: 'field-label' }, t('settings.wallpaperLabel')),
-        el('span', { className: 'field-hint' }, t('settings.wallpaperGalleryHint')),
+      makePaneHeader(t('settings.tabAppearance'), t('settings.appearanceSubtitle')),
+      makeSection(t('settings.themeLabel'), null, themeGrid),
+      makeSection(t('settings.accentLabel'), null, accentRow),
+      makeSection(
+        t('settings.wallpaperLabel'),
+        null,
+        el('p', { className: 'settings-section-desc' }, t('settings.wallpaperGalleryHint')),
         wpGallery,
         wpBox,
       ),
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.cornersLabel')), cornerGrid),
-      el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('settings.densityLabel')), densityGrid),
-      el(
-        'div',
-        { className: 'field' },
-        el('div', { className: 'card-header' }, el('label', { className: 'field-label' }, t('settings.consoleFontLabel')), fontBadge),
-        fontSlider,
-        fontSample,
+      makeSection(
+        t('settings.cornersLabel'),
+        null,
+        cornerGrid,
+        el('label', { className: 'field-label', style: 'margin-top:6px;' }, t('settings.densityLabel')),
+        densityGrid,
+        makeToggleRow(t('settings.reduceMotionTitle'), t('settings.reduceMotionDesc'), Boolean(settings.reduceMotion), (v) => {
+          settings.reduceMotion = v;
+          void persist(true);
+        }),
       ),
-      makeToggleRow(t('settings.reduceMotionTitle'), t('settings.reduceMotionDesc'), Boolean(settings.reduceMotion), (v) => {
-        settings.reduceMotion = v;
-        void persist(true);
-      }),
-      el(
-        'div',
-        { className: 'card-header' },
-        el('span', { className: 'field-hint' }, t('settings.profileShareHint')),
+      makeSection(t('settings.consoleFontLabel'), fontBadge, fontSlider, fontSample),
+      makeSection(
+        t('settings.profileShareHint'),
         el('div', { className: 'input-row' }, exportBtn, importBtn, resetBtn),
       ),
     );
@@ -931,7 +1611,7 @@ export function openSettingsModal(
         }
         const dlBtn = el(
           'button',
-          { className: 'btn btn-primary btn-sm', disabled: installingMajor !== 0 },
+          { className: `btn btn-primary btn-sm${installingMajor === item.major ? ' btn-loading' : ''}`, disabled: installingMajor !== 0 },
           icon('download', 13),
           installingMajor === item.major ? t('settings.javaInstalling') : t('settings.javaInstallBtn', { major: item.major }),
         );
@@ -965,11 +1645,11 @@ export function openSettingsModal(
     }
 
     body.append(
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { className: 'field-label' }, t('settings.javaTitle')),
-        el('span', { className: 'field-hint' }, t('settings.javaDesc')),
+      makePaneHeader(t('settings.tabJava'), t('settings.javaSubtitle')),
+      makeSection(
+        t('settings.javaTitle'),
+        null,
+        el('p', { className: 'settings-section-desc' }, t('settings.javaDesc')),
         progressWrap,
         javaBox,
       ),
@@ -1043,7 +1723,7 @@ export function openSettingsModal(
 
     const refreshModelsBtn = el(
       'button',
-      { className: 'btn btn-ghost btn-sm', disabled: aiModelsRefreshing },
+      { className: `btn btn-ghost btn-sm${aiModelsRefreshing ? ' btn-loading' : ''}`, disabled: aiModelsRefreshing },
       icon('refresh', 13),
       aiModelsRefreshing ? t('common.loading') : t('assistant.refreshModels'),
     );
@@ -1107,7 +1787,7 @@ export function openSettingsModal(
       void persist(false);
     });
 
-    const detectBtn = el('button', { className: 'btn btn-ghost btn-sm', disabled: aiProbing }, icon('refresh', 13), aiProbing ? t('common.loading') : t('assistant.detectProvidersBtn'));
+    const detectBtn = el('button', { className: `btn btn-ghost btn-sm${aiProbing ? ' btn-loading' : ''}`, disabled: aiProbing }, icon('refresh', 13), aiProbing ? t('common.loading') : t('assistant.detectProvidersBtn'));
     detectBtn.addEventListener('click', async () => {
       aiProbing = true;
       render();
@@ -1154,59 +1834,64 @@ export function openSettingsModal(
     }
 
     body.append(
-      el(
-        'div',
-        { className: 'field' },
-        el('label', { className: 'field-label' }, t('assistant.settingsModeLabel')),
-        el('span', { className: 'field-hint' }, t('assistant.settingsModeHint')),
+      makePaneHeader(t('settings.tabAssistant'), t('settings.assistantSubtitle')),
+      makeSection(
+        t('assistant.settingsModeLabel'),
+        null,
+        el('p', { className: 'settings-section-desc' }, t('assistant.settingsModeHint')),
         modeGrid,
       ),
-      el(
-        'div',
-        { className: 'field' },
-        el('div', { className: 'input-row', style: 'justify-content:space-between;' }, el('label', { className: 'field-label', style: 'margin:0;' }, t('assistant.settingsCatalogLabel')), refreshModelsBtn),
-        el('span', { className: 'field-hint' }, t('assistant.settingsCatalogHint')),
+      makeSection(
+        t('assistant.settingsCatalogLabel'),
+        refreshModelsBtn,
+        el('p', { className: 'settings-section-desc' }, t('assistant.settingsCatalogHint')),
         modelSel,
       ),
-      el(
-        'div',
-        { className: 'field' },
-        el('div', { className: 'input-row', style: 'justify-content:space-between;' }, el('label', { className: 'field-label', style: 'margin:0;' }, t('assistant.externalTitle')), detectBtn),
-        el('span', { className: 'field-hint' }, t('assistant.externalHint')),
+      makeSection(
+        t('assistant.externalTitle'),
+        detectBtn,
+        el('p', { className: 'settings-section-desc' }, t('assistant.externalHint')),
         el('div', { className: 'grid-2' }, extUrlInput, extModelInput),
         aiProviders.length > 0 ? providersBox : null,
       ),
     );
     if (legacyCard) {
-      body.appendChild(el('div', { className: 'field' }, el('div', { className: 'list-box' }, legacyCard)));
+      body.appendChild(makeSection(t('assistant.cleanLegacyTitle'), null, el('div', { className: 'list-box' }, legacyCard)));
     }
   };
 
   const render = () => {
     modalTitle.textContent = t('settings.title');
     closeBtn.textContent = t('common.close');
-    renderTabsBar();
+    closeIconBtn.title = t('common.close');
+    closeIconBtn.setAttribute('aria-label', t('common.close'));
+    footerMeta.textContent = `CraftDeck v${appVersion} · Go + Wails v2`;
+    renderNavBar();
     clearChildren(body);
     if (activeTab === 'general') renderGeneralTab();
+    else if (activeTab === 'accounts') renderAccountsTab();
+    else if (activeTab === 'notifications') renderNotificationsTab();
     else if (activeTab === 'appearance') renderAppearanceTab();
     else if (activeTab === 'assistant') renderAssistantTab();
     else renderJavaTab();
   };
 
-  closeBtn.addEventListener('click', () => {
+  const tryClose = () => {
     if (installingMajor === 0) cleanup();
-  });
+  };
+
+  closeBtn.addEventListener('click', tryClose);
+  closeIconBtn.addEventListener('click', tryClose);
   backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop && installingMajor === 0) cleanup();
+    if (e.target === backdrop) tryClose();
   });
 
   const modal = el(
     'div',
-    { className: 'modal' },
-    el('div', { className: 'modal-header' }, modalTitle),
-    el('div', { style: 'padding: 12px 20px 0;' }, tabsHost),
-    body,
-    el('div', { className: 'modal-footer' }, closeBtn),
+    { className: 'modal modal-settings' },
+    el('div', { className: 'modal-header' }, modalTitle, closeIconBtn),
+    el('div', { className: 'settings-shell' }, navHost, body),
+    el('div', { className: 'modal-footer modal-footer-split' }, footerMeta, closeBtn),
   );
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);

@@ -26,6 +26,16 @@ export const WALLPAPER_PRESETS: WallpaperPresetMeta[] = [
   { id: 'cyberpunk', key: 'preset:cyberpunk', url: './wallpapers/cyberpunk.webp', labelKey: 'settings.wpCyberpunk', accentHex: '#10b981' },
   { id: 'sakura', key: 'preset:sakura', url: './wallpapers/sakura.webp', labelKey: 'settings.wpSakura', accentHex: '#ec4899' },
   { id: 'topo', key: 'preset:topo', url: './wallpapers/topo.webp', labelKey: 'settings.wpTopo', accentHex: '#14b8a6' },
+  { id: 'deepdark', key: 'preset:deepdark', url: './wallpapers/deepdark.webp', labelKey: 'settings.wpDeepdark', accentHex: '#06b6d4' },
+  { id: 'aether', key: 'preset:aether', url: './wallpapers/aether.webp', labelKey: 'settings.wpAether', accentHex: '#38bdf8' },
+  { id: 'lush', key: 'preset:lush', url: './wallpapers/lush.webp', labelKey: 'settings.wpLush', accentHex: '#4ade80' },
+  { id: 'ocean', key: 'preset:ocean', url: './wallpapers/ocean.webp', labelKey: 'settings.wpOcean', accentHex: '#0284c7' },
+  { id: 'volcano', key: 'preset:volcano', url: './wallpapers/volcano.webp', labelKey: 'settings.wpVolcano', accentHex: '#f97316' },
+  { id: 'aurora', key: 'preset:aurora', url: './wallpapers/aurora.webp', labelKey: 'settings.wpAurora', accentHex: '#2dd4bf' },
+  { id: 'desert', key: 'preset:desert', url: './wallpapers/desert.webp', labelKey: 'settings.wpDesert', accentHex: '#eab308' },
+  { id: 'steampunk', key: 'preset:steampunk', url: './wallpapers/steampunk.webp', labelKey: 'settings.wpSteampunk', accentHex: '#d97706' },
+  { id: 'medieval', key: 'preset:medieval', url: './wallpapers/medieval.webp', labelKey: 'settings.wpMedieval', accentHex: '#60a5fa' },
+  { id: 'synthwave', key: 'preset:synthwave', url: './wallpapers/synthwave.webp', labelKey: 'settings.wpSynthwave', accentHex: '#ec4899' },
 ];
 
 export function resolveWallpaperUrl(

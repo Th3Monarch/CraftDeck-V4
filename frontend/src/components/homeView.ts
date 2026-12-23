@@ -1,23 +1,22 @@
-import { InstallAppUpdate } from '../../wailsjs/go/main/App';
 import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import {
   clearChildren,
   copyToClipboard,
   el,
-  errorMessage,
   formatMemoryMB,
   getServerTypeMeta,
 } from '../utils/dom';
-import { createPlayerAvatar, createServerVisual, icon } from '../utils/icons';
-import { createDiscordAvatarEl } from '../utils/socialLinks';
+import { createPlayerAvatar, createServerEmblem, createServerVisual, icon } from '../utils/icons';
+import { createAccountAvatarEl, createDiscordAvatarEl } from '../utils/socialLinks';
 import { resolveWallpaperUrl } from '../utils/theme';
 import { showToast } from './toast';
+import { openUpdateModal } from './updateModal';
 
 export interface HomeViewCallbacks {
   onOpenServer: (id: string) => void;
-  onQuickStart: (inst: model.ServerInstance) => void;
-  onQuickStop: (inst: model.ServerInstance) => void;
+  onQuickStart: (inst: model.ServerInstance) => void | Promise<void>;
+  onQuickStop: (inst: model.ServerInstance) => void | Promise<void>;
   onNewServer: () => void;
   onImportServer: () => void;
 }
@@ -53,16 +52,36 @@ export function renderHomeView(
   const serverCountLabel =
     servers.length === 1 ? t('home.serverCountOne') : t('home.serverCountMany', { count: servers.length });
 
+  const activeProfile =
+    (settings.profiles || []).find((p) => p.id === settings.activeProfileId) ||
+    (settings.profiles || [])[0] ||
+    null;
+  const accountProfile = settings.accountProfile?.id ? settings.accountProfile : null;
   const discordProfile = settings.discordProfile?.id ? settings.discordProfile : null;
-  const nick = (settings.userNickname || '').trim();
-  const heroName = discordProfile ? discordProfile.globalName || discordProfile.username : nick;
+  const nick = (activeProfile?.minecraftNick || settings.userNickname || '').trim();
+  const heroName = activeProfile
+    ? activeProfile.name
+    : accountProfile
+      ? accountProfile.displayName || accountProfile.minecraftUsername || accountProfile.username || accountProfile.email || ''
+      : discordProfile
+        ? discordProfile.globalName || discordProfile.username
+        : nick;
+  const eyebrowAvatar = activeProfile
+    ? activeProfile.avatar === 'mc' && nick
+      ? createPlayerAvatar(nick, 24)
+      : activeProfile.avatar === 'account' && accountProfile
+        ? createAccountAvatarEl(accountProfile.avatarUrl, accountProfile.minecraftUuid, heroName, 24)
+        : createServerEmblem(activeProfile.avatar || 'nb_cube3d', 'vanilla', 24)
+    : accountProfile
+      ? createAccountAvatarEl(accountProfile.avatarUrl, accountProfile.minecraftUuid, heroName, 24)
+      : discordProfile
+        ? createDiscordAvatarEl(discordProfile.avatarUrl, heroName, 24, discordProfile.accentColor)
+        : createPlayerAvatar(nick, 24);
   const eyebrowNode = heroName
     ? el(
         'div',
         { className: 'hero-profile-row' },
-        discordProfile
-          ? createDiscordAvatarEl(discordProfile.avatarUrl, heroName, 24, discordProfile.accentColor)
-          : createPlayerAvatar(nick, 24),
+        eyebrowAvatar,
         el('div', { className: 'hero-eyebrow' }, t('home.welcomeUser', { name: heroName })),
       )
     : el('div', { className: 'hero-eyebrow' }, icon('sparkles', 14), t('home.eyebrow'));
@@ -102,52 +121,30 @@ export function renderHomeView(
   const scrollWrap = el('div', { className: 'home-scroll' });
   if (appUpdate && appUpdate.hasUpdate) {
     const updActions = el('div', { className: 'input-row' });
-    if (appUpdate.canAutoUpdate) {
-      const autoBtn = el(
-        'button',
-        { className: 'btn btn-primary btn-sm' },
-        icon('download', 13),
-        t('home.autoUpdateBtn', { version: appUpdate.latestVersion }),
-      ) as HTMLButtonElement;
-      autoBtn.addEventListener('click', async () => {
-        autoBtn.disabled = true;
-        autoBtn.textContent = t('home.updatingBtn');
-        showToast(t('home.updateStartedToast'), 'info', 4500);
-        try {
-          await InstallAppUpdate();
-        } catch (err) {
-          showToast(errorMessage(err), 'error', 6000);
-          autoBtn.disabled = false;
-          clearChildren(autoBtn);
-          autoBtn.append(
-            icon('download', 13),
-            document.createTextNode(t('home.autoUpdateBtn', { version: appUpdate.latestVersion })),
-          );
-        }
-      });
-      const notesBtn = el(
-        'button',
-        { className: 'btn btn-ghost btn-sm' },
-        icon('globe', 13),
-        t('home.downloadVersion', { version: appUpdate.latestVersion }),
-      );
-      notesBtn.addEventListener('click', () => onOpenRelease(appUpdate.releaseUrl));
-      updActions.append(autoBtn, notesBtn);
-    } else {
-      const dlUpdBtn = el(
-        'button',
-        { className: 'btn btn-primary btn-sm' },
-        icon('download', 13),
-        t('home.downloadVersion', { version: appUpdate.latestVersion }),
-      );
-      dlUpdBtn.addEventListener('click', () => onOpenRelease(appUpdate.releaseUrl));
-      updActions.append(dlUpdBtn);
-    }
+    const viewUpdBtn = el(
+      'button',
+      { type: 'button', className: 'btn btn-primary btn-sm' },
+      icon(appUpdate.canAutoUpdate ? 'download' : 'sparkles', 13),
+      appUpdate.canAutoUpdate
+        ? t('updateModal.openAndUpdateBtn', { version: appUpdate.latestVersion })
+        : t('home.downloadVersion', { version: appUpdate.latestVersion }),
+    );
+    viewUpdBtn.addEventListener('click', () => openUpdateModal(appUpdate, onOpenRelease));
+    updActions.append(viewUpdBtn);
+    const betaChip =
+      appUpdate.isPrerelease || appUpdate.channel === 'beta'
+        ? el('span', { className: 'badge badge-warn', style: 'margin-left:8px;' }, 'BETA')
+        : null;
     scrollWrap.appendChild(
       el(
         'div',
         { className: 'update-banner' },
-        el('span', {}, t('home.updateBanner', { latest: appUpdate.latestVersion, current: appUpdate.currentVersion })),
+        el(
+          'span',
+          {},
+          t('home.updateBanner', { latest: appUpdate.latestVersion, current: appUpdate.currentVersion }),
+          betaChip,
+        ),
         updActions,
       ),
     );
@@ -281,15 +278,15 @@ export function renderHomeView(
       });
 
       const actionBtn = isRunning
-        ? el('button', { className: 'btn btn-danger btn-sm', disabled: isStopping }, icon('stop', 12), isStopping ? t('status.stopping') : t('header.stopBtn'))
+        ? el('button', { className: `btn btn-danger btn-sm${isStopping ? ' btn-loading' : ''}`, disabled: isStopping }, icon('stop', 12), isStopping ? t('status.stopping') : t('header.stopBtn'))
         : el('button', { className: 'btn btn-primary btn-sm' }, icon('play', 12), t('header.startShort'));
 
-      actionBtn.addEventListener('click', (e) => {
+      actionBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         if (isRunning) {
-          cb.onQuickStop(srv);
+          await cb.onQuickStop(srv);
         } else {
-          cb.onQuickStart(srv);
+          await cb.onQuickStart(srv);
         }
       });
 

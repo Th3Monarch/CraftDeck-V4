@@ -1,30 +1,18 @@
 package worlds
 
 import (
-	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	"image/png"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
-	"golang.org/x/image/draw"
-
+	"minecraft-server-manager/internal/media"
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/serverfiles"
-)
-
-const (
-	maxIconFileBytes  = 15 * 1024 * 1024
-	maxIconImageDim   = 8192
-	maxIconImagePixel = 40_000_000
 )
 
 func validateLevelName(raw string) (string, error) {
@@ -132,66 +120,36 @@ func ResetDimension(serverDir, dimension string, serverRunning bool) error {
 
 // SetServerIcon reads any PNG/JPG/GIF image (bounded by file size & pixel dimensions), center-crops it to square,
 // resizes to 64x64 using CatmullRom, and writes server-icon.png in serverDir. Returns the base64 data URL.
-func SetServerIcon(serverDir, sourceImagePath string) (string, error) {
-	info, err := os.Stat(sourceImagePath)
+// SetServerIconTransformed converts an image (PNG, JPG, WebP, GIF) with optional rotation/flip into an exact 64x64 server-icon.png.
+func SetServerIconTransformed(serverDir, sourceImagePath, fitMode string, pixelArt bool, rotateDeg int, flipH, flipV bool) (string, error) {
+	pngBytes, _, _, _, err := media.ConvertImageToSquarePNGTransformed(sourceImagePath, 64, fitMode, pixelArt, rotateDeg, flipH, flipV)
 	if err != nil {
-		return "", fmt.Errorf("no se pudo abrir la imagen: %w", err)
-	}
-	if info.IsDir() {
-		return "", errors.New("la ruta seleccionada es una carpeta")
-	}
-	if info.Size() > maxIconFileBytes {
-		return "", errors.New("la imagen supera el límite de 15 MB")
-	}
-
-	f, err := os.Open(sourceImagePath)
-	if err != nil {
-		return "", fmt.Errorf("no se pudo abrir la imagen: %w", err)
-	}
-	defer f.Close()
-
-	cfg, _, err := image.DecodeConfig(io.LimitReader(f, maxIconFileBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("formato de imagen no soportado (usa PNG o JPG): %w", err)
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxIconImageDim || cfg.Height > maxIconImageDim || int64(cfg.Width)*int64(cfg.Height) > maxIconImagePixel {
-		return "", fmt.Errorf("dimensiones de imagen fuera de los límites seguros (%dx%d)", cfg.Width, cfg.Height)
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("no se pudo leer la imagen: %w", err)
-	}
-
-	srcImg, _, err := image.Decode(io.LimitReader(f, maxIconFileBytes))
-	if err != nil {
-		return "", fmt.Errorf("formato de imagen no soportado (usa PNG o JPG): %w", err)
-	}
-
-	bounds := srcImg.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
-	if w <= 0 || h <= 0 {
-		return "", errors.New("imagen vacía o sin píxeles válidos")
-	}
-	side := w
-	if h < side {
-		side = h
-	}
-	cropX := bounds.Min.X + (w-side)/2
-	cropY := bounds.Min.Y + (h-side)/2
-	cropRect := image.Rect(cropX, cropY, cropX+side, cropY+side)
-
-	dst := image.NewRGBA(image.Rect(0, 0, 64, 64))
-	draw.CatmullRom.Scale(dst, dst.Bounds(), srcImg, cropRect, draw.Over, nil)
-
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, dst); err != nil {
 		return "", err
 	}
-
 	outPath := filepath.Join(serverDir, "server-icon.png")
-	if err := os.WriteFile(outPath, buf.Bytes(), 0o644); err != nil {
+	if err := os.WriteFile(outPath, pngBytes, 0o644); err != nil {
 		return "", err
 	}
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes), nil
+}
+
+// SetServerIconWithOptions converts an image (PNG, JPG, WebP, GIF) into an exact 64x64 server-icon.png.
+func SetServerIconWithOptions(serverDir, sourceImagePath, fitMode string, pixelArt bool) (string, error) {
+	return SetServerIconTransformed(serverDir, sourceImagePath, fitMode, pixelArt, 0, false, false)
+}
+
+// SetServerIcon converts any image into an exact 64x64 PNG saved at <serverDir>/server-icon.png.
+func SetServerIcon(serverDir, sourceImagePath string) (string, error) {
+	return SetServerIconWithOptions(serverDir, sourceImagePath, "cover", false)
+}
+
+// ClearServerIcon removes server-icon.png from the server folder if present.
+func ClearServerIcon(serverDir string) error {
+	err := os.Remove(filepath.Join(serverDir, "server-icon.png"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // CloneDirectory copies a server folder to destDir (optionally skipping backups/ and session.lock).

@@ -239,6 +239,7 @@ export function openApplyModpackModal(
   let loadingMore = false;
   let inspecting = false;
   let applying = false;
+  let applyError = '';
   let catalogSeq = 0;
 
   let selectedProjectId = '';
@@ -479,7 +480,7 @@ export function openApplyModpackModal(
     if (hasMore) {
       const moreBtn = el(
         'button',
-        { type: 'button', className: 'btn btn-ghost btn-sm', disabled: loadingMore },
+        { type: 'button', className: `btn btn-ghost btn-sm${loadingMore ? ' btn-loading' : ''}`, disabled: loadingMore },
         icon('download', 13),
         loadingMore ? t('modpacks.loadingMoreBtn') : t('modpacks.loadMoreBtn'),
       );
@@ -548,6 +549,7 @@ export function openApplyModpackModal(
   async function startApply(): Promise<void> {
     if (!selectedMeta) return;
     applying = true;
+    applyError = '';
     result = null;
     progress = {
       phase: 'downloading',
@@ -570,7 +572,9 @@ export function openApplyModpackModal(
       showToast(t('modpacks.appliedToast', { count: res.installedFiles }), 'success');
       onApplied();
     } catch (err) {
-      showToast(errorMessage(err), 'error', 6000);
+      applyError = errorMessage(err);
+      progress = null;
+      showToast(applyError, 'error', 8000);
     } finally {
       applying = false;
       render();
@@ -651,6 +655,8 @@ export function openApplyModpackModal(
         selectedProjectId = '';
         selectedLocalPath = '';
         selectedMeta = null;
+        applyError = '';
+        progress = null;
         catalog = [];
         catalogError = '';
         render();
@@ -673,6 +679,8 @@ export function openApplyModpackModal(
         selectedProjectId = '';
         selectedVersionId = '';
         selectedLocalPath = '';
+        applyError = '';
+        progress = null;
         render();
       });
 
@@ -692,6 +700,8 @@ export function openApplyModpackModal(
         (opt) => {
           if (!selectedMeta) return;
           selectedVersionId = opt.id;
+          applyError = '';
+          progress = null;
           selectedMeta = new model.ModpackMeta({
             ...selectedMeta,
             versionId: opt.id,
@@ -710,6 +720,12 @@ export function openApplyModpackModal(
       if (mismatch) {
         body.appendChild(
           el('div', { className: 'alert alert-err', style: 'margin-top:10px;' }, el('span', {}, mismatch)),
+        );
+      }
+
+      if (applyError && !applying) {
+        body.appendChild(
+          el('div', { className: 'alert alert-err', style: 'margin-top:10px;' }, el('span', {}, applyError)),
         );
       }
 

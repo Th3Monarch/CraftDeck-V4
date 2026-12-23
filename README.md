@@ -14,7 +14,7 @@
 [![Release](https://img.shields.io/github/v/release/Th3Monarch/CraftDeck-V4?style=flat-square&color=22c55e)](https://github.com/Th3Monarch/CraftDeck-V4/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-[⬇ Descargar desde la Web Oficial](https://craftdeck-minecraft.vercel.app/) · [💬 Discord Oficial](https://dsc.gg/craftdeckv4) · [📦 GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/CraftDeck-V4/issues)
+[⬇ Descargar desde la Web Oficial](https://craftdeck.space/) · [💬 Discord Oficial](https://dsc.gg/craftdeckv4) · [📦 GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases) · [🐛 Reportar un bug](https://github.com/Th3Monarch/CraftDeck-V4/issues)
 
 [TikTok](https://www.tiktok.com/@craftdeck.v4) · [Instagram](https://www.instagram.com/craftdeckv4/) · [YouTube](https://www.youtube.com/@craftdeckv4)
 
@@ -76,10 +76,10 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 ## 📥 Descarga rápida (Windows 10/11 y Linux x86_64)
 
 ### Windows
-1. Descarga **`CraftDeck-Setup-vX.Y.Z.exe`** (instalador recomendado por usuario en `%LOCALAPPDATA%\Programs\CraftDeck`, sin UAC, auto-actualizable y preserva tus servidores/datos al desinstalar) o **`CraftDeck-Portable-vX.Y.Z.exe`** desde la **[Página Oficial de Descargas](https://craftdeck-minecraft.vercel.app/)** o **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
+1. Descarga **`CraftDeck-Setup-vX.Y.Z.exe`** (instalador recomendado por usuario en `%LOCALAPPDATA%\Programs\CraftDeck`, sin UAC, auto-actualizable y preserva tus servidores/datos al desinstalar) o **`CraftDeck-Portable-vX.Y.Z.exe`** desde la **[Página Oficial de Descargas](https://craftdeck.space/)** o **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
 2. *(Opcional)* Verifica su integridad en PowerShell comparándolo con `SHA256SUMS.txt`:
    ```powershell
-   Get-FileHash ".\CraftDeck-Setup-v4.1.1.exe" -Algorithm SHA256
+   Get-FileHash ".\CraftDeck-Setup-v4.2.0.exe" -Algorithm SHA256
    ```
 
 ### Linux (x86_64 · Beta)

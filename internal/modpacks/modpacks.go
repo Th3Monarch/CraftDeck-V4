@@ -33,12 +33,13 @@ import (
 
 const (
 	userAgent             = "CraftDeck/4.0 (https://github.com/Th3Monarch/CraftDeck-V4)"
-	maxArchiveBytes       = 1024 * 1024 * 1024     // 1 GB archive cap
-	maxExtractedBytes     = 4 * 1024 * 1024 * 1024 // 4 GB zip-bomb cap
-	maxSingleExtractBytes = 512 * 1024 * 1024      // 512 MB single file cap
-	maxArchiveEntries     = 20000
-	downloadWorkers       = 4
+	maxArchiveBytes       = 4 * 1024 * 1024 * 1024  // 4 GB archive cap (supports large Server Packs)
+	maxExtractedBytes     = 12 * 1024 * 1024 * 1024 // 12 GB zip-bomb cap
+	maxSingleExtractBytes = 512 * 1024 * 1024       // 512 MB single file cap
+	maxArchiveEntries     = 100000
+	downloadWorkers       = 6
 	downloadTimeout       = 5 * time.Minute
+	emitThrottleInterval  = 120 * time.Millisecond
 )
 
 var (
@@ -448,8 +449,8 @@ func mergeCFFiles(lists ...[]curseforge.RemoteFile) []curseforge.RemoteFile {
 
 func buildCFVersionOptions(allFiles []curseforge.RemoteFile, chosen curseforge.RemoteFile, hasChosen bool, targetMCVersion, targetLoader string) []model.ModpackVersionOption {
 	const (
-		maxPerBucket = 3
-		maxTotal     = 60
+		maxPerBucket = 8
+		maxTotal     = 80
 	)
 	seenID := make(map[string]bool)
 	bucketCount := make(map[string]int)
@@ -764,8 +765,13 @@ func (s *Service) ApplyVersionToExistingServer(
 		return model.ModpackInstallResult{}, fmt.Errorf("falló el backup preventivo: %w", bakErr)
 	}
 
-	if err := clearServerModsDir(filepath.Join(inst.Dir, "mods")); err != nil {
-		return model.ModpackInstallResult{}, fmt.Errorf("no se pudo limpiar la carpeta mods/: %w", err)
+	// For Server Packs (already downloaded locally), clear mods/ up front before extracting.
+	// For manifest-based packs (Modrinth/CurseForge), defer pruning until AFTER all downloads succeed
+	// so retrying a 700+ modpack resumes cleanly without re-downloading verified JARs.
+	if pkg.isServerZip {
+		if err := clearServerModsDir(filepath.Join(inst.Dir, "mods")); err != nil {
+			return model.ModpackInstallResult{}, fmt.Errorf("no se pudo limpiar la carpeta mods/: %w", err)
+		}
 	}
 
 	res, err := s.applyResolvedPackage(ctx, pkg, inst.Dir, emit, 0.35, 0.99)
@@ -948,12 +954,45 @@ func (s *Service) resolveCurseForgePackage(ctx context.Context, projectID, versi
 		spFile, spErr := s.curseforge.FetchRemoteFile(ctx, projectID, strconv.Itoa(chosen.ServerPackFileID))
 		if spErr == nil && spFile.DownloadURL != "" && spFile.SHA1 != "" {
 			if emit != nil {
-				emit(model.DownloadProgress{Phase: "downloading", Message: fmt.Sprintf("Descargando Server Pack oficial (%s)...", spFile.FileName), Progress: 0.14})
+				emit(model.DownloadProgress{
+					Phase:    "downloading",
+					Message:  fmt.Sprintf("Descargando Server Pack oficial (%s)...", spFile.FileName),
+					Progress: 0.06,
+					Total:    spFile.FileLength,
+				})
 			}
 			spPath := filepath.Join(tmpDir, "serverpack.zip")
-			if dlErr := s.curseforge.DownloadVerifiedFile(ctx, spFile.DownloadURL, spPath, spFile.SHA1); dlErr == nil {
-				// Still inspect chosen client manifest if downloadable? We can extract MC+loader tags from chosen.GameVersions
-				// or download manifest zip to inspect exact LoaderVersion if ServerPack has no manifest.
+			dlStart := time.Now()
+			progressCb := func(dl, tot int64) {
+				if emit == nil {
+					return
+				}
+				if tot <= 0 && spFile.FileLength > 0 {
+					tot = spFile.FileLength
+				}
+				var spd float64
+				if elapsed := time.Since(dlStart).Seconds(); elapsed > 0.2 {
+					spd = float64(dl) / elapsed
+				}
+				prog := -1.0
+				if tot > 0 {
+					frac := float64(dl) / float64(tot)
+					if frac > 1 {
+						frac = 1
+					}
+					prog = 0.06 + frac*0.18
+				}
+				emit(model.DownloadProgress{
+					Phase:      "downloading",
+					Message:    fmt.Sprintf("Descargando Server Pack oficial (%s)...", spFile.FileName),
+					Progress:   prog,
+					Downloaded: dl,
+					Total:      tot,
+					SpeedBps:   spd,
+				})
+			}
+			dlErr := s.curseforge.DownloadVerifiedArchive(ctx, spFile.DownloadURL, spPath, spFile.SHA1, maxArchiveBytes, progressCb)
+			if dlErr == nil {
 				mcVer, st := inferMCAndLoaderFromTags(chosen.GameVersions)
 				lVer := ""
 				// Best effort: if chosen client zip is also small & downloadable, read manifest for exact loaderVersion
@@ -995,6 +1034,19 @@ func (s *Service) resolveCurseForgePackage(ctx context.Context, projectID, versi
 					isServerZip: true,
 					cfMetaFile:  &spFile,
 				}, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if chosen.DownloadURL == "" {
+				return nil, fmt.Errorf("falló la descarga del Server Pack %s: %w", spFile.FileName, dlErr)
+			}
+			if emit != nil {
+				emit(model.DownloadProgress{
+					Phase:    "downloading",
+					Message:  "Server Pack no disponible; usando manifiesto de mods...",
+					Progress: 0.12,
+				})
 			}
 		}
 	}
@@ -1077,9 +1129,12 @@ func (s *Service) applyResolvedPackage(
 			}
 			targets = append(targets, f)
 		}
-		installedCount, err := s.downloadMRPackFiles(ctx, targets, serverDir, emit, pStart, pEnd)
+		installedCount, expectedMods, err := s.downloadMRPackFilesWithExpected(ctx, targets, serverDir, emit, pStart, pEnd)
 		if err != nil {
 			return model.ModpackInstallResult{}, err
+		}
+		if err := pruneStaleModsDir(filepath.Join(serverDir, "mods"), expectedMods); err != nil {
+			return model.ModpackInstallResult{}, fmt.Errorf("no se pudo limpiar mods antiguos: %w", err)
 		}
 		return model.ModpackInstallResult{
 			InstalledFiles:   installedCount,
@@ -1089,9 +1144,19 @@ func (s *Service) applyResolvedPackage(
 
 	if pkg.isServerZip {
 		if emit != nil {
-			emit(model.DownloadProgress{Phase: "installing", Message: "Extrayendo archivos del Server Pack...", Progress: pStart + (pEnd-pStart)*0.4})
+			emit(model.DownloadProgress{Phase: "installing", Message: "Extrayendo archivos del Server Pack...", Progress: pStart + (pEnd-pStart)*0.1})
 		}
-		count, err := extractArchiveEntries(&zr.Reader, serverDir, nil, true)
+		count, err := extractArchiveEntriesWithProgress(&zr.Reader, serverDir, nil, true, func(done, total int) {
+			if emit == nil || total <= 0 {
+				return
+			}
+			frac := float64(done) / float64(total)
+			emit(model.DownloadProgress{
+				Phase:    "installing",
+				Message:  fmt.Sprintf("Extrayendo archivos del Server Pack (%d)...", done),
+				Progress: pStart + (pEnd-pStart)*(0.1+frac*0.88),
+			})
+		})
 		if err != nil {
 			return model.ModpackInstallResult{}, err
 		}
@@ -1115,9 +1180,12 @@ func (s *Service) applyResolvedPackage(
 		if err := os.MkdirAll(modsDir, 0o755); err != nil {
 			return model.ModpackInstallResult{}, err
 		}
-		installed, manualMods, err := s.downloadCurseForgeManifestMods(ctx, pkg.cfManifest, modsDir, emit, pStart, pEnd)
+		installed, expectedMods, manualMods, err := s.downloadCurseForgeManifestModsWithExpected(ctx, pkg.cfManifest, modsDir, emit, pStart, pEnd)
 		if err != nil {
 			return model.ModpackInstallResult{}, err
+		}
+		if err := pruneStaleModsDir(modsDir, expectedMods); err != nil {
+			return model.ModpackInstallResult{}, fmt.Errorf("no se pudo limpiar mods antiguos: %w", err)
 		}
 		return model.ModpackInstallResult{
 			InstalledFiles:   installed,
@@ -1129,19 +1197,110 @@ func (s *Service) applyResolvedPackage(
 	return model.ModpackInstallResult{}, errors.New("formato de Modpack no reconocido")
 }
 
-func (s *Service) downloadMRPackFiles(ctx context.Context, files []mrpackFile, serverDir string, emit downloader.ProgressFn, pStart, pEnd float64) (int, error) {
-	if len(files) == 0 {
-		return 0, nil
+func verifyLocalFileHash(path, alg, expectedHex string) bool {
+	if expectedHex == "" {
+		return false
 	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return false
+	}
+	var h hash.Hash
+	if alg == "sha512" {
+		h = sha512.New()
+	} else {
+		h = sha1.New()
+	}
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedHex)
+}
+
+func parseModpackRetryAfter(raw string, maxSeconds int) (time.Duration, bool) {
+	if maxSeconds <= 0 {
+		return 0, false
+	}
+	secs, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || secs <= 0 {
+		return 0, false
+	}
+	if secs > maxSeconds {
+		secs = maxSeconds
+	}
+	return time.Duration(secs) * time.Second, true
+}
+
+func modpackRetryBackoff(attempt int) time.Duration {
+	switch attempt {
+	case 0:
+		return 800 * time.Millisecond
+	case 1:
+		return 1600 * time.Millisecond
+	case 2:
+		return 3200 * time.Millisecond
+	default:
+		return 6 * time.Second
+	}
+}
+
+func (s *Service) downloadMRPackFiles(ctx context.Context, files []mrpackFile, serverDir string, emit downloader.ProgressFn, pStart, pEnd float64) (int, error) {
+	cnt, _, err := s.downloadMRPackFilesWithExpected(ctx, files, serverDir, emit, pStart, pEnd)
+	return cnt, err
+}
+
+func (s *Service) downloadMRPackFilesWithExpected(ctx context.Context, files []mrpackFile, serverDir string, emit downloader.ProgressFn, pStart, pEnd float64) (int, map[string]bool, error) {
+	expectedMods := make(map[string]bool)
+	if len(files) == 0 {
+		return 0, expectedMods, nil
+	}
+
+	workCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+
 	type task struct{ file mrpackFile }
 	ch := make(chan task)
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
+		emitMu   sync.Mutex
+		lastEmit time.Time
 		firstErr error
 		doneCnt  int64
 	)
 	total := int64(len(files))
+
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancelWorkers()
+		}
+		mu.Unlock()
+	}
+
+	emitProgress := func(n int64) {
+		if emit == nil {
+			return
+		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if n < total && time.Since(lastEmit) < emitThrottleInterval {
+			return
+		}
+		lastEmit = time.Now()
+		frac := float64(n) / float64(total)
+		emit(model.DownloadProgress{
+			Phase:    "downloading",
+			Message:  fmt.Sprintf("Descargando mods del Modpack (%d/%d)...", n, total),
+			Progress: pStart + frac*(pEnd-pStart),
+		})
+	}
 
 	workers := downloadWorkers
 	if len(files) < workers {
@@ -1152,43 +1311,32 @@ func (s *Service) downloadMRPackFiles(ctx context.Context, files []mrpackFile, s
 		go func() {
 			defer wg.Done()
 			for t := range ch {
-				if ctx.Err() != nil {
+				if workCtx.Err() != nil {
 					return
 				}
 				destPath, err := resolveSafeChildPath(serverDir, t.file.Path)
 				if err != nil {
+					recordErr(err)
+					return
+				}
+				normRel := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(t.file.Path), "\\", "/"), "./")
+				if strings.HasPrefix(strings.ToLower(normRel), "mods/") {
 					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
+					expectedMods[strings.ToLower(filepath.Base(destPath))] = true
 					mu.Unlock()
-					continue
 				}
 				if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-					continue
+					recordErr(err)
+					return
 				}
-				if err := s.downloadVerifiedMRPackFile(ctx, t.file, destPath); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("error descargando %s: %w", t.file.Path, err)
+				if err := s.downloadVerifiedMRPackFile(workCtx, t.file, destPath); err != nil {
+					if !errors.Is(err, context.Canceled) {
+						recordErr(fmt.Errorf("error descargando %s: %w", t.file.Path, err))
 					}
-					mu.Unlock()
-					continue
+					return
 				}
 				n := atomic.AddInt64(&doneCnt, 1)
-				if emit != nil {
-					frac := float64(n) / float64(total)
-					emit(model.DownloadProgress{
-						Phase:    "downloading",
-						Message:  fmt.Sprintf("Descargando mods del Modpack (%d/%d)...", n, total),
-						Progress: pStart + frac*(pEnd-pStart),
-					})
-				}
+				emitProgress(n)
 			}
 		}()
 	}
@@ -1196,7 +1344,7 @@ func (s *Service) downloadMRPackFiles(ctx context.Context, files []mrpackFile, s
 enqueueLoop:
 	for _, f := range files {
 		select {
-		case <-ctx.Done():
+		case <-workCtx.Done():
 			break enqueueLoop
 		case ch <- task{file: f}:
 		}
@@ -1205,12 +1353,12 @@ enqueueLoop:
 	wg.Wait()
 
 	if firstErr != nil {
-		return int(doneCnt), firstErr
+		return int(doneCnt), expectedMods, firstErr
 	}
 	if ctx.Err() != nil {
-		return int(doneCnt), ctx.Err()
+		return int(doneCnt), expectedMods, ctx.Err()
 	}
-	return int(doneCnt), nil
+	return int(doneCnt), expectedMods, nil
 }
 
 func (s *Service) downloadVerifiedMRPackFile(ctx context.Context, f mrpackFile, destPath string) error {
@@ -1225,6 +1373,9 @@ func (s *Service) downloadVerifiedMRPackFile(ctx context.Context, f mrpackFile, 
 	default:
 		return fmt.Errorf("el archivo %s no incluye checksum SHA-512/SHA-1 verificable", f.Path)
 	}
+	if verifyLocalFileHash(destPath, hasherAlgo, expectedHex) {
+		return nil
+	}
 	if len(f.Downloads) == 0 {
 		return fmt.Errorf("el archivo %s no incluye URL de descarga", f.Path)
 	}
@@ -1238,6 +1389,9 @@ func (s *Service) downloadVerifiedMRPackFile(ctx context.Context, f mrpackFile, 
 			}
 		}
 		if err := s.fetchAndVerify(ctx, rawURL, destPath, hasherAlgo, expectedHex); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return context.Canceled
+			}
 			lastErr = err
 			continue
 		}
@@ -1250,22 +1404,58 @@ func (s *Service) downloadVerifiedMRPackFile(ctx context.Context, f mrpackFile, 
 }
 
 func (s *Service) fetchAndVerify(ctx context.Context, rawURL, destPath, alg, expectedHex string) error {
+	const maxAttempts = 4
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		retryable, retryWait, err := s.fetchAndVerifyOnce(ctx, rawURL, destPath, alg, expectedHex)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil || attempt == maxAttempts-1 {
+			break
+		}
+		if retryWait <= 0 {
+			retryWait = modpackRetryBackoff(attempt)
+		}
+		t := time.NewTimer(retryWait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	return lastErr
+}
+
+func (s *Service) fetchAndVerifyOnce(ctx context.Context, rawURL, destPath, alg, expectedHex string) (bool, time.Duration, error) {
 	dlCtx, cancel := context.WithTimeout(ctx, downloadTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return false, 0, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return err
+		if errors.Is(err, context.Canceled) {
+			return false, 0, context.Canceled
+		}
+		return true, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d descargando archivo", resp.StatusCode)
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		var wait time.Duration
+		if retryable {
+			if d, ok := parseModpackRetryAfter(resp.Header.Get("Retry-After"), 30); ok {
+				wait = d
+			}
+		}
+		return retryable, wait, fmt.Errorf("HTTP %d descargando archivo", resp.StatusCode)
 	}
 
 	var h hash.Hash
@@ -1277,7 +1467,7 @@ func (s *Service) fetchAndVerify(ctx context.Context, rawURL, destPath, alg, exp
 
 	out, err := os.CreateTemp(filepath.Dir(destPath), ".cd-mp-*.part")
 	if err != nil {
-		return err
+		return false, 0, err
 	}
 	tmpPath := out.Name()
 
@@ -1286,24 +1476,27 @@ func (s *Service) fetchAndVerify(ctx context.Context, rawURL, destPath, alg, exp
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
 		if copyErr != nil {
-			return copyErr
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, 0, context.Canceled
+			}
+			return true, 0, copyErr
 		}
-		return closeErr
+		return false, 0, closeErr
 	}
 	if n > maxSingleExtractBytes {
 		_ = os.Remove(tmpPath)
-		return errors.New("archivo de modpack excede el límite permitido (512 MB)")
+		return false, 0, errors.New("archivo de modpack excede el límite permitido (512 MB)")
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, expectedHex) {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("falló la verificación %s", strings.ToUpper(alg))
+		return true, 0, fmt.Errorf("falló la verificación %s", strings.ToUpper(alg))
 	}
 	_ = os.Remove(destPath)
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return false, 0, err
 	}
-	return nil
+	return false, 0, nil
 }
 
 func (s *Service) downloadCurseForgeManifestMods(
@@ -1313,116 +1506,260 @@ func (s *Service) downloadCurseForgeManifestMods(
 	emit downloader.ProgressFn,
 	pStart, pEnd float64,
 ) (int, []model.ManualDependency, error) {
+	cnt, _, manual, err := s.downloadCurseForgeManifestModsWithExpected(ctx, mf, modsDir, emit, pStart, pEnd)
+	return cnt, manual, err
+}
+
+func (s *Service) downloadCurseForgeManifestModsWithExpected(
+	ctx context.Context,
+	mf *cfManifest,
+	modsDir string,
+	emit downloader.ProgressFn,
+	pStart, pEnd float64,
+) (int, map[string]bool, []model.ManualDependency, error) {
+	expectedMods := make(map[string]bool)
 	if len(mf.Files) == 0 {
-		return 0, nil, nil
-	}
-	type task struct {
-		projectID int
-		fileID    int
-	}
-	ch := make(chan task)
-	var (
-		wg         sync.WaitGroup
-		mu         sync.Mutex
-		firstErr   error
-		doneCnt    int64
-		okCnt      int64
-		manualMods []model.ManualDependency
-	)
-	total := int64(len(mf.Files))
-	workers := downloadWorkers
-	if len(mf.Files) < workers {
-		workers = len(mf.Files)
+		return 0, expectedMods, nil, nil
 	}
 
+	type manifestEntry struct {
+		projectID int
+		fileID    int
+		required  bool
+	}
+	seenPair := make(map[string]struct{}, len(mf.Files))
+	entries := make([]manifestEntry, 0, len(mf.Files))
+	fileIDs := make([]int, 0, len(mf.Files))
+	for _, f := range mf.Files {
+		if f.ProjectID <= 0 || f.FileID <= 0 {
+			continue
+		}
+		key := fmt.Sprintf("%d:%d", f.ProjectID, f.FileID)
+		if _, ok := seenPair[key]; ok {
+			continue
+		}
+		seenPair[key] = struct{}{}
+		entries = append(entries, manifestEntry{projectID: f.ProjectID, fileID: f.FileID, required: f.Required})
+		fileIDs = append(fileIDs, f.FileID)
+	}
+	if len(entries) == 0 {
+		return 0, expectedMods, nil, nil
+	}
+
+	metaEnd := pStart + 0.12*(pEnd-pStart)
+	if emit != nil {
+		emit(model.DownloadProgress{
+			Phase:    "downloading",
+			Message:  fmt.Sprintf("Consultando metadatos de mods en CurseForge (0/%d)...", len(entries)),
+			Progress: pStart,
+		})
+	}
+
+	// Phase A: Resolve file metadata in batches of 50 (reduces 750+ calls to ~15 POST requests).
+	resolvedFiles, batchErr := s.curseforge.FetchRemoteFilesBatch(ctx, fileIDs, func(done, total int) {
+		if emit == nil || total <= 0 {
+			return
+		}
+		frac := float64(done) / float64(total)
+		emit(model.DownloadProgress{
+			Phase:    "downloading",
+			Message:  fmt.Sprintf("Consultando metadatos de mods en CurseForge (%d/%d)...", done, total),
+			Progress: pStart + frac*(metaEnd-pStart),
+		})
+	})
+
+	useSingleFallback := false
+	if batchErr != nil {
+		if errors.Is(batchErr, curseforge.ErrBatchUnsupported) {
+			useSingleFallback = true
+			resolvedFiles = make(map[int]curseforge.RemoteFile, len(entries))
+		} else {
+			return 0, expectedMods, nil, fmt.Errorf("error consultando metadatos de CurseForge en lote: %w", batchErr)
+		}
+	}
+
+	// Legacy proxy/mock fallback (or missing individual entries from batch response).
+	var manualProjectIDs []int
+	manualSeen := make(map[int]struct{})
+	type downloadJob struct {
+		rf       curseforge.RemoteFile
+		baseName string
+		destPath string
+	}
+	jobs := make([]downloadJob, 0, len(entries))
+
+	for idx, entry := range entries {
+		if ctx.Err() != nil {
+			return 0, expectedMods, nil, ctx.Err()
+		}
+		rf, ok := resolvedFiles[entry.fileID]
+		if !ok {
+			fetched, ferr := s.curseforge.FetchRemoteFile(ctx, strconv.Itoa(entry.projectID), strconv.Itoa(entry.fileID))
+			if ferr != nil {
+				if !useSingleFallback && !entry.required && strings.Contains(ferr.Error(), "HTTP 404") {
+					continue
+				}
+				return 0, expectedMods, nil, fmt.Errorf("error consultando mod #%d archivo #%d: %w", entry.projectID, entry.fileID, ferr)
+			}
+			rf = fetched
+			if useSingleFallback && emit != nil && (idx+1 == len(entries) || (idx+1)%10 == 0) {
+				frac := float64(idx+1) / float64(len(entries))
+				emit(model.DownloadProgress{
+					Phase:    "downloading",
+					Message:  fmt.Sprintf("Consultando metadatos de mods en CurseForge (%d/%d)...", idx+1, len(entries)),
+					Progress: pStart + frac*(metaEnd-pStart),
+				})
+			}
+		}
+
+		if rf.DownloadURL == "" {
+			if _, seen := manualSeen[entry.projectID]; !seen {
+				manualSeen[entry.projectID] = struct{}{}
+				manualProjectIDs = append(manualProjectIDs, entry.projectID)
+			}
+			continue
+		}
+		if rf.SHA1 == "" {
+			return 0, expectedMods, nil, fmt.Errorf("el archivo %s de CurseForge no incluye hash SHA-1", rf.FileName)
+		}
+		baseName := filepath.Base(strings.TrimSpace(rf.FileName))
+		if baseName == "" || strings.ContainsAny(baseName, `/\`) || strings.Contains(baseName, "..") || blockedExts[strings.ToLower(filepath.Ext(baseName))] {
+			continue
+		}
+		expectedMods[strings.ToLower(baseName)] = true
+		jobs = append(jobs, downloadJob{
+			rf:       rf,
+			baseName: baseName,
+			destPath: filepath.Join(modsDir, baseName),
+		})
+	}
+
+	// Phase B: Batch resolve manual-only mod names & URLs.
+	var manualMods []model.ManualDependency
+	if len(manualProjectIDs) > 0 {
+		modInfos, mErr := s.curseforge.FetchRemoteModsBatch(ctx, manualProjectIDs)
+		if errors.Is(mErr, curseforge.ErrBatchUnsupported) {
+			modInfos = make(map[int]curseforge.RemoteMod, len(manualProjectIDs))
+			for _, pid := range manualProjectIDs {
+				if info, ferr := s.curseforge.FetchRemoteMod(ctx, strconv.Itoa(pid)); ferr == nil {
+					modInfos[pid] = info
+				}
+			}
+		}
+		for _, pid := range manualProjectIDs {
+			modInfo := modInfos[pid]
+			name := strings.TrimSpace(modInfo.Name)
+			if name == "" {
+				name = fmt.Sprintf("Mod #%d", pid)
+			}
+			webURL := modInfo.WebsiteURL
+			if webURL == "" {
+				webURL = fmt.Sprintf("https://www.curseforge.com/projects/%d", pid)
+			}
+			manualMods = append(manualMods, model.ManualDependency{Name: name, URL: webURL})
+		}
+		sort.Slice(manualMods, func(i, j int) bool {
+			return strings.ToLower(manualMods[i].Name) < strings.ToLower(manualMods[j].Name)
+		})
+	}
+
+	if len(jobs) == 0 {
+		return 0, expectedMods, manualMods, nil
+	}
+
+	// Phase C: Resumable SHA-1 check + parallel CDN downloads with fast-fail cancellation.
+	workCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+
+	ch := make(chan downloadJob)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		emitMu   sync.Mutex
+		lastEmit time.Time
+		firstErr error
+		doneCnt  int64
+		okCnt    int64
+	)
+	total := int64(len(jobs))
+
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancelWorkers()
+		}
+		mu.Unlock()
+	}
+
+	emitProgress := func(n int64) {
+		if emit == nil {
+			return
+		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if n < total && time.Since(lastEmit) < emitThrottleInterval {
+			return
+		}
+		lastEmit = time.Now()
+		frac := float64(n) / float64(total)
+		emit(model.DownloadProgress{
+			Phase:    "downloading",
+			Message:  fmt.Sprintf("Descargando mods de CurseForge (%d/%d)...", n, total),
+			Progress: metaEnd + frac*(pEnd-metaEnd),
+		})
+	}
+
+	workers := downloadWorkers
+	if len(jobs) < workers {
+		workers = len(jobs)
+	}
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for t := range ch {
-				if ctx.Err() != nil {
+			for job := range ch {
+				if workCtx.Err() != nil {
 					return
 				}
-				rf, err := s.curseforge.FetchRemoteFile(ctx, strconv.Itoa(t.projectID), strconv.Itoa(t.fileID))
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("error consultando mod #%d archivo #%d: %w", t.projectID, t.fileID, err)
-					}
-					mu.Unlock()
+				// Instant resume: skip already-downloaded mods that match expected SHA-1.
+				if verifyLocalFileHash(job.destPath, "sha1", job.rf.SHA1) {
+					atomic.AddInt64(&okCnt, 1)
+					n := atomic.AddInt64(&doneCnt, 1)
+					emitProgress(n)
 					continue
 				}
-				if rf.DownloadURL == "" {
-					modInfo, _ := s.curseforge.FetchRemoteMod(ctx, strconv.Itoa(t.projectID))
-					name := strings.TrimSpace(modInfo.Name)
-					if name == "" {
-						name = fmt.Sprintf("Mod #%d", t.projectID)
+				if err := s.curseforge.DownloadVerifiedFile(workCtx, job.rf.DownloadURL, job.destPath, job.rf.SHA1); err != nil {
+					if !errors.Is(err, context.Canceled) {
+						recordErr(fmt.Errorf("error descargando %s: %w", job.baseName, err))
 					}
-					webURL := modInfo.WebsiteURL
-					if webURL == "" {
-						webURL = fmt.Sprintf("https://www.curseforge.com/projects/%d", t.projectID)
-					}
-					mu.Lock()
-					manualMods = append(manualMods, model.ManualDependency{Name: name, URL: webURL})
-					mu.Unlock()
-				} else {
-					if rf.SHA1 == "" {
-						mu.Lock()
-						if firstErr == nil {
-							firstErr = fmt.Errorf("el archivo %s de CurseForge no incluye hash SHA-1", rf.FileName)
-						}
-						mu.Unlock()
-						continue
-					}
-					baseName := filepath.Base(strings.TrimSpace(rf.FileName))
-					if baseName == "" || strings.ContainsAny(baseName, `/\`) || strings.Contains(baseName, "..") || blockedExts[strings.ToLower(filepath.Ext(baseName))] {
-						continue
-					}
-					destPath := filepath.Join(modsDir, baseName)
-					if err := s.curseforge.DownloadVerifiedFile(ctx, rf.DownloadURL, destPath, rf.SHA1); err != nil {
-						mu.Lock()
-						if firstErr == nil {
-							firstErr = fmt.Errorf("error descargando %s: %w", baseName, err)
-						}
-						mu.Unlock()
-						continue
-					}
-					atomic.AddInt64(&okCnt, 1)
+					return
 				}
+				atomic.AddInt64(&okCnt, 1)
 				n := atomic.AddInt64(&doneCnt, 1)
-				if emit != nil {
-					frac := float64(n) / float64(total)
-					emit(model.DownloadProgress{
-						Phase:    "downloading",
-						Message:  fmt.Sprintf("Procesando mods de CurseForge (%d/%d)...", n, total),
-						Progress: pStart + frac*(pEnd-pStart),
-					})
-				}
+				emitProgress(n)
 			}
 		}()
 	}
 
 enqueueCF:
-	for _, f := range mf.Files {
+	for _, job := range jobs {
 		select {
-		case <-ctx.Done():
+		case <-workCtx.Done():
 			break enqueueCF
-		case ch <- task{projectID: f.ProjectID, fileID: f.FileID}:
+		case ch <- job:
 		}
 	}
 	close(ch)
 	wg.Wait()
 
-	sort.Slice(manualMods, func(i, j int) bool {
-		return strings.ToLower(manualMods[i].Name) < strings.ToLower(manualMods[j].Name)
-	})
 	if firstErr != nil {
-		return int(okCnt), manualMods, firstErr
+		return int(okCnt), expectedMods, manualMods, firstErr
 	}
 	if ctx.Err() != nil {
-		return int(okCnt), manualMods, ctx.Err()
+		return int(okCnt), expectedMods, manualMods, ctx.Err()
 	}
-	return int(okCnt), manualMods, nil
+	return int(okCnt), expectedMods, manualMods, nil
 }
 
 func (s *Service) pickCompatibleBuild(ctx context.Context, st model.ServerType, mcVer, wantLoaderVer string) string {
@@ -1659,6 +1996,10 @@ func pickBestCFModpackFile(files []curseforge.RemoteFile) (curseforge.RemoteFile
 }
 
 func clearServerModsDir(modsDir string) error {
+	return pruneStaleModsDir(modsDir, nil)
+}
+
+func pruneStaleModsDir(modsDir string, keep map[string]bool) error {
 	entries, err := os.ReadDir(modsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1671,6 +2012,9 @@ func clearServerModsDir(modsDir string) error {
 			continue
 		}
 		low := strings.ToLower(e.Name())
+		if keep != nil && keep[low] {
+			continue
+		}
 		if strings.HasSuffix(low, ".jar") || strings.HasSuffix(low, ".jar.disabled") {
 			_ = os.Remove(filepath.Join(modsDir, e.Name()))
 		}
@@ -1679,6 +2023,10 @@ func clearServerModsDir(modsDir string) error {
 }
 
 func extractArchiveEntries(zr *zip.Reader, destDir string, prefixes []string, skipCommonTopFolder bool) (int, error) {
+	return extractArchiveEntriesWithProgress(zr, destDir, prefixes, skipCommonTopFolder, nil)
+}
+
+func extractArchiveEntriesWithProgress(zr *zip.Reader, destDir string, prefixes []string, skipCommonTopFolder bool, onProgress func(done, total int)) (int, error) {
 	if len(zr.File) > maxArchiveEntries {
 		return 0, errors.New("el archivo Modpack supera el límite máximo de entradas permitido")
 	}
@@ -1711,6 +2059,7 @@ func extractArchiveEntries(zr *zip.Reader, destDir string, prefixes []string, sk
 
 	var totalBytes int64
 	applied := 0
+	totalEntries := len(zr.File)
 
 	for _, f := range zr.File {
 		if f.FileInfo().Mode()&os.ModeSymlink != 0 {
@@ -1741,6 +2090,12 @@ func extractArchiveEntries(zr *zip.Reader, destDir string, prefixes []string, sk
 
 		relOut = strings.Trim(relOut, "/")
 		if relOut == "" || f.FileInfo().IsDir() {
+			continue
+		}
+
+		// Safely skip scripts/executables (e.g. start.bat, run.sh) included in CurseForge Server Packs
+		// instead of aborting extraction; zip-slip & path escapes are still strictly rejected below.
+		if blockedExts[strings.ToLower(filepath.Ext(relOut))] {
 			continue
 		}
 
@@ -1782,9 +2137,12 @@ func extractArchiveEntries(zr *zip.Reader, destDir string, prefixes []string, sk
 		}
 		totalBytes += n
 		if totalBytes > maxExtractedBytes {
-			return applied, errors.New("el Modpack descomprimido excede el límite de seguridad de 4 GB")
+			return applied, errors.New("el Modpack descomprimido excede el límite de seguridad de 12 GB")
 		}
 		applied++
+		if onProgress != nil && applied%150 == 0 {
+			onProgress(applied, totalEntries)
+		}
 	}
 
 	return applied, nil

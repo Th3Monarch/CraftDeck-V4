@@ -7,7 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,6 +29,13 @@ var (
 	cmdOpRe           = regexp.MustCompile(`(?i)\b(?:dale?\s+op\s+a|hacer\s+op\s+a|make\s+op|op)\s+([a-zA-Z0-9_]{2,16})\b`)
 	cmdDeopRe         = regexp.MustCompile(`(?i)\b(?:quitar?\s+op\s+a|deop)\s+([a-zA-Z0-9_]{2,16})\b`)
 	cmdWhitelistAddRe = regexp.MustCompile(`(?i)\b(?:anad(?:e|ir)|agreg(?:a|ar)|add|whitelist)\s+(?:a\s+)?([a-zA-Z0-9_]{2,16})\b`)
+	cmdWinPathRe      = regexp.MustCompile(`(?i)([a-z]:\\[^\r\n"'<>|*?]*)`)
+	cmdUnixPathRe     = regexp.MustCompile(`(~/[^\r\n"']+)`)
+	cmdPortRe         = regexp.MustCompile(`(?i)\b(?:puerto|port|porta)\s+(?:a\s+|to\s+|para\s+|auf\s+)?(\d{4,5})\b`)
+	cmdMaxPlayersRe   = regexp.MustCompile(`(?i)\b(?:max[- ]?players|maximo\s+de\s+jugadores|jugadores\s+maximos|limite\s+de\s+jugadores)\s*(?:a|to|=|:|en)?\s*(\d{1,4})\b`)
+	cmdViewDistRe     = regexp.MustCompile(`(?i)\b(?:view[- ]?distance|distancia\s+de\s+visi[oó]n|chunks?\s+de\s+visi[oó]n)\s*(?:a|to|=|:|en)?\s*(\d{1,2})\b`)
+	cmdSimDistRe      = regexp.MustCompile(`(?i)\b(?:simulation[- ]?distance|distancia\s+de\s+simulaci[oó]n)\s*(?:a|to|=|:|en)?\s*(\d{1,2})\b`)
+	cmdMotdRe         = regexp.MustCompile(`(?i)\bmotd\s*(?:a|to|=|:|en)?\s*["']([^"'\r\n]{1,120})["']`)
 )
 
 // AllowedServerTypes defines the 11 CraftDeck-supported server types and common user aliases.
@@ -61,26 +71,100 @@ var serverTypeLabels = map[model.ServerType]string{
 
 // AllowedPropertyKeys restricts update_properties proposals strictly to safe Minecraft gameplay/server keys.
 var AllowedPropertyKeys = map[string]bool{
-	"gamemode":            true,
-	"difficulty":          true,
-	"pvp":                 true,
-	"online-mode":         true,
-	"white-list":          true,
-	"enforce-whitelist":   true,
-	"max-players":         true,
-	"motd":                true,
-	"view-distance":       true,
-	"simulation-distance": true,
-	"allow-flight":        true,
-	"allow-nether":        true,
-	"spawn-protection":    true,
-	"spawn-monsters":      true,
-	"spawn-animals":       true,
-	"spawn-npcs":          true,
-	"hardcore":            true,
-	"enable-command-block": true,
-	"level-seed":          true,
-	"server-port":         true,
+	"gamemode":                           true,
+	"difficulty":                         true,
+	"pvp":                                true,
+	"online-mode":                        true,
+	"white-list":                         true,
+	"enforce-whitelist":                  true,
+	"max-players":                        true,
+	"motd":                               true,
+	"view-distance":                      true,
+	"simulation-distance":                true,
+	"entity-broadcast-range-percentage":  true,
+	"max-tick-time":                      true,
+	"network-compression-threshold":      true,
+	"sync-chunk-writes":                  true,
+	"force-gamemode":                     true,
+	"resource-pack":                      true,
+	"allow-flight":                       true,
+	"allow-nether":                       true,
+	"spawn-protection":                   true,
+	"spawn-monsters":                     true,
+	"spawn-animals":                      true,
+	"spawn-npcs":                         true,
+	"hardcore":                           true,
+	"enable-command-block":               true,
+	"level-seed":                         true,
+	"server-port":                        true,
+	"server-ip":                          true,
+}
+
+func isProtectedSystemPath(cleaned string) bool {
+	low := strings.ToLower(filepath.ToSlash(filepath.Clean(cleaned)))
+	winProtected := []string{
+		"c:/windows",
+		"c:/program files",
+		"c:/program files (x86)",
+		"c:/programdata",
+	}
+	for _, p := range winProtected {
+		if low == p || strings.HasPrefix(low, p+"/") {
+			return true
+		}
+	}
+	unixProtected := []string{"/", "/bin", "/sbin", "/usr", "/etc", "/sys", "/proc", "/system", "/library"}
+	for _, p := range unixProtected {
+		if p == "/" {
+			if low == "/" {
+				return true
+			}
+			continue
+		}
+		if low == p || strings.HasPrefix(low, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveSafeExportDir validates and resolves a local destination folder for .craftdeck exports,
+// rejecting relative paths, control chars, and protected OS directories.
+func ResolveSafeExportDir(destination, customDir string) (string, error) {
+	dest := strings.ToLower(strings.TrimSpace(destination))
+	if dest == "" && strings.TrimSpace(customDir) != "" {
+		dest = "custom"
+	}
+	switch dest {
+	case "desktop", "downloads", "documents":
+		dir := UserKnownFolder(dest)
+		if dir == "" {
+			return "", fmt.Errorf("no se pudo resolver la carpeta %s", dest)
+		}
+		return filepath.Clean(dir), nil
+	case "custom":
+		raw := strings.Trim(strings.TrimSpace(customDir), `"'`)
+		if raw == "" || strings.ContainsAny(raw, "\r\n\x00") {
+			return "", errors.New("ruta de exportación inválida")
+		}
+		if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+			home, err := os.UserHomeDir()
+			if err != nil || home == "" {
+				return "", errors.New("no se pudo resolver la carpeta del usuario")
+			}
+			raw = filepath.Join(home, raw[2:])
+		}
+		cleaned := filepath.Clean(raw)
+		if !filepath.IsAbs(cleaned) {
+			return "", errors.New("la carpeta de exportación debe ser una ruta absoluta")
+		}
+		if isProtectedSystemPath(cleaned) {
+			return "", errors.New("no se permite exportar dentro de carpetas protegidas del sistema")
+		}
+		return cleaned, nil
+	default:
+		return "", fmt.Errorf("destino de exportación no soportado: %s", dest)
+	}
 }
 
 // IsAllowedPropertyKey reports whether key may be modified by an assistant update_properties proposal.
@@ -535,6 +619,17 @@ func ParseAndValidateProposal(rawJSON, lang string, snap RuntimeSnapshot) (*mode
 			{Label: tr(lang, "Servidor", "Server", "Servidor", "Serveur", "Server"), Value: srv.Name},
 		}
 		changed := false
+		if name := strVal(params["name"]); name != "" {
+			cleanName := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(name))
+			if len(cleanName) > 40 {
+				cleanName = cleanName[:40]
+			}
+			if cleanName != "" {
+				outParams["name"] = cleanName
+				details = append(details, model.AssistantProposalDetail{Label: tr(lang, "Nombre", "Name", "Nome", "Nom", "Name"), Value: cleanName})
+				changed = true
+			}
+		}
 		if _, has := params["memoryMB"]; has {
 			ram := intVal(params["memoryMB"], 0)
 			if ram >= 512 && ram <= maxRAM {
@@ -565,6 +660,158 @@ func ParseAndValidateProposal(rawJSON, lang string, snap RuntimeSnapshot) (*mode
 			Title:        tr(lang, "Actualizar configuración del servidor", "Update server configuration", "Atualizar configuração do servidor", "Mettre à jour la configuration", "Serverkonfiguration aktualisieren"),
 			Summary:      tr(lang, "Ajusta los recursos guardados del perfil.", "Updates the server profile settings.", "Ajusta os recursos salvos do perfil.", "Met à jour les ressources du profil.", "Aktualisiert die gespeicherten Profileinstellungen."),
 			ConfirmLabel: tr(lang, "Guardar cambios", "Save changes", "Salvar alterações", "Enregistrer", "Speichern"),
+			ServerID:     srv.ID,
+			ServerName:   srv.Name,
+			Details:      details,
+			Params:       outParams,
+		}, true
+
+	case "optimize_server":
+		srv, ok := resolveTargetServer(params, snap)
+		if !ok {
+			return nil, false
+		}
+		outParams := map[string]string{"serverId": srv.ID}
+		details := []model.AssistantProposalDetail{
+			{Label: tr(lang, "Servidor", "Server", "Servidor", "Serveur", "Server"), Value: srv.Name},
+		}
+
+		preset := strings.ToLower(strVal(params["jvmPreset"]))
+		if preset != "default" && preset != "aikar" {
+			preset = "aikar"
+		}
+		outParams["jvmPreset"] = preset
+		details = append(details, model.AssistantProposalDetail{Label: "JVM Preset", Value: preset})
+
+		viewDist := 8
+		if _, has := params["viewDistance"]; has {
+			viewDist = intVal(params["viewDistance"], 8)
+		}
+		if viewDist < 4 {
+			viewDist = 4
+		}
+		if viewDist > 16 {
+			viewDist = 16
+		}
+		outParams["viewDistance"] = strconv.Itoa(viewDist)
+		details = append(details, model.AssistantProposalDetail{Label: "view-distance", Value: strconv.Itoa(viewDist)})
+
+		simDist := 6
+		if _, has := params["simulationDistance"]; has {
+			simDist = intVal(params["simulationDistance"], 6)
+		}
+		if simDist < 3 {
+			simDist = 3
+		}
+		if simDist > 12 {
+			simDist = 12
+		}
+		outParams["simulationDistance"] = strconv.Itoa(simDist)
+		details = append(details, model.AssistantProposalDetail{Label: "simulation-distance", Value: strconv.Itoa(simDist)})
+
+		if _, has := params["entityBroadcastRange"]; has {
+			ebr := intVal(params["entityBroadcastRange"], 75)
+			if ebr < 50 {
+				ebr = 50
+			}
+			if ebr > 100 {
+				ebr = 100
+			}
+			outParams["entityBroadcastRange"] = strconv.Itoa(ebr)
+			details = append(details, model.AssistantProposalDetail{Label: "entity-broadcast-range-percentage", Value: strconv.Itoa(ebr)})
+		}
+		if _, has := params["memoryMB"]; has {
+			ram := intVal(params["memoryMB"], 0)
+			if ram >= 512 && ram <= maxRAM {
+				outParams["memoryMB"] = strconv.Itoa(ram)
+				details = append(details, model.AssistantProposalDetail{Label: "RAM", Value: fmt.Sprintf("%d MB", ram)})
+			}
+		}
+
+		return &model.AssistantProposal{
+			ID:           newProposalID(),
+			Kind:         "optimize_server",
+			Title:        tr(lang, "Optimizar rendimiento del servidor", "Optimize server performance", "Otimizar desempenho do servidor", "Optimiser les performances", "Serverleistung optimieren"),
+			Summary:      tr(lang, "Aplica flags optimizados y ajusta chunks para reducir lag (reinicia si está encendido).", "Applies optimized flags and chunk settings to reduce lag (restarts if running).", "Aplica flags otimizados e ajusta chunks para reduzir lag (reinicia se ligado).", "Applique les flags optimisés et ajuste les chunks pour réduire le lag (redémarre si actif).", "Wendet optimierte Flags und Chunk-Werte gegen Lag an (startet bei Bedarf neu)."),
+			ConfirmLabel: tr(lang, "Aplicar optimización", "Apply optimization", "Aplicar otimização", "Optimiser", "Optimierung anwenden"),
+			ServerID:     srv.ID,
+			ServerName:   srv.Name,
+			Details:      details,
+			Params:       outParams,
+		}, true
+
+	case "export_package":
+		srv, ok := resolveTargetServer(params, snap)
+		if !ok {
+			return nil, false
+		}
+		dest := strings.ToLower(strVal(params["destination"]))
+		customDir := strVal(params["dir"])
+		if dest == "" {
+			if customDir != "" {
+				dest = "custom"
+			} else {
+				dest = "desktop"
+			}
+		}
+		includeEngine := true
+		if _, has := params["lightweight"]; has && boolVal(params["lightweight"], false) {
+			includeEngine = false
+		}
+		if _, has := params["includeEngine"]; has {
+			includeEngine = boolVal(params["includeEngine"], true)
+		}
+		includeWorld := boolVal(params["includeWorld"], true)
+		includeAddons := boolVal(params["includeAddons"], true)
+		includeConfigs := boolVal(params["includeConfigs"], true)
+
+		rawFileName := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "", "/", "", `\`, "").Replace(strVal(params["fileName"])))
+		if rawFileName != "" && !strings.HasSuffix(strings.ToLower(rawFileName), ".craftdeck") {
+			rawFileName += ".craftdeck"
+		}
+
+		outParams := map[string]string{
+			"serverId":       srv.ID,
+			"destination":    dest,
+			"includeEngine":  strconv.FormatBool(includeEngine),
+			"includeWorld":   strconv.FormatBool(includeWorld),
+			"includeAddons":  strconv.FormatBool(includeAddons),
+			"includeConfigs": strconv.FormatBool(includeConfigs),
+		}
+		if rawFileName != "" {
+			outParams["fileName"] = rawFileName
+		}
+
+		destDisplay := "Google Drive"
+		if dest != "drive" {
+			resolvedDir, err := ResolveSafeExportDir(dest, customDir)
+			if err != nil {
+				return nil, false
+			}
+			outParams["dir"] = resolvedDir
+			destDisplay = resolvedDir
+		}
+
+		modeLabel := pick(
+			includeEngine,
+			tr(lang, "Completo (incluye motor)", "Full (includes engine)", "Completo (inclui motor)", "Complet (avec moteur)", "Vollständig (mit Engine)"),
+			tr(lang, "Ligero (sin motor)", "Lightweight (no engine)", "Leve (sem motor)", "Léger (sans moteur)", "Leicht (ohne Engine)"),
+		)
+		details := []model.AssistantProposalDetail{
+			{Label: tr(lang, "Servidor", "Server", "Servidor", "Serveur", "Server"), Value: srv.Name},
+			{Label: tr(lang, "Destino", "Destination", "Destino", "Destination", "Ziel"), Value: destDisplay},
+			{Label: tr(lang, "Modo", "Mode", "Modo", "Mode", "Modus"), Value: modeLabel},
+		}
+		if rawFileName != "" {
+			details = append(details, model.AssistantProposalDetail{Label: tr(lang, "Archivo", "File", "Arquivo", "Fichier", "Datei"), Value: rawFileName})
+		}
+
+		return &model.AssistantProposal{
+			ID:           newProposalID(),
+			Kind:         "export_package",
+			Title:        tr(lang, "Exportar paquete .craftdeck", "Export .craftdeck package", "Exportar pacote .craftdeck", "Exporter le paquet .craftdeck", ".craftdeck-Paket exportieren"),
+			Summary:      tr(lang, "Empaqueta tu servidor en un archivo .craftdeck portátil (el servidor debe estar detenido).", "Packs your server into a portable .craftdeck archive (server must be stopped).", "Empacota seu servidor em um arquivo .craftdeck portátil (o servidor deve estar parado).", "Empaquette votre serveur dans une archive .craftdeck portable (serveur arrêté).", "Packt deinen Server in ein portables .craftdeck-Archiv (Server muss gestoppt sein)."),
+			ConfirmLabel: tr(lang, "Exportar ahora", "Export now", "Exportar agora", "Exporter", "Jetzt exportieren"),
 			ServerID:     srv.ID,
 			ServerName:   srv.Name,
 			Details:      details,
@@ -840,6 +1087,178 @@ func TryDeterministicProposal(userMsg, lang string, snap RuntimeSnapshot) (*mode
 			if prop, ok := ParseAndValidateProposal(string(raw), lang, snap); ok {
 				return prop, tr(lang, "Confirma para añadir el jugador a la whitelist:", "Confirm adding player to whitelist:", "Confirme para adicionar o jogador à whitelist:", "Confirmez l'ajout du joueur à la whitelist :", "Hinzufügen des Spielers zur Whitelist bestätigen:")
 			}
+		}
+	}
+
+	// 6. export_package (.craftdeck to Desktop / Downloads / Documents / custom folder / Google Drive)
+	if strings.Contains(low, "exporta") || strings.Contains(low, "export") || strings.Contains(low, "empaquet") || strings.Contains(low, ".craftdeck") {
+		dest := "desktop"
+		customDir := ""
+		if strings.Contains(low, "google drive") || strings.Contains(low, " drive") || strings.HasSuffix(low, "drive") {
+			dest = "drive"
+		} else if wm := cmdWinPathRe.FindStringSubmatch(userMsg); wm != nil {
+			dest = "custom"
+			customDir = strings.TrimSpace(wm[1])
+		} else if um := cmdUnixPathRe.FindStringSubmatch(userMsg); um != nil {
+			dest = "custom"
+			customDir = strings.TrimSpace(um[1])
+		} else if strings.Contains(low, "descarga") || strings.Contains(low, "download") {
+			dest = "downloads"
+		} else if strings.Contains(low, "documento") || strings.Contains(low, "document") {
+			dest = "documents"
+		}
+		lightweight := strings.Contains(low, "liger") || strings.Contains(low, "lightweight") || strings.Contains(low, "sin motor") || strings.Contains(low, "without engine")
+		params := map[string]any{
+			"destination": dest,
+			"lightweight": lightweight,
+		}
+		if customDir != "" {
+			params["dir"] = customDir
+		}
+		raw, _ := json.Marshal(map[string]any{"kind": "export_package", "params": params})
+		if prop, ok := ParseAndValidateProposal(string(raw), lang, snap); ok {
+			return prop, tr(lang,
+				"Preparé la exportación en formato **.craftdeck**. Confirma abajo para empaquetar tu servidor:",
+				"I prepared the **.craftdeck** export card. Confirm below to package your server:",
+				"Preparei a exportação em formato **.craftdeck**. Confirme abaixo para empacotar seu servidor:",
+				"J'ai préparé l'exportation **.craftdeck**. Confirmez ci-dessous pour empaqueter votre serveur :",
+				"Ich habe den **.craftdeck**-Export vorbereitet. Unten bestätigen, um deinen Server zu packen:",
+			)
+		}
+	}
+
+	// 7. optimize_server (apply Aikar flags + balanced chunk distances)
+	if (strings.Contains(low, "optimiza") || strings.Contains(low, "optimize") || strings.Contains(low, "mejorar rendimiento") || strings.Contains(low, "reduce lag") || strings.Contains(low, "reducir lag") || strings.Contains(low, "quitar lag")) &&
+		!strings.Contains(low, "como ") && !strings.Contains(low, "how ") && !strings.Contains(low, "?") {
+		params := map[string]any{
+			"jvmPreset":          "aikar",
+			"viewDistance":       8,
+			"simulationDistance": 6,
+		}
+		if rm := cmdRamRe.FindStringSubmatch(userMsg); rm != nil {
+			if val, err := strconv.ParseFloat(rm[1], 64); err == nil {
+				unit := strings.ToLower(rm[2])
+				if unit == "gb" || unit == "g" {
+					params["memoryMB"] = val * 1024
+				} else {
+					params["memoryMB"] = val
+				}
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"kind": "optimize_server", "params": params})
+		if prop, ok := ParseAndValidateProposal(string(raw), lang, snap); ok {
+			return prop, tr(lang,
+				"Preparé un ajuste de rendimiento recomendado (flags de Aikar y chunks balanceados). Confirma abajo para aplicarlo:",
+				"I prepared a recommended performance tweak (Aikar flags and balanced chunks). Confirm below to apply:",
+				"Preparei um ajuste de desempenho recomendado (flags de Aikar e chunks balanceados). Confirme abaixo para aplicar:",
+				"J'ai préparé un réglage de performance recommandé (flags Aikar et chunks équilibrés). Confirmez ci-dessous :",
+				"Ich habe empfohlene Leistungsoptimierungen (Aikar-Flags und ausgewogene Chunks) vorbereitet. Unten bestätigen:",
+			)
+		}
+	}
+
+	// 8. update_properties (difficulty, gamemode, pvp, online-mode, white-list, max-players, view/sim distance, flight, hardcore, cmd blocks, motd)
+	propUpdates := map[string]any{}
+	if strings.Contains(low, "pacifico") || strings.Contains(low, "peaceful") || strings.Contains(low, "friedlich") {
+		propUpdates["difficulty"] = "peaceful"
+	} else if strings.Contains(low, "facil") || strings.Contains(low, "easy") || strings.Contains(low, "einfach") {
+		propUpdates["difficulty"] = "easy"
+	} else if strings.Contains(low, "dificil") || strings.Contains(low, "hard ") || strings.HasSuffix(low, "hard") || strings.Contains(low, "schwer") {
+		propUpdates["difficulty"] = "hard"
+	} else if strings.Contains(low, "dificultad normal") || strings.Contains(low, "difficulty normal") || strings.Contains(low, "dificuldade normal") {
+		propUpdates["difficulty"] = "normal"
+	}
+
+	if strings.Contains(low, "creativo") || strings.Contains(low, "creative") || strings.Contains(low, "kreativ") {
+		propUpdates["gamemode"] = "creative"
+	} else if strings.Contains(low, "supervivencia") || strings.Contains(low, "survival") || strings.Contains(low, "sobrevivencia") || strings.Contains(low, "ubereleben") || strings.Contains(low, "uberleben") {
+		propUpdates["gamemode"] = "survival"
+	} else if strings.Contains(low, "aventura") || strings.Contains(low, "adventure") || strings.Contains(low, "abenteuer") {
+		propUpdates["gamemode"] = "adventure"
+	} else if strings.Contains(low, "espectador") || strings.Contains(low, "spectator") || strings.Contains(low, "zuschauer") {
+		propUpdates["gamemode"] = "spectator"
+	}
+
+	wantsOff := strings.Contains(low, "desactiv") || strings.Contains(low, "quita") || strings.Contains(low, "disable") || strings.Contains(low, "turn off") || strings.Contains(low, "apaga") || strings.Contains(low, "deaktiv") || strings.Contains(low, "desabilit") || strings.Contains(low, "desactiv") || strings.Contains(low, "false") || strings.Contains(low, "sin ")
+	wantsOn := strings.Contains(low, "activ") || strings.Contains(low, "pon ") || strings.Contains(low, "habilit") || strings.Contains(low, "enable") || strings.Contains(low, "turn on") || strings.Contains(low, "aktiv") || strings.Contains(low, "true") || strings.Contains(low, "con ")
+
+	if strings.Contains(low, "pvp") && (wantsOff || wantsOn) {
+		propUpdates["pvp"] = !wantsOff
+	}
+	if strings.Contains(low, "no premium") || strings.Contains(low, "pirata") || strings.Contains(low, "crack") || strings.Contains(low, "offline mode") || strings.Contains(low, "modo offline") {
+		propUpdates["online-mode"] = false
+	} else if strings.Contains(low, "online-mode") && (wantsOff || wantsOn) {
+		propUpdates["online-mode"] = !wantsOff
+	}
+	if (strings.Contains(low, "white-list") || strings.Contains(low, "whitelist")) && (wantsOff || wantsOn) {
+		propUpdates["white-list"] = !wantsOff
+	}
+	if (strings.Contains(low, "vuelo") || strings.Contains(low, "flight") || strings.Contains(low, "allow-flight")) && (wantsOff || wantsOn) {
+		propUpdates["allow-flight"] = !wantsOff
+	}
+	if strings.Contains(low, "hardcore") && (wantsOff || wantsOn) {
+		propUpdates["hardcore"] = !wantsOff
+	}
+	if (strings.Contains(low, "bloques de comandos") || strings.Contains(low, "command block") || strings.Contains(low, "enable-command-block")) && (wantsOff || wantsOn) {
+		propUpdates["enable-command-block"] = !wantsOff
+	}
+	if m := cmdMaxPlayersRe.FindStringSubmatch(userMsg); m != nil {
+		propUpdates["max-players"] = m[1]
+	}
+	if m := cmdViewDistRe.FindStringSubmatch(userMsg); m != nil {
+		propUpdates["view-distance"] = m[1]
+	}
+	if m := cmdSimDistRe.FindStringSubmatch(userMsg); m != nil {
+		propUpdates["simulation-distance"] = m[1]
+	}
+	if m := cmdMotdRe.FindStringSubmatch(userMsg); m != nil {
+		propUpdates["motd"] = m[1]
+	}
+	if len(propUpdates) > 0 {
+		raw, _ := json.Marshal(map[string]any{"kind": "update_properties", "params": map[string]any{"properties": propUpdates}})
+		if prop, ok := ParseAndValidateProposal(string(raw), lang, snap); ok {
+			return prop, tr(lang,
+				"Preparé los cambios para **server.properties**. Confirma abajo para aplicarlos:",
+				"I prepared the **server.properties** changes. Confirm below to apply:",
+				"Preparei as alterações para **server.properties**. Confirme abaixo para aplicar:",
+				"J'ai préparé les modifications de **server.properties**. Confirmez ci-dessous :",
+				"Ich habe die Änderungen an **server.properties** vorbereitet. Unten bestätigen:",
+			)
+		}
+	}
+
+	// 9. update_server_config (RAM / Aikar / port)
+	cfgUpdates := map[string]any{}
+	if strings.Contains(low, "ram") || strings.Contains(low, "memoria") || strings.Contains(low, "memory") {
+		if (strings.Contains(low, "sube") || strings.Contains(low, "pon") || strings.Contains(low, "cambia") || strings.Contains(low, "asigna") || strings.Contains(low, "set") || strings.Contains(low, "increase") || strings.Contains(low, "muda") || strings.Contains(low, "define") || strings.Contains(low, "setz")) && !strings.Contains(low, "?") {
+			if rm := cmdRamRe.FindStringSubmatch(userMsg); rm != nil {
+				if val, err := strconv.ParseFloat(rm[1], 64); err == nil {
+					unit := strings.ToLower(rm[2])
+					if unit == "gb" || unit == "g" {
+						cfgUpdates["memoryMB"] = val * 1024
+					} else {
+						cfgUpdates["memoryMB"] = val
+					}
+				}
+			}
+		}
+	}
+	if strings.Contains(low, "aikar") {
+		cfgUpdates["jvmPreset"] = "aikar"
+	}
+	if pm := cmdPortRe.FindStringSubmatch(userMsg); pm != nil && !strings.Contains(low, "?") {
+		cfgUpdates["port"] = pm[1]
+	}
+	if len(cfgUpdates) > 0 {
+		raw, _ := json.Marshal(map[string]any{"kind": "update_server_config", "params": cfgUpdates})
+		if prop, ok := ParseAndValidateProposal(string(raw), lang, snap); ok {
+			return prop, tr(lang,
+				"Preparé los cambios de configuración del servidor. Confirma abajo para guardarlos:",
+				"I prepared the server configuration changes. Confirm below to save:",
+				"Preparei as alterações de configuração do servidor. Confirme abaixo para salvar:",
+				"J'ai préparé les modifications de configuration. Confirmez ci-dessous :",
+				"Ich habe die Änderungen an der Serverkonfiguration vorbereitet. Unten bestätigen:",
+			)
 		}
 	}
 

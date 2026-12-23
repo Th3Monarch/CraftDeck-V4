@@ -149,7 +149,7 @@ export async function mountDataPacksSection(
       const actionBtn = el(
         'button',
         {
-          className: `btn btn-sm ${manualOnly ? 'btn-ghost' : 'btn-primary'}`,
+          className: `btn btn-sm ${manualOnly ? 'btn-ghost' : 'btn-primary'}${isBusy ? ' btn-loading' : ''}`,
           disabled: isBusy || (manualOnly && !externalHref),
         },
         icon(manualOnly ? 'globe' : 'download', 13),

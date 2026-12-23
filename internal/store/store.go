@@ -172,6 +172,81 @@ func (s *Store) List() []model.ServerInstance {
 	return out
 }
 
+// ListByProfile returns server instances owned by profileID (or all instances if profileID is empty).
+func (s *Store) ListByProfile(profileID string) []model.ServerInstance {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if strings.TrimSpace(profileID) == "" {
+		out := make([]model.ServerInstance, len(s.data.Instances))
+		copy(out, s.data.Instances)
+		return out
+	}
+	out := make([]model.ServerInstance, 0, len(s.data.Instances))
+	for _, inst := range s.data.Instances {
+		if inst.ProfileID == profileID {
+			out = append(out, inst)
+		}
+	}
+	return out
+}
+
+// AssignOrphanServers assigns any server with an empty ProfileID to defaultProfileID and saves atomically.
+func (s *Store) AssignOrphanServers(defaultProfileID string) error {
+	target := strings.TrimSpace(defaultProfileID)
+	if target == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for i := range s.data.Instances {
+		if strings.TrimSpace(s.data.Instances[i].ProfileID) == "" {
+			s.data.Instances[i].ProfileID = target
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
+// ReassignProfileServers moves all server instances from fromProfileID to toProfileID without deleting disk files.
+func (s *Store) ReassignProfileServers(fromProfileID, toProfileID string) (int, error) {
+	fromID := strings.TrimSpace(fromProfileID)
+	toID := strings.TrimSpace(toProfileID)
+	if fromID == "" || toID == "" || fromID == toID {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for i := range s.data.Instances {
+		if s.data.Instances[i].ProfileID == fromID {
+			s.data.Instances[i].ProfileID = toID
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// CountByProfile returns a map of profileID to number of managed servers.
+func (s *Store) CountByProfile() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	counts := make(map[string]int)
+	for _, inst := range s.data.Instances {
+		counts[inst.ProfileID]++
+	}
+	return counts
+}
+
 // Get finds a server instance by ID.
 func (s *Store) Get(id string) (model.ServerInstance, bool) {
 	s.mu.RLock()

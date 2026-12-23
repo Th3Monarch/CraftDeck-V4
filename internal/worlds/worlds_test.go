@@ -43,13 +43,23 @@ func TestSetServerIconResizesTo64x64PNG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer outFile.Close()
 	cfg, format, err := image.DecodeConfig(outFile)
+	_ = outFile.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if format != "png" || cfg.Width != 64 || cfg.Height != 64 {
 		t.Fatalf("expected 64x64 png, got %dx%d %s", cfg.Width, cfg.Height, format)
+	}
+
+	if err := ClearServerIcon(dir); err != nil {
+		t.Fatalf("ClearServerIcon failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "server-icon.png")); !os.IsNotExist(err) {
+		t.Fatal("expected server-icon.png to be removed after ClearServerIcon")
+	}
+	if err := ClearServerIcon(dir); err != nil {
+		t.Fatalf("ClearServerIcon should ignore missing file: %v", err)
 	}
 }
 

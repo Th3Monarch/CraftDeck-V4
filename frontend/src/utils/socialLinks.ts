@@ -85,3 +85,69 @@ export function createDiscordAvatarEl(
   }
   return wrap;
 }
+
+export function createAccountAvatarEl(
+  avatarUrl: string | undefined,
+  minecraftUuid: string | undefined,
+  fallbackName: string,
+  size: number,
+): HTMLElement {
+  const wrap = el('div', {
+    className: 'discord-avatar-wrap',
+    style: `width:${size}px;height:${size}px;`,
+  });
+  const useFallback = () => {
+    wrap.textContent = '';
+    wrap.appendChild(
+      el(
+        'span',
+        { className: 'discord-avatar-fallback', style: `width:${size}px;height:${size}px;font-size:${Math.max(10, Math.round(size * 0.44))}px;` },
+        (fallbackName || 'C').slice(0, 1).toUpperCase(),
+      ),
+    );
+  };
+  let safeSrc = '';
+  let isMinecraftHead = false;
+  const mcUuid = (minecraftUuid || '').trim();
+  if (mcUuid && /^[0-9a-fA-F-]{32,36}$/.test(mcUuid)) {
+    const px = size <= 32 ? 64 : 128;
+    safeSrc = `https://mc-heads.net/avatar/${mcUuid.replace(/-/g, '')}/${px}`;
+    isMinecraftHead = true;
+  } else if (avatarUrl && avatarUrl.startsWith('https://')) {
+    try {
+      const u = new URL(avatarUrl);
+      if (u.protocol === 'https:') {
+        safeSrc = u.toString();
+        const host = u.hostname.toLowerCase();
+        if (
+          host === 'mc-heads.net' || host.endsWith('.mc-heads.net') ||
+          host === 'crafatar.com' || host.endsWith('.crafatar.com') ||
+          host === 'minotar.net' || host.endsWith('.minotar.net') ||
+          host === 'crafthead.net' || host.endsWith('.crafthead.net')
+        ) {
+          isMinecraftHead = true;
+        }
+      }
+    } catch {
+      safeSrc = '';
+    }
+  }
+  if (isMinecraftHead) {
+    wrap.classList.add('mc-head-avatar');
+  }
+  if (safeSrc) {
+    const img = el('img', {
+      src: safeSrc,
+      alt: fallbackName,
+      className: `discord-avatar-img${isMinecraftHead ? ' mc-head-img' : ''}`,
+      referrerpolicy: 'no-referrer',
+    }) as HTMLImageElement;
+    img.width = size;
+    img.height = size;
+    img.addEventListener('error', useFallback, { once: true });
+    wrap.appendChild(img);
+  } else {
+    useFallback();
+  }
+  return wrap;
+}

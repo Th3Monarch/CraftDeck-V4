@@ -3,6 +3,7 @@ import { model } from '../../wailsjs/go/models';
 import { t } from '../i18n';
 import { clearChildren, copyToClipboard, el, errorMessage, formatMemoryMB } from '../utils/dom';
 import { createPlayerAvatar, createSparklineSVG, icon, UIIconName } from '../utils/icons';
+import { playEventSound } from '../utils/sounds';
 import { showToast } from './toast';
 
 export interface MetricHistory {
@@ -15,6 +16,7 @@ export interface ConsoleTabHandle {
   appendLines: (lines: model.ConsoleLine[]) => void;
   setLines: (lines: model.ConsoleLine[]) => void;
   refreshDiagnostics: () => void;
+  updateSettings: (next: model.AppSettings) => void;
 }
 
 export interface DiagnosticCallbacks {
@@ -171,6 +173,31 @@ export function mountConsoleTab(
   }) as HTMLInputElement;
 
   const autoScrollBtn = el('button', { className: 'btn btn-sm btn-ghost' }, t('console.autoScrollOn'));
+  const soundToggleBtn = el('button', { type: 'button', className: 'btn btn-sm btn-ghost console-mute-btn' }) as HTMLButtonElement;
+  const syncSoundToggleBtn = () => {
+    const enabled = Boolean(currentSettings.soundEnabled);
+    clearChildren(soundToggleBtn);
+    soundToggleBtn.appendChild(icon(enabled ? 'volume' : 'volumeOff', 13));
+    soundToggleBtn.classList.toggle('muted', !enabled);
+    soundToggleBtn.title = enabled ? t('console.soundMuteTooltip') : t('console.soundUnmuteTooltip');
+    soundToggleBtn.setAttribute('aria-label', soundToggleBtn.title);
+  };
+  syncSoundToggleBtn();
+  soundToggleBtn.addEventListener('click', async () => {
+    const nextEnabled = !currentSettings.soundEnabled;
+    try {
+      const saved = await SaveAppSettings(new model.AppSettings({ ...currentSettings, soundEnabled: nextEnabled }));
+      currentSettings = saved;
+      if (diagCb?.onSettingsUpdated) diagCb.onSettingsUpdated(saved);
+      syncSoundToggleBtn();
+      if (nextEnabled) {
+        playEventSound('command', true, saved.soundVolume || 70, { bypassCooldown: true });
+      }
+      showToast(nextEnabled ? t('console.soundUnmutedToast') : t('console.soundMutedToast'), 'info', 2000);
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  });
   const copyLogsBtn = el('button', { className: 'btn btn-sm btn-ghost', title: t('console.copyLogsTooltip') }, icon('copy', 13), t('console.copyLogs'));
   const clearBtn = el('button', { className: 'btn btn-sm btn-ghost' }, t('console.clearLogs'));
 
@@ -482,6 +509,9 @@ export function mountConsoleTab(
     if (!cmd) return;
     try {
       await SendCommand(inst.id, cmd);
+      if (currentSettings.soundEnabled && currentSettings.notifyOnCommand !== false) {
+        playEventSound('command', true, currentSettings.soundVolume || 70);
+      }
     } catch (err) {
       showToast(errorMessage(err), 'error');
     }
@@ -529,7 +559,7 @@ export function mountConsoleTab(
       'div',
       { className: 'card-header' },
       el('div', { className: 'card-title' }, icon('terminal', 14), t('console.liveTitle')),
-      el('div', { className: 'console-toolbar' }, levelGroup, filterInput, autoScrollBtn, copyLogsBtn, clearBtn),
+      el('div', { className: 'console-toolbar' }, levelGroup, filterInput, autoScrollBtn, soundToggleBtn, copyLogsBtn, clearBtn),
     ),
     consoleBox,
     el(
@@ -670,9 +700,14 @@ export function mountConsoleTab(
     renderAllLines();
   }
 
+  function updateSettings(next: model.AppSettings) {
+    currentSettings = next;
+    syncSoundToggleBtn();
+  }
+
   updateStatus(initialStatus, initialHistory);
   renderAllLines();
   refreshDiagnostics();
 
-  return { updateStatus, appendLines, setLines, refreshDiagnostics };
+  return { updateStatus, appendLines, setLines, refreshDiagnostics, updateSettings };
 }

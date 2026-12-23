@@ -62,6 +62,7 @@ export interface AssistantChunkEvent {
   modelUsed?: string;
   actions?: AssistantAction[];
   proposal?: model.AssistantProposal;
+  quota?: model.AssistantQuotaInfo;
   error?: string;
   warning?: string;
 }
@@ -96,9 +97,9 @@ interface ChatEntry {
   streaming?: boolean;
 }
 
-// Strict safe inline Markdown renderer (**bold**, `code`) using ONLY text nodes and el(). Zero innerHTML.
+// Strict safe inline Markdown renderer (`code`, **bold**, *italic*) using ONLY text nodes and el(). Zero innerHTML.
 function appendInlineMarkdown(parent: HTMLElement, text: string): void {
-  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const tokenRe = /(`[^`]+`|\*\*[\s\S]+?\*\*|(?<!\*)\*[^*\n]+\*(?!\*))/g;
   let lastIdx = 0;
   let m: RegExpExecArray | null;
   while ((m = tokenRe.exec(text)) !== null) {
@@ -106,10 +107,16 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
       parent.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
     }
     const raw = m[0];
-    if (raw.startsWith('**') && raw.endsWith('**')) {
-      parent.appendChild(el('strong', {}, raw.slice(2, -2)));
-    } else if (raw.startsWith('`') && raw.endsWith('`')) {
+    if (raw.startsWith('`') && raw.endsWith('`')) {
       parent.appendChild(el('code', { className: 'assistant-inline-code' }, raw.slice(1, -1)));
+    } else if (raw.startsWith('**') && raw.endsWith('**')) {
+      const strong = el('strong', {});
+      appendInlineMarkdown(strong, raw.slice(2, -2));
+      parent.appendChild(strong);
+    } else if (raw.startsWith('*') && raw.endsWith('*')) {
+      const em = el('em', {});
+      appendInlineMarkdown(em, raw.slice(1, -1));
+      parent.appendChild(em);
     }
     lastIdx = tokenRe.lastIndex;
   }
@@ -400,15 +407,40 @@ export function mountAssistantDrawer(
     closeBtn.title = t('common.close');
 
     if (!status || status.mode === 'cloud') {
-      modePillEl.textContent = t('assistant.modeCloudShort');
+      const baseLabel = t('assistant.modeCloudShort');
+      const q = status?.quota;
+      if (q && q.authenticated) {
+        const tierKey = q.tier === 'unlimited'
+          ? 'assistant.quotaTierUnlimited'
+          : q.tier === 'plus'
+            ? 'assistant.quotaTierPlus'
+            : 'assistant.quotaTierStandard';
+        const tierLabel = t(tierKey);
+        modePillEl.textContent = `${baseLabel} · ${tierLabel}`;
+        modePillEl.title = t('assistant.quotaTooltip', {
+          tier: tierLabel,
+          remaining: q.remainingToday ?? 0,
+          limit: q.dailyLimit ?? 0,
+        });
+      } else {
+        modePillEl.textContent = baseLabel;
+        modePillEl.title = q && (q.dailyLimit ?? 0) > 0
+          ? t('assistant.quotaAnonymousTooltip', {
+              remaining: q.remainingToday ?? 0,
+              limit: q.dailyLimit ?? 0,
+            })
+          : '';
+      }
       modePillEl.className = 'assistant-mode-pill local';
     } else if (status.mode === 'external') {
       modePillEl.textContent = status.externalModel
         ? t('assistant.modeExternalNamed', { model: status.externalModel })
         : t('assistant.modeExternal');
+      modePillEl.title = '';
       modePillEl.className = 'assistant-mode-pill local';
     } else {
       modePillEl.textContent = t('assistant.modeInstant');
+      modePillEl.title = '';
       modePillEl.className = 'assistant-mode-pill';
     }
 
@@ -589,7 +621,7 @@ export function mountAssistantDrawer(
     if (!prop || msg.proposalState === 'running' || msg.proposalState === 'done') return;
     msg.proposalState = 'running';
     msg.proposalResultMsg = '';
-    msg.proposalProgress = prop.kind === 'create_server'
+    msg.proposalProgress = prop.kind === 'create_server' || prop.kind === 'export_package' || prop.kind === 'optimize_server'
       ? { message: t('assistant.proposalPreparing'), progress: -1 }
       : undefined;
     activeProposalId = msg.id;
@@ -701,10 +733,10 @@ export function mountAssistantDrawer(
     clearChildren(chipsEl);
     const prompts = ctx.serverId
       ? [
-          t('assistant.chipInvite'),
+          t('assistant.chipPerformance'),
+          t('assistant.chipExportDesktop'),
+          t('assistant.chipEditProps'),
           t('assistant.chipCrash'),
-          t('assistant.chipMods'),
-          t('assistant.chipRam'),
         ]
       : [
           t('assistant.chipCreate'),
@@ -794,6 +826,12 @@ export function mountAssistantDrawer(
       entry.proposal = ev.proposal;
       entry.proposalState = 'pending';
     }
+    if (ev.quota) {
+      if (status) {
+        status.quota = ev.quota;
+      }
+      renderHeaderState();
+    }
 
     if (ev.done) {
       entry.streaming = false;
@@ -825,6 +863,10 @@ export function mountAssistantDrawer(
     renderModelBar();
   });
 
+  const unsubAccountStatus = EventsOn('account:status', () => {
+    void refreshStatus();
+  });
+
   const unsubDlProgress = EventsOn('download:progress', (p: { message?: string; progress?: number }) => {
     if (!activeProposalId) return;
     const entry = messages.find((m) => m.id === activeProposalId);
@@ -832,6 +874,22 @@ export function mountAssistantDrawer(
     entry.proposalProgress = {
       message: p?.message ? localizeProgressMessage(p.message) : t('assistant.proposalRunning'),
       progress: typeof p?.progress === 'number' ? p.progress : -1,
+    };
+    const refs = proposalProgressRefs.get(entry.id);
+    if (refs) {
+      applyProposalProgress(refs, entry.proposalProgress);
+      return;
+    }
+    renderMessages();
+  });
+
+  const unsubPkgProgress = EventsOn('package:progress', (p: { message?: string; percent?: number }) => {
+    if (!activeProposalId) return;
+    const entry = messages.find((m) => m.id === activeProposalId);
+    if (!entry || entry.proposalState !== 'running' || entry.proposal?.kind !== 'export_package') return;
+    entry.proposalProgress = {
+      message: p?.message ? localizeProgressMessage(p.message) : t('assistant.proposalRunning'),
+      progress: typeof p?.percent === 'number' ? p.percent : -1,
     };
     const refs = proposalProgressRefs.get(entry.id);
     if (refs) {
@@ -937,7 +995,9 @@ export function mountAssistantDrawer(
     stopTypewriter();
     unsubChunk();
     unsubStatus();
+    unsubAccountStatus();
     unsubDlProgress();
+    unsubPkgProgress();
     mdHosts.clear();
     proposalProgressRefs.clear();
     backdrop.remove();

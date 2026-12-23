@@ -7,7 +7,7 @@ ManifestDPIAware true
 !include "LogicLib.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "4.1.1"
+  !define PRODUCT_VERSION "4.2.0"
 !endif
 !ifndef PRODUCT_VERSION_FOUR
   !define PRODUCT_VERSION_FOUR "${PRODUCT_VERSION}.0"
@@ -27,7 +27,7 @@ ManifestDPIAware true
 
 !define PRODUCT_NAME "CraftDeck"
 !define PRODUCT_PUBLISHER "Manuel Guia (Th3Monarch)"
-!define PRODUCT_WEB_SITE "https://craftdeck-minecraft.vercel.app"
+!define PRODUCT_WEB_SITE "https://craftdeck.space"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\CraftDeck"
 !define APP_REG_KEY "Software\CraftDeck"
 !define WEBVIEW2_REG_PATH "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -274,6 +274,14 @@ Section "$(SEC_CORE_NAME)" SecCore
   WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${APP_REG_KEY}" "Version" "${PRODUCT_VERSION}"
 
+  ; Register .craftdeck file association (double-click to import & CraftDeck icon, zero UAC)
+  WriteRegStr HKCU "Software\Classes\.craftdeck" "" "CraftDeck.ServerPackage"
+  WriteRegStr HKCU "Software\Classes\.craftdeck" "Content Type" "application/x-craftdeck-server"
+  WriteRegStr HKCU "Software\Classes\CraftDeck.ServerPackage" "" "CraftDeck Server Package"
+  WriteRegStr HKCU "Software\Classes\CraftDeck.ServerPackage\DefaultIcon" "" "$INSTDIR\CraftDeck.exe,0"
+  WriteRegStr HKCU "Software\Classes\CraftDeck.ServerPackage\shell\open\command" "" '"$INSTDIR\CraftDeck.exe" "%1"'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayName" "${PRODUCT_NAME}"
@@ -300,6 +308,7 @@ SectionEnd
 
 Function .onInstSuccess
   ${If} $ShouldRelaunch == "1"
+    Sleep 600
     Exec '"$INSTDIR\CraftDeck.exe"'
   ${EndIf}
 FunctionEnd
@@ -319,6 +328,10 @@ Section "Uninstall"
   Delete "$INSTDIR\CraftDeck.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "Software\Classes\.craftdeck"
+  DeleteRegKey HKCU "Software\Classes\CraftDeck.ServerPackage"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
   DeleteRegKey HKCU "${APP_REG_KEY}"

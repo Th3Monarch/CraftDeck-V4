@@ -9,8 +9,8 @@
 import './styles/app.css';
 
 import {
-  BrowseDirectory,
   CheckAppUpdate,
+  ConsumePendingPackagePath,
   DeleteServer,
   DetectJavaInstallations,
   GetAllCustomMedia,
@@ -19,7 +19,8 @@ import {
   GetConsoleHistory,
   GetSystemInfo,
   GetTunnelStatus,
-  ImportServer,
+  GetWorkspaceProfiles,
+  InspectCraftDeckPackage,
   InstallPortableJava,
   ListServers,
   OpenExternalURL,
@@ -37,16 +38,19 @@ import { mountConfigTab } from './components/configTab';
 import { ConsoleTabHandle, MetricHistory, mountConsoleTab } from './components/consoleTab';
 import { renderHomeView } from './components/homeView';
 import { mountNetworkAutoTab, NetworkTabHandle } from './components/networkAutoTab';
+import { openExportPackageModal, openImportPackageModal } from './components/packageModal';
 import { mountPlayersTab } from './components/playersTab';
+import { openProfileGate } from './components/profileGate';
 import { openSettingsModal } from './components/settingsModal';
 import { renderSidebar } from './components/sidebar';
-import { showConfirmDialog, showPromptDialog, showToast, ToastType } from './components/toast';
+import { showConfirmDialog, showToast, ToastType } from './components/toast';
 import { CreateWizardOptions, openCreateWizard } from './components/wizard';
 import { mountWorldsFilesTab } from './components/worldsFilesTab';
 import { setLanguage, t } from './i18n';
+import { installGlobalButtonProgress } from './utils/buttonProgress';
 import { clearChildren, copyToClipboard, el, errorMessage, getServerTypeMeta, isPluginServerType } from './utils/dom';
 import { createServerEmblem, createServerVisual, defaultIconForType, icon, SERVER_ICONS, UIIconName } from './utils/icons';
-import { playEventSound } from './utils/sounds';
+import { classifyConsoleLineForSound, isSoundCategoryEnabled, playEventSound } from './utils/sounds';
 import { applyAppearance, resolveWallpaperUrl } from './utils/theme';
 
 type ActiveTab = 'console' | 'addons' | 'worlds' | 'players' | 'network' | 'config';
@@ -66,7 +70,7 @@ const state = {
   javaList: [] as model.JavaInstallation[],
   media: {} as Record<string, string>,
   settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
-  sysInfo: new model.SystemInfo({ appVersion: '4.1.1', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.2.0', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
   appUpdate: null as model.AppUpdateInfo | null,
   selectedId: null as string | null,
   activeTab: 'console' as ActiveTab,
@@ -75,7 +79,10 @@ const state = {
   consoleHandle: null as ConsoleTabHandle | null,
   networkHandle: null as NetworkTabHandle | null,
   tunnel: null as model.TunnelStatus | null,
+  profilesState: null as model.WorkspaceProfilesState | null,
 };
+const serverStartedAt: Record<string, number> = {};
+const serverReadyNotified: Record<string, boolean> = {};
 
 let sidebarEl: HTMLElement;
 let workspaceEl: HTMLElement;
@@ -83,6 +90,34 @@ let headerControlsEl: HTMLElement | null = null;
 let headerTunnelChipHost: HTMLElement | null = null;
 let tabBodyEl: HTMLElement | null = null;
 let assistantDrawer: AssistantDrawerHandle | null = null;
+let profileGateOpen = false;
+let pendingOpenPkgPath = '';
+
+async function openCraftDeckFileFromOS(pkgPath: string) {
+  const clean = (pkgPath || '').trim();
+  if (!clean) return;
+  if (profileGateOpen) {
+    pendingOpenPkgPath = clean;
+    return;
+  }
+  try {
+    const inspected = await InspectCraftDeckPackage(clean);
+    openImportPackageModal(
+      state.sysInfo,
+      (imported) => {
+        state.servers.push(imported);
+        state.selectedId = imported.id;
+        state.activeTab = 'console';
+        redrawSidebar();
+        renderWorkspace();
+      },
+      () => openGlobalSettings('accounts'),
+      inspected,
+    );
+  } catch (err) {
+    showToast(errorMessage(err), 'error', 6000);
+  }
+}
 
 function syncAssistantContext() {
   if (!assistantDrawer) return;
@@ -95,14 +130,15 @@ function syncAssistantContext() {
   });
 }
 
-function openGlobalSettings(initialTab: 'general' | 'appearance' | 'java' | 'assistant' = 'general') {
+function openGlobalSettings(initialTab: 'general' | 'accounts' | 'appearance' | 'java' | 'assistant' = 'general') {
   openSettingsModal(
     state.settings,
     state.media,
     state.javaList,
-    state.sysInfo.appVersion || '4.1.1',
+    state.sysInfo.appVersion || '4.2.0',
     (next) => {
       state.settings = next;
+      state.consoleHandle?.updateSettings?.(next);
       applyAppearance(state.settings, state.media);
       redrawSidebar();
       renderWorkspace();
@@ -121,6 +157,7 @@ function openGlobalSettings(initialTab: 'general' | 'appearance' | 'java' | 'ass
     },
     initialTab,
     state.sysInfo.traySupported !== false,
+    Boolean(state.sysInfo.connectLabEnabled),
   );
 }
 
@@ -201,9 +238,62 @@ function redrawSidebar() {
         syncAssistantContext();
         assistantDrawer?.toggle();
       },
+      onSwitchProfile: () => {
+        void openProfileSwitcher(true);
+      },
       onOpenSettings: (initialTab = 'general') => openGlobalSettings(initialTab),
     },
   );
+}
+
+async function openProfileSwitcher(canDismiss: boolean) {
+  let profilesState = state.profilesState;
+  try {
+    profilesState = await GetWorkspaceProfiles();
+    state.profilesState = profilesState;
+  } catch {
+    if (!profilesState) {
+      profilesState = new model.WorkspaceProfilesState({
+        activeProfileId: state.settings.activeProfileId || 'default',
+        profiles: [],
+        accountLoggedIn: Boolean(state.settings.accountProfile?.id),
+      });
+    }
+  }
+  profileGateOpen = true;
+  openProfileGate({
+    initialState: profilesState,
+    appVersion: state.sysInfo.appVersion || '4.2.0',
+    canDismiss,
+    onClose: () => {
+      profileGateOpen = false;
+    },
+    onStateChange: (nextState) => {
+      state.profilesState = nextState;
+      if (state.settings.profiles) {
+        state.settings.activeProfileId = nextState.activeProfileId;
+        state.settings.profiles = nextState.profiles.map((p) => new model.WorkspaceProfile(p));
+      }
+      redrawSidebar();
+    },
+    onSelect: (res) => {
+      profileGateOpen = false;
+      state.settings = res.settings;
+      state.servers = res.servers || [];
+      state.profilesState = res.state;
+      state.selectedId = null;
+      applyAppearance(state.settings, state.media);
+      setLanguage(state.settings.language || 'es');
+      redrawSidebar();
+      renderWorkspace();
+      syncAssistantContext();
+      if (pendingOpenPkgPath) {
+        const nextPkg = pendingOpenPkgPath;
+        pendingOpenPkgPath = '';
+        window.setTimeout(() => void openCraftDeckFileFromOS(nextPkg), 250);
+      }
+    },
+  });
 }
 
 function handleNewServer(opts?: CreateWizardOptions) {
@@ -211,6 +301,9 @@ function handleNewServer(opts?: CreateWizardOptions) {
     state.sysInfo,
     async (created) => {
       state.servers.push(created);
+      if (created.customIcon) {
+        state.media = (await GetAllCustomMedia().catch(() => state.media)) || state.media;
+      }
       state.javaList = (await DetectJavaInstallations().catch(() => state.javaList)) || state.javaList;
       state.selectedId = created.id;
       state.activeTab = 'console';
@@ -221,28 +314,18 @@ function handleNewServer(opts?: CreateWizardOptions) {
   );
 }
 
-async function handleImportServer() {
-  try {
-    const dir = await BrowseDirectory(t('header.importDialogTitle'), state.sysInfo.defaultBaseDir);
-    if (!dir) return;
-    const baseName = dir.split(/[\\/]/).filter(Boolean).pop() || t('header.importDefaultName');
-    const promptRes = await showPromptDialog({
-      title: t('header.importModalTitle'),
-      label: t('header.importNameLabel'),
-      initialValue: baseName,
-      confirmText: t('nav.import'),
-    });
-    if (!promptRes) return;
-    const imported = await ImportServer(promptRes.value, dir);
-    state.servers.push(imported);
-    state.selectedId = imported.id;
-    state.activeTab = 'console';
-    showToast(t('header.importSuccess', { name: imported.name }), 'success');
-    redrawSidebar();
-    renderWorkspace();
-  } catch (err) {
-    showToast(errorMessage(err), 'error', 5000);
-  }
+function handleImportServer() {
+  openImportPackageModal(
+    state.sysInfo,
+    (imported) => {
+      state.servers.push(imported);
+      state.selectedId = imported.id;
+      state.activeTab = 'console';
+      redrawSidebar();
+      renderWorkspace();
+    },
+    () => openGlobalSettings('accounts'),
+  );
 }
 
 function openQuickIconModal(inst: model.ServerInstance) {
@@ -344,7 +427,7 @@ function renderHeaderControls(inst: model.ServerInstance) {
 
     const stopBtn = el(
       'button',
-      { className: 'btn btn-danger', disabled: st.stopping },
+      { className: `btn btn-danger${st.stopping ? ' btn-loading' : ''}`, disabled: st.stopping },
       icon('stop', 13),
       st.stopping ? t('status.stopping') : t('header.stopBtn'),
     ) as HTMLButtonElement;
@@ -508,6 +591,11 @@ async function renderActiveTab(inst: model.ServerInstance) {
         redrawSidebar();
         renderWorkspace();
       },
+      () => openExportPackageModal(
+        inst,
+        () => getStatusFor(inst.id, inst.memoryMB).running,
+        () => openGlobalSettings('accounts'),
+      ),
     );
     if (state.pendingScrollToDataPacks && seq === tabMountSeq && state.activeTab === 'worlds') {
       state.pendingScrollToDataPacks = false;
@@ -526,6 +614,8 @@ async function renderActiveTab(inst: model.ServerInstance) {
         if (idx >= 0) state.servers[idx] = updated;
       },
       state.sysInfo.platform || 'windows',
+      state.settings.showLegacyTunnels !== false,
+      Boolean(state.sysInfo.connectLabEnabled),
     );
     if (seq === tabMountSeq) {
       state.networkHandle = handle;
@@ -576,6 +666,15 @@ async function renderActiveTab(inst: model.ServerInstance) {
       (refreshedJdks) => {
         state.javaList = refreshedJdks;
         redrawSidebar();
+      },
+      () => openExportPackageModal(
+        inst,
+        () => getStatusFor(inst.id, inst.memoryMB).running,
+        () => openGlobalSettings('accounts'),
+      ),
+      state.settings,
+      (next) => {
+        state.settings = next;
       },
     );
   }
@@ -768,15 +867,42 @@ function renderWorkspace() {
 }
 
 async function bootstrap() {
+  installGlobalButtonProgress();
   const root = document.getElementById('app')!;
   sidebarEl = el('aside', { className: 'sidebar' });
   workspaceEl = el('main', { className: 'workspace' });
   root.appendChild(el('div', { className: 'shell' }, sidebarEl, workspaceEl));
 
   EventsOn('server:console', (ev: ConsoleEventPayload) => {
-    if (ev && ev.serverId === state.selectedId && state.activeTab === 'console' && state.consoleHandle) {
-      state.consoleHandle.appendLines(ev.lines || []);
-      const hasErr = (ev.lines || []).some((l) => l.level === 'error' || l.level === 'warn');
+    if (!ev || !ev.serverId) return;
+    const lines = ev.lines || [];
+    const vol = state.settings.soundVolume || 70;
+    if (state.settings.soundEnabled && lines.length > 0) {
+      const inGrace = Date.now() - (serverStartedAt[ev.serverId] || 0) < 12000;
+      const isSelected = ev.serverId === state.selectedId;
+      for (const l of lines) {
+        const kind = classifyConsoleLineForSound(l);
+        if (!kind) continue;
+        if (kind === 'ready') {
+          if (!serverReadyNotified[ev.serverId]) {
+            serverReadyNotified[ev.serverId] = true;
+            if (isSoundCategoryEnabled(state.settings, 'ready')) {
+              playEventSound('ready', true, vol);
+            }
+          }
+          continue;
+        }
+        if (!isSelected) continue;
+        if ((kind === 'warn' || kind === 'error') && inGrace) continue;
+        if (isSoundCategoryEnabled(state.settings, kind)) {
+          playEventSound(kind, true, vol);
+        }
+      }
+    }
+
+    if (ev.serverId === state.selectedId && state.activeTab === 'console' && state.consoleHandle) {
+      state.consoleHandle.appendLines(lines);
+      const hasErr = lines.some((l) => l.level === 'error' || l.level === 'warn');
       if (hasErr && diagDebounceTimer === null) {
         const srvId = ev.serverId;
         diagDebounceTimer = window.setTimeout(() => {
@@ -798,19 +924,37 @@ async function bootstrap() {
     const stateChanged =
       !prev || prev.running !== st.running || prev.stopping !== st.stopping || prev.playerCount !== st.playerCount;
 
-    // Optional sound & toast alerts for live server events
+    // Optional studio SFX & toast alerts for live server lifecycle events
     if (prev) {
       const srvName = state.servers.find((s) => s.id === st.serverId)?.name || st.serverId;
-      if (!prev.running && st.running && state.settings.notifyOnStart) {
-        playEventSound('start', Boolean(state.settings.soundEnabled));
-      } else if (st.running && prev.running && st.playerCount > prev.playerCount && state.settings.notifyOnPlayerJoin) {
-        playEventSound('join', Boolean(state.settings.soundEnabled));
-        const newest = (st.players || []).find((p) => !(prev.players || []).includes(p));
-        if (newest) {
-          showToast(t('alerts.playerJoined', { player: newest, server: srvName }), 'info', 3200);
+      const vol = state.settings.soundVolume || 70;
+      if (!prev.running && st.running) {
+        serverStartedAt[st.serverId] = Date.now();
+        serverReadyNotified[st.serverId] = false;
+      } else if (st.running && prev.running && st.playerCount > prev.playerCount) {
+        if (isSoundCategoryEnabled(state.settings, 'join')) {
+          playEventSound('join', true, vol);
         }
-      } else if (prev.running && !st.running && !prev.stopping && st.exitMessage && state.settings.notifyOnCrash) {
-        playEventSound('crash', Boolean(state.settings.soundEnabled));
+        if (state.settings.notifyOnPlayerJoin) {
+          const newest = (st.players || []).find((p) => !(prev.players || []).includes(p));
+          if (newest) {
+            showToast(t('alerts.playerJoined', { player: newest, server: srvName }), 'info', 3200);
+          }
+        }
+      } else if (st.running && prev.running && st.playerCount < prev.playerCount) {
+        if (isSoundCategoryEnabled(state.settings, 'leave')) {
+          playEventSound('leave', true, vol);
+        }
+      } else if (prev.running && !st.running) {
+        if (!prev.stopping && st.exitMessage) {
+          if (isSoundCategoryEnabled(state.settings, 'crash')) {
+            playEventSound('crash', true, vol);
+          }
+        } else if (isSoundCategoryEnabled(state.settings, 'stop')) {
+          playEventSound('stop', true, vol);
+        }
+        delete serverStartedAt[st.serverId];
+        delete serverReadyNotified[st.serverId];
       }
     }
     if (stateChanged) {
@@ -849,6 +993,12 @@ async function bootstrap() {
     }
   });
 
+  EventsOn('connect:event', (ev: model.ConnectEvent) => {
+    if (state.activeTab === 'network' && state.networkHandle) {
+      state.networkHandle.updateConnect(ev);
+    }
+  });
+
   EventsOn('app:notify', (payload: { level?: string; message?: string }) => {
     if (payload?.message) {
       showToast(payload.message, (payload.level as ToastType) || 'info', 4500);
@@ -873,8 +1023,38 @@ async function bootstrap() {
     }
   });
 
+  EventsOn('account:status', (as: model.AccountStatus) => {
+    const prevKey = `${state.settings.accountProfile?.id || ''}|${state.settings.accountProfile?.displayName || ''}|${state.settings.accountProfile?.minecraftUuid || ''}|${state.settings.accountProfile?.avatarUrl || ''}|${state.settings.updateChannel || ''}`;
+    if (as?.profile?.id) {
+      state.settings.accountProfile = as.profile;
+      state.settings.updateChannel = as.profile.betaChannel ? 'beta' : 'stable';
+    } else if (as && as.loggedIn === false) {
+      state.settings.accountProfile = undefined;
+      state.settings.updateChannel = 'stable';
+    }
+    const nextKey = `${state.settings.accountProfile?.id || ''}|${state.settings.accountProfile?.displayName || ''}|${state.settings.accountProfile?.minecraftUuid || ''}|${state.settings.accountProfile?.avatarUrl || ''}|${state.settings.updateChannel || ''}`;
+    if (prevKey !== nextKey) {
+      redrawSidebar();
+      if (state.selectedId === null) {
+        renderWorkspace();
+      }
+    }
+  });
+
+  EventsOn('profiles:changed', (ps: model.WorkspaceProfilesState) => {
+    if (!ps || !Array.isArray(ps.profiles)) return;
+    state.profilesState = ps;
+    state.settings.activeProfileId = ps.activeProfileId;
+    state.settings.profiles = ps.profiles.map((p) => new model.WorkspaceProfile(p));
+    redrawSidebar();
+  });
+
+  EventsOn('package:open-file', (pkgPath: string) => {
+    if (pkgPath) void openCraftDeckFileFromOS(pkgPath);
+  });
+
   try {
-    const [servers, statuses, javaList, sysInfo, settings, media, tunnel] = await Promise.all([
+    const [servers, statuses, javaList, sysInfo, settings, media, tunnel, profilesState, initialPkg] = await Promise.all([
       ListServers(),
       GetAllStatuses(),
       DetectJavaInstallations(),
@@ -882,7 +1062,12 @@ async function bootstrap() {
       GetAppSettings(),
       GetAllCustomMedia().catch(() => ({} as Record<string, string>)),
       GetTunnelStatus().catch(() => null),
+      GetWorkspaceProfiles().catch(() => null),
+      ConsumePendingPackagePath().catch(() => ''),
     ]);
+    if (initialPkg) {
+      pendingOpenPkgPath = initialPkg;
+    }
     state.servers = servers || [];
     state.statuses = statuses || {};
     state.javaList = javaList || [];
@@ -890,6 +1075,7 @@ async function bootstrap() {
     state.settings = settings;
     state.media = media || {};
     state.tunnel = tunnel;
+    state.profilesState = profilesState;
 
     applyAppearance(settings, state.media);
     setLanguage(settings.language || 'es');
@@ -911,6 +1097,7 @@ async function bootstrap() {
 
   redrawSidebar();
   renderWorkspace();
+  void openProfileSwitcher(false);
 
   assistantDrawer = mountAssistantDrawer(
     root,
