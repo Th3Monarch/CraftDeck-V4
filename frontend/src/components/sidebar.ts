@@ -35,7 +35,7 @@ export function renderSidebar(
       'div',
       {},
       el('div', { className: 'brand-title' }, 'CraftDeck'),
-      el('div', { className: 'brand-sub' }, `v${sysInfo.appVersion || '4.0.0'}`),
+      el('div', { className: 'brand-sub' }, `v${sysInfo.appVersion || '4.2.1'}`),
     ),
   );
   brand.addEventListener('click', cb.onGoHome);

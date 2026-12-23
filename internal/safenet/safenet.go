@@ -6,24 +6,89 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 )
 
-// IsForbiddenIP reports whether ip is nil, loopback, private, link-local, multicast, or unspecified.
+var forbiddenPrefixes = mustParsePrefixes([]string{
+	// IPv4 special-purpose, private, loopback, link-local, CGNAT (RFC 6598), multicast, reserved.
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.0.0.0/24",
+	"192.0.2.0/24",
+	"192.88.99.0/24",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"198.51.100.0/24",
+	"203.0.113.0/24",
+	"224.0.0.0/4",
+	"240.0.0.0/4",
+	// IPv6 special-purpose, unspecified, loopback, NAT64, IPv4-translated, 6to4, Teredo, docs, ULA, link-local, site-local, multicast.
+	"::/128",
+	"::1/128",
+	"::ffff:0:0:0/96",
+	"64:ff9b::/96",
+	"64:ff9b:1::/48",
+	"100::/64",
+	"2001::/32",
+	"2001:2::/48",
+	"2001:db8::/32",
+	"2002::/16",
+	"fc00::/7",
+	"fe80::/10",
+	"fec0::/10",
+	"ff00::/8",
+})
+
+func mustParsePrefixes(raw []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, s := range raw {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}
+
+func isForbiddenAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.WithZone("").Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, p := range forbiddenPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsForbiddenIP reports whether ip is nil, loopback, private, link-local, CGNAT (100.64.0.0/10),
+// multicast, unspecified, documentation, NAT64, or any other non-public/reserved range.
 func IsForbiddenIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	// Block CGNAT 100.64.0.0/10 and IPv6 benchmarking/documentation if needed? Keep standard checks + unique local already in IsPrivate.
-	return false
+	return isForbiddenAddr(addr)
+}
+
+func parseIPLiteral(host string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr, true
 }
 
 // HostMatchesAllowlist checks if host matches any entry in allowed (exact match or ".suffix" subdomain match).
@@ -73,7 +138,7 @@ func ValidateHTTPSURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") {
 		return nil, fmt.Errorf("host local no permitido: %s", host)
 	}
-	if ip := net.ParseIP(host); ip != nil && IsForbiddenIP(ip) {
+	if addr, ok := parseIPLiteral(host); ok && isForbiddenAddr(addr) {
 		return nil, fmt.Errorf("dirección IP privada o de red local no permitida: %s", host)
 	}
 	if len(allowedHosts) > 0 && !HostMatchesAllowlist(host, allowedHosts) {
@@ -83,7 +148,7 @@ func ValidateHTTPSURL(rawURL string, allowedHosts []string) (*url.URL, error) {
 }
 
 // NewSafeTransport constructs an HTTP transport that resolves DNS up front and refuses connections
-// to loopback, private, link-local, multicast, or unspecified IP addresses.
+// to loopback, private, link-local, CGNAT, multicast, unspecified, or reserved IP addresses.
 func NewSafeTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	if responseHeaderTimeout <= 0 {
 		responseHeaderTimeout = 30 * time.Second
@@ -104,11 +169,11 @@ func NewSafeTransport(responseHeaderTimeout time.Duration) *http.Transport {
 			if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") {
 				return nil, fmt.Errorf("conexión bloqueada a host local: %s", host)
 			}
-			if ip := net.ParseIP(host); ip != nil {
-				if IsForbiddenIP(ip) {
-					return nil, fmt.Errorf("conexión bloqueada a IP no pública: %s", ip.String())
+			if parsed, ok := parseIPLiteral(host); ok {
+				if isForbiddenAddr(parsed) {
+					return nil, fmt.Errorf("conexión bloqueada a IP no pública: %s", parsed.String())
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				return dialer.DialContext(ctx, network, net.JoinHostPort(parsed.Unmap().String(), port))
 			}
 			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 			if err != nil {

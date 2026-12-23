@@ -125,7 +125,7 @@ export function openCreateWizard(
     memoryMB: Math.min(4096, sysInfo.recommendedMaxMB || 4096),
     port: 25565,
     onlineMode: true,
-    acceptEula: true,
+    acceptEula: false,
     downloadClient: false,
     javaPath: '',
     loadingVersions: false,

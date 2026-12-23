@@ -250,6 +250,7 @@ func (s *Service) Status() model.GoogleDriveStatus {
 		AvatarURL:       s.session.AvatarURL,
 		FolderName:      FolderName,
 		StorageBackend:  s.store.BackendName(),
+		StorageWarning:  s.store.StorageWarning(),
 		ClientIDHint:    maskClientID(cid),
 	}
 }

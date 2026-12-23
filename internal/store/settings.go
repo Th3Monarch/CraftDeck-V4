@@ -13,6 +13,7 @@ import (
 
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/paths"
+	"minecraft-server-manager/internal/safefs"
 )
 
 const SettingsSchemaVersion = 8
@@ -416,9 +417,11 @@ func (ss *SettingsStore) Get() model.AppSettings {
 }
 
 func (ss *SettingsStore) writeLocked(next model.AppSettings) error {
-	if err := os.MkdirAll(filepath.Dir(ss.filePath), 0o700); err != nil {
+	dir := filepath.Dir(ss.filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	_ = safefs.RestrictPrivatePath(dir, true)
 	payload := persistedSettings{
 		SchemaVersion: SettingsSchemaVersion,
 		AppSettings:   next,
@@ -427,12 +430,32 @@ func (ss *SettingsStore) writeLocked(next model.AppSettings) error {
 	if err != nil {
 		return err
 	}
-	tmp := ss.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".settings-*.tmp")
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(ss.filePath)
-	return os.Rename(tmp, ss.filePath)
+	tmp := f.Name()
+	_ = safefs.RestrictPrivatePath(tmp, false)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := safefs.ReplaceFile(tmp, ss.filePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = safefs.RestrictPrivatePath(ss.filePath, false)
+	return nil
 }
 
 // Save validates and persists updated settings.

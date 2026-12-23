@@ -601,9 +601,15 @@ func verifyAncestorNotSymlinkEscape(baseDir, targetPath string) error {
 	if err != nil {
 		return err
 	}
+	if fi, lerr := os.Lstat(targetPath); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return errors.New("enlace simbólico en destino bloqueado por seguridad")
+	}
 	cur := targetPath
 	for {
-		if _, lerr := os.Lstat(cur); lerr == nil {
+		if fi, lerr := os.Lstat(cur); lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return errors.New("enlace simbólico en ruta destino bloqueado por seguridad")
+			}
 			realCur, rerr := filepath.EvalSymlinks(cur)
 			if rerr != nil {
 				return rerr

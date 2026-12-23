@@ -79,7 +79,7 @@ Olvídate de crear archivos `start.bat`, pelear con versiones incompatibles de J
 1. Descarga **`CraftDeck-Setup-vX.Y.Z.exe`** (instalador recomendado por usuario en `%LOCALAPPDATA%\Programs\CraftDeck`, sin UAC, auto-actualizable y preserva tus servidores/datos al desinstalar) o **`CraftDeck-Portable-vX.Y.Z.exe`** desde la **[Página Oficial de Descargas](https://craftdeck.space/)** o **[GitHub Releases](https://github.com/Th3Monarch/CraftDeck-V4/releases/latest)**.
 2. *(Opcional)* Verifica su integridad en PowerShell comparándolo con `SHA256SUMS.txt`:
    ```powershell
-   Get-FileHash ".\CraftDeck-Setup-v4.2.0.exe" -Algorithm SHA256
+   Get-FileHash ".\CraftDeck-Setup-v4.2.1.exe" -Algorithm SHA256
    ```
 
 ### Linux (x86_64 · Beta)

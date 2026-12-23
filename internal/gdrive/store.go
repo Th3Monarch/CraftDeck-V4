@@ -19,4 +19,5 @@ type sessionStore interface {
 	Save(s storedSession) error
 	Clear() error
 	BackendName() string
+	StorageWarning() string
 }

@@ -7,7 +7,7 @@ ManifestDPIAware true
 !include "LogicLib.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "4.2.0"
+  !define PRODUCT_VERSION "4.2.1"
 !endif
 !ifndef PRODUCT_VERSION_FOUR
   !define PRODUCT_VERSION_FOUR "${PRODUCT_VERSION}.0"

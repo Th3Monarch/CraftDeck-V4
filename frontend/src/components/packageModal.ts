@@ -457,6 +457,7 @@ export function openImportPackageModal(
 
   // Local .craftdeck state
   let inspected: model.PackageInspectResult | null = initialInspected || null;
+  let trustedLaunchConfirmed = false;
   let localName = initialInspected
     ? initialInspected.manifest.name || initialInspected.fileName.replace(/\.craftdeck$/i, '')
     : '';
@@ -585,6 +586,7 @@ export function openImportPackageModal(
           const res = await PickCraftDeckPackage();
           if (!res || !res.path) return;
           inspected = res;
+          trustedLaunchConfirmed = false;
           localName = res.manifest.name || res.fileName.replace(/\.craftdeck$/i, '');
           if (!localDestDir.trim()) {
             localDestDir = suggestDestDir(sysInfo.defaultBaseDir, localName);
@@ -626,6 +628,26 @@ export function openImportPackageModal(
           }
         });
 
+        const launchWarnings = inspected.launchWarnings || [];
+        let warningBox: HTMLElement | null = null;
+        if (launchWarnings.length > 0) {
+          const trustChk = el('input', { type: 'checkbox', checked: trustedLaunchConfirmed, disabled: busy }) as HTMLInputElement;
+          trustChk.addEventListener('change', () => {
+            trustedLaunchConfirmed = trustChk.checked;
+            if (activeImportBtn) {
+              activeImportBtn.disabled = busy || !inspected || !localDestDir.trim() || !trustedLaunchConfirmed;
+            }
+          });
+          warningBox = el(
+            'div',
+            { className: 'alert alert-warn', style: 'display:flex;flex-direction:column;gap:6px;' },
+            el('strong', {}, t('pkg.untrustedLaunchTitle')),
+            el('div', { className: 'field-hint' }, t('pkg.untrustedLaunchDesc')),
+            ...launchWarnings.map((w) => el('div', { className: 'field-hint', style: 'font-family:var(--mono, monospace);word-break:break-word;' }, `• ${w}`)),
+            el('label', { className: 'checkbox-line' }, trustChk, el('span', {}, t('pkg.untrustedLaunchConfirm'))),
+          );
+        }
+
         body.append(
           el(
             'div',
@@ -650,6 +672,11 @@ export function openImportPackageModal(
               el('span', { className: `badge ${m.options.includeEngine ? 'badge-ok' : 'badge-warn'}` }, m.options.includeEngine ? t('pkg.badgeEngineIncluded') : t('pkg.badgeEngineAuto')),
             ),
           ),
+        );
+        if (warningBox) {
+          body.append(warningBox);
+        }
+        body.append(
           el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('header.importNameLabel')), nameInput),
           el('div', { className: 'field' }, el('label', { className: 'field-label' }, t('pkg.destFolderLabel')), el('div', { className: 'input-row' }, destInput, browseBtn)),
           progress.wrap,
@@ -658,12 +685,13 @@ export function openImportPackageModal(
 
       const closeBtn = el('button', { type: 'button', className: 'btn btn-ghost', disabled: busy }, t('common.close'));
       closeBtn.addEventListener('click', close);
+      const needsLaunchConfirm = Boolean(inspected?.launchWarnings?.length) && !trustedLaunchConfirmed;
       const importBtn = el(
         'button',
         {
           type: 'button',
           className: `btn btn-primary${busy ? ' btn-loading' : ''}${busy && lastPercent !== null ? ' has-progress' : ''}`,
-          disabled: busy || !inspected || !localDestDir.trim(),
+          disabled: busy || !inspected || !localDestDir.trim() || needsLaunchConfirm,
         },
         icon('download', 14),
         t('pkg.importNowBtn'),
@@ -839,6 +867,13 @@ export function openImportPackageModal(
       activeImportBtn = importBtn;
       importBtn.addEventListener('click', async () => {
         if (!selectedDriveFile || !driveDestDir.trim() || busy) return;
+        const confirmed = await showConfirmDialog({
+          title: t('pkg.driveUntrustedConfirmTitle'),
+          message: t('pkg.driveUntrustedConfirmMsg', { name: selectedDriveFile.name }),
+          confirmText: t('pkg.importFromDriveBtn'),
+          cancelText: t('common.cancel'),
+        });
+        if (!confirmed.confirmed) return;
         busy = true;
         lastPercent = null;
         progress.reset();

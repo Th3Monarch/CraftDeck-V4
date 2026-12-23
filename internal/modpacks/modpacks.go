@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"minecraft-server-manager/internal/downloader"
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/modrinth"
+	"minecraft-server-manager/internal/safefs"
 	"minecraft-server-manager/internal/safenet"
 )
 
@@ -213,7 +213,7 @@ func (s *Service) InspectLocal(filePath string) (model.ModpackMeta, error) {
 		return model.ModpackMeta{}, fmt.Errorf("no se pudo abrir el archivo: %w", err)
 	}
 	if info.IsDir() || info.Size() <= 0 || info.Size() > maxArchiveBytes {
-		return model.ModpackMeta{}, errors.New("archivo de Modpack inválido o demasiado grande (máx 1 GB)")
+		return model.ModpackMeta{}, errors.New("archivo de Modpack inválido o demasiado grande (máx 4 GB)")
 	}
 
 	zr, err := zip.OpenReader(clean)
@@ -1472,6 +1472,11 @@ func (s *Service) fetchAndVerifyOnce(ctx context.Context, rawURL, destPath, alg,
 	tmpPath := out.Name()
 
 	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxSingleExtractBytes+1))
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return false, 0, err
+	}
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
@@ -1491,8 +1496,12 @@ func (s *Service) fetchAndVerifyOnce(ctx context.Context, rawURL, destPath, alg,
 		_ = os.Remove(tmpPath)
 		return true, 0, fmt.Errorf("falló la verificación %s", strings.ToUpper(alg))
 	}
-	_ = os.Remove(destPath)
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	// Reject target symlinks immediately before atomic replacement (never delete destPath first).
+	if fi, lerr := os.Lstat(destPath); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(tmpPath)
+		return false, 0, fmt.Errorf("enlace simbólico bloqueado por seguridad en destino: %s", filepath.Base(destPath))
+	}
+	if err := safefs.ReplaceFile(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return false, 0, err
 	}
@@ -1622,15 +1631,19 @@ func (s *Service) downloadCurseForgeManifestModsWithExpected(
 		if rf.SHA1 == "" {
 			return 0, expectedMods, nil, fmt.Errorf("el archivo %s de CurseForge no incluye hash SHA-1", rf.FileName)
 		}
-		baseName := filepath.Base(strings.TrimSpace(rf.FileName))
-		if baseName == "" || strings.ContainsAny(baseName, `/\`) || strings.Contains(baseName, "..") || blockedExts[strings.ToLower(filepath.Ext(baseName))] {
+		baseName := strings.TrimSpace(rf.FileName)
+		if baseName == "" || strings.ContainsAny(baseName, `/\:`+"\x00") || baseName == "." || strings.Contains(baseName, "..") || blockedExts[strings.ToLower(filepath.Ext(baseName))] {
 			continue
+		}
+		destPath, rerr := resolveSafeChildPath(modsDir, baseName)
+		if rerr != nil {
+			return 0, expectedMods, nil, rerr
 		}
 		expectedMods[strings.ToLower(baseName)] = true
 		jobs = append(jobs, downloadJob{
 			rf:       rf,
 			baseName: baseName,
-			destPath: filepath.Join(modsDir, baseName),
+			destPath: destPath,
 		})
 	}
 
@@ -2000,15 +2013,21 @@ func clearServerModsDir(modsDir string) error {
 }
 
 func pruneStaleModsDir(modsDir string, keep map[string]bool) error {
+	if fi, lerr := os.Lstat(modsDir); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return errors.New("el directorio mods es un enlace simbólico bloqueado por seguridad")
+		}
+	} else if os.IsNotExist(lerr) {
+		return os.MkdirAll(modsDir, 0o755)
+	} else {
+		return lerr
+	}
 	entries, err := os.ReadDir(modsDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return os.MkdirAll(modsDir, 0o755)
-		}
 		return err
 	}
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		low := strings.ToLower(e.Name())
@@ -2016,7 +2035,9 @@ func pruneStaleModsDir(modsDir string, keep map[string]bool) error {
 			continue
 		}
 		if strings.HasSuffix(low, ".jar") || strings.HasSuffix(low, ".jar.disabled") {
-			_ = os.Remove(filepath.Join(modsDir, e.Name()))
+			if _, rerr := resolveSafeChildPath(modsDir, e.Name()); rerr == nil {
+				_ = os.Remove(filepath.Join(modsDir, e.Name()))
+			}
 		}
 	}
 	return nil
@@ -2057,6 +2078,15 @@ func extractArchiveEntriesWithProgress(zr *zip.Reader, destDir string, prefixes 
 		}
 	}
 
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return 0, err
+	}
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+
 	var totalBytes int64
 	applied := 0
 	totalEntries := len(zr.File)
@@ -2088,52 +2118,49 @@ func extractArchiveEntriesWithProgress(zr *zip.Reader, destDir string, prefixes 
 			}
 		}
 
-		relOut = strings.Trim(relOut, "/")
+		relOut = strings.TrimRight(relOut, "/")
 		if relOut == "" || f.FileInfo().IsDir() {
 			continue
 		}
 
+		// Validate path safety BEFORE filtering blocked extensions so traversal/Zip-Slip is always rejected.
+		relClean, err := safefs.ValidateRelPath(relOut)
+		if err != nil {
+			return applied, fmt.Errorf("ruta no permitida en Modpack (%q): %w", f.Name, err)
+		}
+
 		// Safely skip scripts/executables (e.g. start.bat, run.sh) included in CurseForge Server Packs
-		// instead of aborting extraction; zip-slip & path escapes are still strictly rejected below.
-		if blockedExts[strings.ToLower(filepath.Ext(relOut))] {
+		// instead of aborting extraction; zip-slip & path escapes are still strictly rejected above.
+		if blockedExts[strings.ToLower(filepath.Ext(relClean))] {
 			continue
 		}
 
-		target, err := resolveSafeChildPath(destDir, relOut)
-		if err != nil {
+		if _, err := resolveSafeChildPath(destDir, relClean); err != nil {
 			return applied, err
 		}
 
-		// Preserve existing server.properties / eula.txt so host port/settings are never overwritten.
-		lowRel := strings.ToLower(relOut)
+		// Preserve existing server.properties / eula.txt without following symlinks.
+		lowRel := strings.ToLower(relClean)
 		if protectedRootCfg[lowRel] {
-			if _, statErr := os.Stat(target); statErr == nil {
+			if fi, statErr := root.Lstat(relClean); statErr == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return applied, fmt.Errorf("enlace simbólico bloqueado por seguridad: %q", relClean)
+				}
 				continue
 			}
-		}
-
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return applied, err
 		}
 
 		rc, err := f.Open()
 		if err != nil {
 			return applied, err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			_ = rc.Close()
-			return applied, err
-		}
-		n, copyErr := io.Copy(out, io.LimitReader(rc, maxSingleExtractBytes+1))
-		_ = out.Close()
+		n, copyErr := safefs.WriteFileAtomicInRoot(root, relClean, rc, maxSingleExtractBytes, 0o644)
 		_ = rc.Close()
 		if copyErr != nil {
+			if errors.Is(copyErr, safefs.ErrFileTooLarge) {
+				return applied, errors.New("archivo dentro del Modpack excede el límite de 512 MB")
+			}
 			return applied, copyErr
-		}
-		if n > maxSingleExtractBytes {
-			_ = os.Remove(target)
-			return applied, errors.New("archivo dentro del Modpack excede el límite de 512 MB")
 		}
 		totalBytes += n
 		if totalBytes > maxExtractedBytes {
@@ -2149,36 +2176,17 @@ func extractArchiveEntriesWithProgress(zr *zip.Reader, destDir string, prefixes 
 }
 
 func resolveSafeChildPath(rootDir, rawRel string) (string, error) {
-	rel := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(rawRel), "\\", "/"), "./")
-	if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "\x00") || strings.Contains(rel, "..") {
-		return "", fmt.Errorf("ruta no permitida en Modpack: %q", rawRel)
-	}
-	if len(rel) >= 2 && rel[1] == ':' {
-		return "", fmt.Errorf("ruta absoluta no permitida en Modpack: %q", rawRel)
+	rel, err := safefs.ValidateRelPath(rawRel)
+	if err != nil {
+		return "", fmt.Errorf("ruta no permitida en Modpack: %q (%w)", rawRel, err)
 	}
 	ext := strings.ToLower(filepath.Ext(rel))
 	if blockedExts[ext] {
 		return "", fmt.Errorf("archivo ejecutable bloqueado por seguridad en Modpack: %q", rawRel)
 	}
-
-	absRoot, err := filepath.Abs(rootDir)
+	joined, err := safefs.CheckNoSymlinkPath(rootDir, rel)
 	if err != nil {
-		return "", err
-	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		realRoot = absRoot
-	}
-	joined := filepath.Join(realRoot, filepath.FromSlash(rel))
-	sep := string(os.PathSeparator)
-	if runtime.GOOS == "windows" {
-		if !strings.HasPrefix(strings.ToLower(joined), strings.ToLower(realRoot)+sep) {
-			return "", fmt.Errorf("ruta fuera del directorio del servidor: %q", rawRel)
-		}
-	} else {
-		if !strings.HasPrefix(joined, realRoot+sep) {
-			return "", fmt.Errorf("ruta fuera del directorio del servidor: %q", rawRel)
-		}
+		return "", fmt.Errorf("ruta insegura en Modpack (%q): %w", rawRel, err)
 	}
 	return joined, nil
 }

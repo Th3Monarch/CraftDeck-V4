@@ -19,6 +19,7 @@ import (
 	"github.com/shirou/gopsutil/v4/disk"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safefs"
 	"minecraft-server-manager/internal/serverfiles"
 )
 
@@ -193,7 +194,7 @@ func isContainedPath(root, target string) bool {
 				return false
 			}
 			if r, rerr := filepath.EvalSymlinks(parent); rerr == nil {
-				rel, relErr := filepath.Rel(cur, absTarget)
+				rel, relErr := filepath.Rel(parent, absTarget)
 				if relErr != nil {
 					return false
 				}
@@ -456,11 +457,11 @@ func ExportPackage(
 			)
 		}
 	}
-	tmpPath := destPath + ".tmp"
-	outFile, err := os.Create(tmpPath)
+	outFile, err := os.CreateTemp(filepath.Dir(destPath), ".craftdeck-export-*.tmp")
 	if err != nil {
 		return model.CraftDeckManifest{}, 0, err
 	}
+	tmpPath := outFile.Name()
 
 	cleanupTmp := func() {
 		_ = outFile.Close()
@@ -496,8 +497,15 @@ func ExportPackage(
 			return model.CraftDeckManifest{}, 0, ctx.Err()
 		}
 
+		src, oerr := os.Open(it.absPath)
+		if oerr != nil {
+			// Skip unreadable locked files BEFORE calling CreateHeader so we never emit 0-byte corrupt entries.
+			continue
+		}
+
 		hdr, herr := zip.FileInfoHeader(it.info)
 		if herr != nil {
+			_ = src.Close()
 			continue
 		}
 		hdr.Name = it.relPath
@@ -510,15 +518,10 @@ func ExportPackage(
 
 		ew, ewErr := zw.CreateHeader(hdr)
 		if ewErr != nil {
+			_ = src.Close()
 			_ = zw.Close()
 			cleanupTmp()
 			return model.CraftDeckManifest{}, 0, ewErr
-		}
-
-		src, oerr := os.Open(it.absPath)
-		if oerr != nil {
-			// Skip unreadable locked files rather than aborting entire package
-			continue
 		}
 		n, copyErr := io.CopyBuffer(ew, src, buf)
 		_ = src.Close()
@@ -561,13 +564,24 @@ func ExportPackage(
 		cleanupTmp()
 		return model.CraftDeckManifest{}, 0, err
 	}
+	if err := outFile.Sync(); err != nil {
+		cleanupTmp()
+		return model.CraftDeckManifest{}, 0, err
+	}
 	if err := outFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return model.CraftDeckManifest{}, 0, err
 	}
 
-	_ = os.Remove(destPath)
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	// Verify archive directory integrity before atomically replacing any existing destination file.
+	if vr, verr := zip.OpenReader(tmpPath); verr != nil {
+		_ = os.Remove(tmpPath)
+		return model.CraftDeckManifest{}, 0, fmt.Errorf("el paquete generado no pasó la verificación ZIP: %w", verr)
+	} else {
+		_ = vr.Close()
+	}
+
+	if err := safefs.ReplaceFile(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return model.CraftDeckManifest{}, 0, err
 	}
@@ -591,8 +605,11 @@ func readManifestFromZip(zr *zip.ReadCloser) (model.CraftDeckManifest, error) {
 			if err := json.NewDecoder(io.LimitReader(rc, maxManifestBytes)).Decode(&m); err != nil {
 				return model.CraftDeckManifest{}, fmt.Errorf("manifest de .craftdeck inválido: %w", err)
 			}
-			if m.Format != PackageFormat || m.Version < 1 {
-				return model.CraftDeckManifest{}, errors.New("este archivo no es un paquete válido de CraftDeck (.craftdeck)")
+			if m.Format != PackageFormat || m.Version < 1 || m.Version > PackageVersion {
+				return model.CraftDeckManifest{}, errors.New("este archivo no es un paquete compatible de CraftDeck (.craftdeck)")
+			}
+			if verr := model.ValidateManifestLaunchConfig(m); verr != nil {
+				return model.CraftDeckManifest{}, fmt.Errorf("configuración de lanzamiento inválida en .craftdeck: %w", verr)
 			}
 			return m, nil
 		}
@@ -616,30 +633,63 @@ func InspectPackage(pkgPath string) (model.PackageInspectResult, error) {
 	if err != nil {
 		return model.PackageInspectResult{}, err
 	}
+	if _, err := validateArchiveEntries(zr); err != nil {
+		return model.PackageInspectResult{}, err
+	}
 	return model.PackageInspectResult{
-		Path:      pkgPath,
-		FileName:  filepath.Base(pkgPath),
-		SizeBytes: fi.Size(),
-		Manifest:  manifest,
+		Path:           pkgPath,
+		FileName:       filepath.Base(pkgPath),
+		SizeBytes:      fi.Size(),
+		Manifest:       manifest,
+		LaunchWarnings: model.UntrustedLaunchWarnings(manifest),
 	}, nil
 }
 
-func validateZipEntryPath(name string) (string, error) {
-	if strings.ContainsRune(name, '\x00') {
-		return "", errors.New("entrada inválida con byte nulo")
+func validateArchiveEntries(zr *zip.ReadCloser) (int64, error) {
+	if len(zr.File) > maxEntries+10 {
+		return 0, fmt.Errorf("el paquete supera el límite de %d archivos", maxEntries)
 	}
-	norm := strings.ReplaceAll(name, "\\", "/")
-	if strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':') {
-		return "", fmt.Errorf("ruta absoluta no permitida en paquete: %s", name)
+	seenLower := make(map[string]string, len(zr.File))
+	var totalUncompressed int64
+	for _, f := range zr.File {
+		if strings.EqualFold(filepath.ToSlash(f.Name), ManifestFileName) {
+			continue
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		relClean, verr := validateZipEntryPath(f.Name)
+		if verr != nil {
+			return 0, verr
+		}
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		low := strings.ToLower(filepath.ToSlash(relClean))
+		if prev, dup := seenLower[low]; dup {
+			return 0, fmt.Errorf("el paquete contiene entradas duplicadas o en colisión: %q y %q", prev, f.Name)
+		}
+		seenLower[low] = f.Name
+		if f.UncompressedSize64 > maxSingleFileBytes {
+			return 0, fmt.Errorf("archivo demasiado grande en el paquete: %s", f.Name)
+		}
+		totalUncompressed += int64(f.UncompressedSize64)
+		if totalUncompressed > maxTotalExtractBytes {
+			return 0, errors.New("el contenido descomprimido supera el límite de seguridad (64 GB)")
+		}
 	}
-	clean := filepath.Clean(filepath.FromSlash(norm))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("ruta insegura (Zip-Slip) bloqueada: %s", name)
-	}
-	return clean, nil
+	return totalUncompressed, nil
 }
 
-// ImportPackage safely validates and extracts a .craftdeck package into an empty destination directory.
+func validateZipEntryPath(name string) (string, error) {
+	rel, err := safefs.ValidateRelPath(name)
+	if err != nil {
+		return "", fmt.Errorf("ruta insegura (Zip-Slip) bloqueada (%s): %w", name, err)
+	}
+	return filepath.FromSlash(rel), nil
+}
+
+// ImportPackage validates and extracts a .craftdeck package transactionally into destDir.
 func ImportPackage(
 	ctx context.Context,
 	pkgPath string,
@@ -648,12 +698,44 @@ func ImportPackage(
 	operation string,
 	onProgress ProgressFn,
 ) (model.ServerInstance, model.CraftDeckManifest, error) {
+	return ImportPackageTransactional(ctx, pkgPath, destDir, overrideName, operation, onProgress, nil)
+}
+
+// ImportPackageTransactional validates all ZIP entries up front, extracts strictly inside an
+// isolated staging directory using os.Root, runs optional prepareFn (e.g. engine reinstall),
+// and commits to destDir only after every step succeeds. On error or cancellation, staging
+// is removed and destDir is left completely untouched.
+func ImportPackageTransactional(
+	ctx context.Context,
+	pkgPath string,
+	destDir string,
+	overrideName string,
+	operation string,
+	onProgress ProgressFn,
+	prepareFn func(stagingDir string, inst *model.ServerInstance, manifest model.CraftDeckManifest) error,
+) (model.ServerInstance, model.CraftDeckManifest, error) {
 	destDir = filepath.Clean(strings.TrimSpace(destDir))
-	if destDir == "" || destDir == "." {
+	if destDir == "" || destDir == "." || filepath.Dir(destDir) == destDir {
 		return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("selecciona una carpeta destino válida")
 	}
-	if entries, err := os.ReadDir(destDir); err == nil && len(entries) > 0 {
-		return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("la carpeta destino debe estar vacía para importar un paquete .craftdeck")
+	destExistedEmpty := false
+	if fi, serr := os.Lstat(destDir); serr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("la carpeta destino no puede ser un enlace simbólico")
+		}
+		if !fi.IsDir() {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("la ruta destino ya existe y no es una carpeta")
+		}
+		entries, rerr := os.ReadDir(destDir)
+		if rerr != nil {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, rerr
+		}
+		if len(entries) > 0 {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("la carpeta destino debe estar vacía para importar un paquete .craftdeck")
+		}
+		destExistedEmpty = true
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return model.ServerInstance{}, model.CraftDeckManifest{}, serr
 	}
 	if operation == "" {
 		operation = "import-local"
@@ -669,95 +751,97 @@ func ImportPackage(
 	if err != nil {
 		return model.ServerInstance{}, model.CraftDeckManifest{}, err
 	}
-	if len(zr.File) > maxEntries+10 {
-		return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("el paquete supera el límite de %d archivos", maxEntries)
+	totalUncompressed, err := validateArchiveEntries(zr)
+	if err != nil {
+		return model.ServerInstance{}, model.CraftDeckManifest{}, err
 	}
 
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("no se pudo crear la carpeta destino: %w", err)
+	parentDir := filepath.Dir(destDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("no se pudo crear el directorio padre: %w", err)
+	}
+	if usage, uerr := disk.Usage(parentDir); uerr == nil && usage != nil && usage.Free > 0 && totalUncompressed > 0 {
+		needed := uint64(totalUncompressed) + 64*1024*1024
+		if needed > usage.Free {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf(
+				"espacio insuficiente para importar (necesitas aprox. %.2f GB libres y hay %.2f GB disponibles)",
+				float64(needed)/(1024*1024*1024),
+				float64(usage.Free)/(1024*1024*1024),
+			)
+		}
 	}
 
-	var totalUncompressed int64
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || strings.EqualFold(filepath.ToSlash(f.Name), ManifestFileName) {
-			continue
-		}
-		if f.UncompressedSize64 > maxSingleFileBytes {
-			return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("archivo demasiado grande en el paquete: %s", f.Name)
-		}
-		totalUncompressed += int64(f.UncompressedSize64)
+	stagingDir, err := os.MkdirTemp(parentDir, ".craftdeck-stage-*")
+	if err != nil {
+		return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("no se pudo crear carpeta temporal de staging: %w", err)
 	}
-	if totalUncompressed > maxTotalExtractBytes {
-		return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("el contenido descomprimido supera el límite de seguridad (64 GB)")
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	root, err := os.OpenRoot(stagingDir)
+	if err != nil {
+		return model.ServerInstance{}, model.CraftDeckManifest{}, err
 	}
 
 	var extractedBytes int64
 	lastEmit := time.Now()
 	startTime := time.Now()
-	buf := make([]byte, 1024*1024)
 	skipJars := !manifest.Options.IncludeEngine && !manifest.Options.IncludeAddons
 
 	for i, f := range zr.File {
 		if ctx.Err() != nil {
+			_ = root.Close()
 			return model.ServerInstance{}, model.CraftDeckManifest{}, ctx.Err()
 		}
 		if strings.EqualFold(filepath.ToSlash(f.Name), ManifestFileName) {
 			continue
 		}
-		// Never extract symlinks
+		// Never extract symlinks.
 		if f.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		relClean, verr := validateZipEntryPath(f.Name)
+		relSlash, verr := safefs.ValidateRelPath(f.Name)
 		if verr != nil {
-			return model.ServerInstance{}, model.CraftDeckManifest{}, verr
+			_ = root.Close()
+			return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("ruta insegura (Zip-Slip) bloqueada: %s", f.Name)
 		}
-		targetPath := filepath.Join(destDir, relClean)
-		if !isContainedPath(destDir, targetPath) {
-			return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("ruta fuera de la carpeta destino bloqueada: %s", f.Name)
-		}
-
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(targetPath, 0o755); err != nil {
+			if err := safefs.MkdirAllInRoot(root, relSlash); err != nil {
+				_ = root.Close()
 				return model.ServerInstance{}, model.CraftDeckManifest{}, err
 			}
 			continue
 		}
 
-		// Always drop dangerous OS executables on import
-		if isBlockedOSExt(targetPath) {
+		// Always drop dangerous OS executables on import.
+		if isBlockedOSExt(relSlash) {
 			continue
 		}
-		if skipJars && strings.HasSuffix(strings.ToLower(targetPath), ".jar") {
+		if skipJars && strings.HasSuffix(strings.ToLower(relSlash), ".jar") {
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-			return model.ServerInstance{}, model.CraftDeckManifest{}, err
-		}
 		rc, oerr := f.Open()
 		if oerr != nil {
+			_ = root.Close()
 			return model.ServerInstance{}, model.CraftDeckManifest{}, oerr
 		}
-		out, cerr := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if cerr != nil {
-			_ = rc.Close()
-			return model.ServerInstance{}, model.CraftDeckManifest{}, cerr
-		}
-
-		limited := io.LimitReader(rc, maxSingleFileBytes+1)
-		n, copyErr := io.CopyBuffer(out, limited, buf)
+		n, copyErr := safefs.WriteFileAtomicInRoot(root, relSlash, rc, maxSingleFileBytes, 0o644)
 		_ = rc.Close()
-		_ = out.Close()
 		if copyErr != nil {
+			_ = root.Close()
+			if errors.Is(copyErr, safefs.ErrFileTooLarge) {
+				return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("archivo excede el límite de seguridad: %s", f.Name)
+			}
 			return model.ServerInstance{}, model.CraftDeckManifest{}, copyErr
-		}
-		if n > maxSingleFileBytes {
-			_ = os.Remove(targetPath)
-			return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("archivo excede el límite de seguridad: %s", f.Name)
 		}
 		extractedBytes += n
 		if extractedBytes > maxTotalExtractBytes {
+			_ = root.Close()
 			return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("extracción cancelada: supera el límite de 64 GB")
 		}
 
@@ -787,6 +871,9 @@ func ImportPackage(
 				SpeedBps:       spd,
 			})
 		}
+	}
+	if err := root.Close(); err != nil {
+		return model.ServerInstance{}, model.CraftDeckManifest{}, err
 	}
 
 	name := strings.TrimSpace(overrideName)
@@ -823,7 +910,7 @@ func ImportPackage(
 		AccentColor:   manifest.AccentColor,
 		Tags:          manifest.Tags,
 		QuickCommands: manifest.QuickCommands,
-		Dir:           destDir,
+		Dir:           stagingDir,
 		Type:          manifest.ServerType,
 		MCVersion:     manifest.MCVersion,
 		Build:         manifest.Build,
@@ -837,5 +924,33 @@ func ImportPackage(
 		JavaPath:      "", // Always re-detect Java locally on the destination machine.
 		CreatedAt:     time.Now().Format(time.RFC3339),
 	}
+
+	if prepareFn != nil {
+		if err := prepareFn(stagingDir, &inst, manifest); err != nil {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, err
+		}
+	}
+
+	if destExistedEmpty {
+		entries, rerr := os.ReadDir(destDir)
+		if rerr != nil {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, rerr
+		}
+		if len(entries) > 0 {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, errors.New("la carpeta destino dejó de estar vacía durante la importación")
+		}
+		if rerr := os.Remove(destDir); rerr != nil {
+			return model.ServerInstance{}, model.CraftDeckManifest{}, rerr
+		}
+	}
+
+	if err := os.Rename(stagingDir, destDir); err != nil {
+		if destExistedEmpty {
+			_ = os.MkdirAll(destDir, 0o755)
+		}
+		return model.ServerInstance{}, model.CraftDeckManifest{}, fmt.Errorf("no se pudo mover el servidor importado al destino final: %w", err)
+	}
+	committed = true
+	inst.Dir = destDir
 	return inst, manifest, nil
 }

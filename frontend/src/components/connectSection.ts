@@ -154,13 +154,13 @@ export async function mountConnectSection(
           : cfg.edition === 'bedrock'
             ? t('connect.editionBedrock')
             : t('connect.editionJava');
-      const ok = await showConfirmDialog({
+      const res = await showConfirmDialog({
         title: t('connect.confirmShareTitle'),
         message: t('connect.confirmShareBody', { edition: editionName }),
         confirmText: t('connect.confirmShareBtn'),
         cancelText: t('common.cancel'),
       });
-      if (!ok) return;
+      if (!res.confirmed) return;
     }
 
     busy = true;

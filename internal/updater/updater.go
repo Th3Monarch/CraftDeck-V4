@@ -26,7 +26,7 @@ import (
 )
 
 // AppVersion holds the running CraftDeck build version (overridden via -ldflags in release builds).
-var AppVersion = "4.2.0"
+var AppVersion = "4.2.1"
 
 const (
 	craftDeckUpdatesAPI = "https://craftdeck.space/api/updates"
@@ -171,10 +171,11 @@ func ApplyServerUpdate(
 		AcceptEULA: true,
 	}
 
-	// Preserve existing server.properties by not overwriting them during update:
-	// Save a copy of server.properties bytes and restore them after InstallServer.
+	// Preserve existing server.properties and eula.txt verbatim during update (never auto-accept EULA).
 	propsPath := filepath.Join(inst.Dir, "server.properties")
 	savedProps, hadProps := os.ReadFile(propsPath)
+	eulaPath := filepath.Join(inst.Dir, "eula.txt")
+	savedEula, hadEula := os.ReadFile(eulaPath)
 
 	updated, err := dl.InstallServer(ctx, req, onProgress)
 	if err != nil {
@@ -182,6 +183,11 @@ func ApplyServerUpdate(
 	}
 	if hadProps == nil {
 		_ = os.WriteFile(propsPath, savedProps, 0o644)
+	}
+	if hadEula == nil {
+		_ = os.WriteFile(eulaPath, savedEula, 0o644)
+	} else {
+		_ = os.Remove(eulaPath)
 	}
 
 	// Remove old JAR if replaced by a new filename

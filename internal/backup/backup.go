@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safefs"
 	"minecraft-server-manager/internal/serverfiles"
 )
 
@@ -142,7 +143,6 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 	now := time.Now()
 	name := fmt.Sprintf("backup_%s.zip", now.Format("20060102_150405"))
 	destPath := filepath.Join(backupDir, name)
-	tmpPath := destPath + ".tmp"
 
 	if hooks != nil && hooks.Prepare != nil {
 		hooks.Prepare()
@@ -151,10 +151,11 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 		}
 	}
 
-	outFile, err := os.Create(tmpPath)
+	outFile, err := os.CreateTemp(backupDir, ".backup-*.tmp")
 	if err != nil {
 		return model.BackupInfo{}, 0, err
 	}
+	tmpPath := outFile.Name()
 
 	zw := zip.NewWriter(outFile)
 	skipped := 0
@@ -221,8 +222,7 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 				return err
 			}
 			if _, err := io.Copy(entryWriter, src); err != nil {
-				skipped++
-				return nil
+				return fmt.Errorf("error copiando %s al backup: %w", rel, err)
 			}
 			return nil
 		})
@@ -239,13 +239,24 @@ func Create(serverDir string, hooks *SaveHooks) (model.BackupInfo, int, error) {
 		_ = os.Remove(tmpPath)
 		return model.BackupInfo{}, skipped, err
 	}
+	if err := outFile.Sync(); err != nil {
+		_ = outFile.Close()
+		_ = os.Remove(tmpPath)
+		return model.BackupInfo{}, skipped, err
+	}
 	if err := outFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return model.BackupInfo{}, skipped, err
 	}
 
-	_ = os.Remove(destPath)
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	if vr, verr := zip.OpenReader(tmpPath); verr != nil {
+		_ = os.Remove(tmpPath)
+		return model.BackupInfo{}, skipped, fmt.Errorf("el backup generado no pasó la verificación ZIP: %w", verr)
+	} else {
+		_ = vr.Close()
+	}
+
+	if err := safefs.ReplaceFile(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return model.BackupInfo{}, skipped, err
 	}
@@ -474,21 +485,30 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 	movedOld := make([]string, 0, len(topDirs))
 	movedNew := make([]string, 0, len(topDirs))
 
-	rollback := func() {
+	rollback := func() error {
 		for _, d := range movedNew {
 			_ = os.RemoveAll(filepath.Join(absServerDir, d))
 		}
+		var restoreErrs []string
 		for _, d := range movedOld {
-			_ = os.Rename(filepath.Join(rollbackDir, d), filepath.Join(absServerDir, d))
+			if rerr := os.Rename(filepath.Join(rollbackDir, d), filepath.Join(absServerDir, d)); rerr != nil {
+				restoreErrs = append(restoreErrs, fmt.Sprintf("%s: %v", d, rerr))
+			}
+		}
+		if len(restoreErrs) > 0 {
+			return fmt.Errorf("rollback incompleto (respaldo conservado en %s): %s", rollbackDir, strings.Join(restoreErrs, "; "))
 		}
 		_ = os.RemoveAll(rollbackDir)
+		return nil
 	}
 
 	for _, dirName := range topDirs {
 		livePath := filepath.Join(absServerDir, dirName)
 		if info, err := os.Stat(livePath); err == nil && info.IsDir() {
 			if err := os.Rename(livePath, filepath.Join(rollbackDir, dirName)); err != nil {
-				rollback()
+				if rbErr := rollback(); rbErr != nil {
+					return fmt.Errorf("no se pudo respaldar %s antes de restaurar: %w (%v)", dirName, err, rbErr)
+				}
 				return fmt.Errorf("no se pudo respaldar %s antes de restaurar: %w", dirName, err)
 			}
 			movedOld = append(movedOld, dirName)
@@ -498,19 +518,25 @@ func Restore(serverDir, backupName string, serverRunning bool) error {
 	// Move only validated world top-level directories into serverDir (never overwrite top-level files).
 	stagedEntries, err := os.ReadDir(stagingDir)
 	if err != nil {
-		rollback()
+		if rbErr := rollback(); rbErr != nil {
+			return fmt.Errorf("%w (%v)", err, rbErr)
+		}
 		return err
 	}
 	for _, entry := range stagedEntries {
 		name := entry.Name()
 		if !entry.IsDir() || !isValidWorldDirName(name) {
-			rollback()
+			if rbErr := rollback(); rbErr != nil {
+				return fmt.Errorf("entrada inesperada en staging de restauración: %s (%v)", name, rbErr)
+			}
 			return fmt.Errorf("entrada inesperada en staging de restauración: %s", name)
 		}
 		srcPath := filepath.Join(stagingDir, name)
 		dstPath := filepath.Join(absServerDir, name)
 		if err := os.Rename(srcPath, dstPath); err != nil {
-			rollback()
+			if rbErr := rollback(); rbErr != nil {
+				return fmt.Errorf("no se pudo restaurar %s: %w (%v)", name, err, rbErr)
+			}
 			return fmt.Errorf("no se pudo restaurar %s: %w", name, err)
 		}
 		movedNew = append(movedNew, name)

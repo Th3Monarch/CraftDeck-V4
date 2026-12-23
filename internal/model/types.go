@@ -243,6 +243,7 @@ type AccountStatus struct {
 	Profile        *AccountProfile `json:"profile,omitempty"`
 	LastSyncAt     string          `json:"lastSyncAt,omitempty"`
 	StorageBackend string          `json:"storageBackend"`
+	StorageWarning string          `json:"storageWarning,omitempty"`
 }
 
 // CloudSyncResult reports the outcome of a lightweight Cloud Preferences push or pull.
@@ -1102,10 +1103,11 @@ type PackageExportResult struct {
 
 // PackageInspectResult contains preview metadata from a selected local .craftdeck archive.
 type PackageInspectResult struct {
-	Path      string            `json:"path"`
-	FileName  string            `json:"fileName"`
-	SizeBytes int64             `json:"sizeBytes"`
-	Manifest  CraftDeckManifest `json:"manifest"`
+	Path           string            `json:"path"`
+	FileName       string            `json:"fileName"`
+	SizeBytes      int64             `json:"sizeBytes"`
+	Manifest       CraftDeckManifest `json:"manifest"`
+	LaunchWarnings []string          `json:"launchWarnings,omitempty"`
 }
 
 // GoogleDriveStatus describes the desktop app's direct Google Drive OAuth2 connection state.
@@ -1120,6 +1122,7 @@ type GoogleDriveStatus struct {
 	AvatarURL       string `json:"avatarUrl,omitempty"`
 	FolderName      string `json:"folderName"`
 	StorageBackend  string `json:"storageBackend"`
+	StorageWarning  string `json:"storageWarning,omitempty"`
 	ClientIDHint    string `json:"clientIdHint,omitempty"`
 }
 

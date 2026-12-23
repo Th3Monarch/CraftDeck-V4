@@ -11,6 +11,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"minecraft-server-manager/internal/safenet"
+)
+
+var (
+	discordWebhookHosts = []string{"discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"}
+	discordHTTPClient   = &http.Client{
+		Timeout:       12 * time.Second,
+		Transport:     safenet.NewSafeTransport(10 * time.Second),
+		CheckRedirect: safenet.CheckRedirect(discordWebhookHosts),
+	}
 )
 
 // DiscordEmbedOptions customizes the Discord webhook identity and embed styling.
@@ -27,11 +38,14 @@ func ValidateDiscordWebhook(rawURL string) error {
 		return errors.New("la URL del webhook está vacía")
 	}
 	u, err := url.Parse(clean)
-	if err != nil || u.Scheme != "https" {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
 		return errors.New("la URL debe usar https://")
 	}
+	if u.User != nil {
+		return errors.New("la URL del webhook no puede contener credenciales embebidas")
+	}
 	host := strings.ToLower(u.Hostname())
-	allowed := host == "discord.com" || host == "discordapp.com" || host == "canary.discord.com" || host == "ptb.discord.com"
+	allowed := safenet.HostMatchesAllowlist(host, discordWebhookHosts)
 	if !allowed || !strings.HasPrefix(u.Path, "/api/webhooks/") {
 		return errors.New("introduce una URL válida de webhook de Discord (https://discord.com/api/webhooks/...)")
 	}
@@ -112,7 +126,7 @@ func SendDiscordEmbedCustom(ctx context.Context, webhookURL, title, description 
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "CraftDeck/4.1")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := discordHTTPClient.Do(req)
 		cancel()
 		if err != nil {
 			// Never include raw webhook URL/token in error messages

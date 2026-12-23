@@ -2,6 +2,29 @@
 
 Todos los cambios notables de **CraftDeck** se documentan en este archivo.
 
+## [4.2.1] - 2026-12-23
+
+### Seguridad
+- **Nuevo paquete compartido `internal/safefs`**: validación estricta de rutas relativas (bloqueo de traversal `..`, rutas absolutas, bytes nulos y `:` / NTFS ADS), comprobación anti-symlink de ancestros y destino (incluidos symlinks rotos), creación/escritura atómica dentro de `os.Root` (`WriteFileAtomicInRoot`, anti-TOCTOU), reemplazo atómico `ReplaceFile` (`MoveFileExW` en Windows / `Rename` + `dir.Sync` en Unix) y `RestrictPrivatePath` (DACL NTFS exclusiva en Windows / `0700`/`0600` en Unix).
+- **Modpacks y `mcjars` (`internal/modpacks`, `internal/downloader`)**: migración de extracción de archivos, descargas MRPack/CurseForge y `pruneStaleModsDir` a `safefs` + `os.Root`, validación de ruta antes de filtrar extensiones bloqueadas y rechazo explícito de symlinks en archivo destino.
+- **Aceptación explícita de EULA (`internal/runner`, `internal/updater`, `app_servers.go`, `app_packages.go`, `main.ts`, `wizard.ts`)**: eliminada la escritura automática de `eula=true` al iniciar, importar o actualizar servidores; nuevo método `AcceptServerEULA` y confirmación explícita del usuario en UI (y checkbox desmarcado por defecto en el Asistente).
+- **Validación de manifiestos `.craftdeck` y arranque JVM (`internal/model/launch.go`, `internal/craftdeckpkg`, `internal/runner`, `packageModal.ts`)**: lista blanca de `LaunchMode`, validación estricta de `JarFile`/`ArgsFile` (regular, contenido, sin symlinks), rechazo de metacaracteres de shell, `@argfiles` y flags peligrosos (`-XX:OnError`, `-XX:OnOutOfMemoryError`, `-javaagent`, `-agentlib`, `-agentpath`, `-cp`, `-jar`, etc.) y aviso con confirmación obligatoria en UI para paquetes con configuración de lanzamiento personalizada o procedentes de Google Drive.
+- **Hardening de red y webhooks (`internal/safenet`, `internal/scheduler/discord.go`)**: bloqueo con `net/netip` de CGNAT `100.64.0.0/10`, `0.0.0.0/8`, `240.0.0.0/4`, NAT64 `64:ff9b::/96`, direcciones de documentación/benchmarking y zonas IPv6; webhooks de Discord ahora usan `safenet.NewSafeTransport` + `CheckRedirect` y rechazan credenciales embebidas.
+- **Protección real de `CRAFTDECK_ENABLE_CONNECT` en backend (`app_network.go`, `app_servers.go`)**: los 12 métodos Wails de Connect y la inyección de flags en `StartServer`/`RestartServer` quedan bloqueados cuando `CRAFTDECK_ENABLE_CONNECT != "1"`.
+- **Credenciales honestas y protegidas (`internal/account`, `internal/gdrive`, `internal/safefs/secret_box.go`)**: en Unix nunca se reporta `"Linux Keyring"` si `secret-tool` falla o falta; fallback cifrado AES-256-GCM con aviso `storageWarning` visible en Ajustes y migración transparente de sesiones previas en texto plano; en Windows se aplica DACL NTFS restrictiva y `ReplaceFile`; validación `safenet` de `supabaseURL`.
+
+### Integridad de Datos y Estabilidad
+- **Importación `.craftdeck` transaccional (`internal/craftdeckpkg`, `app_packages.go`)**: pre-validación completa del ZIP (incluyendo colisiones por mayúsculas/minúsculas y espacio libre), extracción en carpeta de *staging* con `os.Root`, ejecución opcional del motor en *staging* y rollback completo ante fallo o cancelación.
+- **Eliminación recuperable de servidores (`app_servers.go`, `internal/store`, `configTab.ts`)**: validación contra raíz/home/config/symlinks/carpetas compartidas, lock `beginOp`, detención de Connect, movimiento reversible previo y restauración automática (`store.Restore`) si falla el borrado. Botón de eliminar deshabilitado mientras el servidor está encendido.
+- **Sustitución atómica de backups, paquetes y stores (`internal/backup`, `internal/craftdeckpkg`, `internal/store`)**: archivos temporales únicos, apertura antes de `CreateHeader`, `Sync()`, verificación ZIP y reemplazo atómico `safefs.ReplaceFile` sin borrado previo; `backup.Restore` preserva `rollbackDir` si algún rename falla; lock `beginOp` en `DeleteBackup`.
+- **Bug de confirmación en Connect (`connectSection.ts`)**: corregida comprobación `if (!res.confirmed)` al cancelar el diálogo de compartir servidor.
+
+### Arquitectura, CI y Versiones
+- **División modular de `app.go`**: separado en `app.go`, `app_servers.go`, `app_packages.go`, `app_network.go`, `app_backups.go`, `app_assistant.go` y `app_accounts.go` preservando los 165 bindings Wails intactos.
+- **CI endurecido (`.github/workflows/release.yml`)**: `permissions: { contents: read }` global (`contents: write` solo en `publish-release`), `persist-credentials: false`, `concurrency:`, Wails CLI fijado a `@v2.17.2`, `go vet ./...`, `-race` en Linux CI y `Setup Node.js` movido antes de `Resolve version`.
+- **Consistencia de versiones/URLs**: alineados `frontend/package.json`, `frontend/package-lock.json`, `sidebar.ts` y `scripts/build-linux.sh` (`https://craftdeck.space`, LF preservado).
+- **Nuevas pruebas**: `safefs_test.go`, `secret_box_test.go`, `modpacks_security_test.go`, `eula_test.go`, `launch_test.go`, `pkg_security_test.go`, `backup_security_test.go`, `safenet_security_test.go` y `app_test.go`.
+
 ## [4.2.0] - 2026-12-23
 
 ### Agregado

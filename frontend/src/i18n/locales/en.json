@@ -1395,7 +1395,12 @@
     "phaseCanceled": "Canceled",
     "phaseError": "Error",
     "driveFreeSpace": "{{free}} free",
-    "driveUnlimited": "Unlimited space"
+    "driveUnlimited": "Unlimited space",
+    "untrustedLaunchTitle": "Untrusted launch configuration",
+    "untrustedLaunchDesc": "This .craftdeck package includes custom launch parameters. Review them before importing and continue only if you trust the source:",
+    "untrustedLaunchConfirm": "I trust the source of this package and its launch configuration.",
+    "driveUntrustedConfirmTitle": "Import package from Google Drive",
+    "driveUntrustedConfirmMsg": "The package \"{{name}}\" is treated as external content until downloaded and inspected. Do you want to continue importing?"
   },
   "gdrive": {
     "sectionLabel": "Google Drive (Cloud export)",
@@ -1485,5 +1490,11 @@
     "feat6Title": "Low overhead & safe cleanup",
     "feat6Desc": "Minimal CPU and RAM footprint, real connectivity checks, and automatic port cleanup on exit.",
     "statusFooter": "In development..."
+  },
+  "eula": {
+    "confirmTitle": "Accept Minecraft EULA",
+    "confirmBody": "Before starting \"{{name}}\", you must explicitly accept the Minecraft End User License Agreement (https://aka.ms/MinecraftEULA). CraftDeck never accepts it automatically. Do you confirm acceptance?",
+    "confirmBtn": "Accept EULA & start",
+    "declinedToast": "Startup canceled: the Minecraft EULA was not accepted."
   }
 }

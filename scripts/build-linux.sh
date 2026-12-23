@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-4.2.0}"
+VERSION="${1:-4.2.1}"
 SKIP_FRONTEND="${SKIP_FRONTEND:-0}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${ROOT_DIR}/build/bin"
@@ -95,7 +95,7 @@ Priority: optional
 Architecture: amd64
 Depends: libgtk-3-0, libwebkit2gtk-4.1-0
 Maintainer: Manuel Guia (Th3Monarch) <craftdeckv4@gmail.com>
-Homepage: https://craftdeck-minecraft.vercel.app
+Homepage: https://craftdeck.space
 Description: CraftDeck - Local Minecraft Server Manager
  Create and manage local Minecraft servers (Paper, Purpur, Folia, Fabric,
  Quilt, NeoForge, Forge, Arclight, Mohist, Vanilla) with Modrinth & CurseForge

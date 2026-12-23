@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"minecraft-server-manager/internal/paths"
+	"minecraft-server-manager/internal/safefs"
 )
 
 type osSessionStore struct {
@@ -31,6 +32,10 @@ func newDefaultSessionStore() sessionStore {
 
 func (s *osSessionStore) BackendName() string {
 	return "Windows DPAPI"
+}
+
+func (s *osSessionStore) StorageWarning() string {
+	return ""
 }
 
 func dpapiProtect(plain []byte) ([]byte, error) {
@@ -97,15 +102,36 @@ func (s *osSessionStore) Save(sess storedSession) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, cipher, 0o600); err != nil {
+	_ = safefs.RestrictPrivatePath(dir, true)
+	f, err := os.CreateTemp(dir, ".gdrive-session-*.tmp")
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(s.filePath)
-	return os.Rename(tmp, s.filePath)
+	tmp := f.Name()
+	_ = safefs.RestrictPrivatePath(tmp, false)
+	if _, err := f.Write(cipher); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := safefs.ReplaceFile(tmp, s.filePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return safefs.RestrictPrivatePath(s.filePath, false)
 }
 
 func (s *osSessionStore) Clear() error {

@@ -9,6 +9,7 @@
 import './styles/app.css';
 
 import {
+  AcceptServerEULA,
   CheckAppUpdate,
   ConsumePendingPackagePath,
   DeleteServer,
@@ -70,7 +71,7 @@ const state = {
   javaList: [] as model.JavaInstallation[],
   media: {} as Record<string, string>,
   settings: new model.AppSettings({ language: 'es', theme: 'emerald', minimizeToTray: true, checkUpdates: true }),
-  sysInfo: new model.SystemInfo({ appVersion: '4.2.0', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
+  sysInfo: new model.SystemInfo({ appVersion: '4.2.1', totalRamMB: 8192, recommendedMaxMB: 6144, defaultBaseDir: '' }),
   appUpdate: null as model.AppUpdateInfo | null,
   selectedId: null as string | null,
   activeTab: 'console' as ActiveTab,
@@ -135,7 +136,7 @@ function openGlobalSettings(initialTab: 'general' | 'accounts' | 'appearance' | 
     state.settings,
     state.media,
     state.javaList,
-    state.sysInfo.appVersion || '4.2.0',
+    state.sysInfo.appVersion || '4.2.1',
     (next) => {
       state.settings = next;
       state.consoleHandle?.updateSettings?.(next);
@@ -263,7 +264,7 @@ async function openProfileSwitcher(canDismiss: boolean) {
   profileGateOpen = true;
   openProfileGate({
     initialState: profilesState,
-    appVersion: state.sysInfo.appVersion || '4.2.0',
+    appVersion: state.sysInfo.appVersion || '4.2.1',
     canDismiss,
     onClose: () => {
       profileGateOpen = false;
@@ -383,6 +384,39 @@ function openQuickIconModal(inst: model.ServerInstance) {
   document.body.appendChild(backdrop);
 }
 
+async function startServerWithEulaPrompt(inst: model.ServerInstance, mode: 'start' | 'restart' = 'start'): Promise<boolean> {
+  try {
+    if (mode === 'restart') {
+      await RestartServer(inst.id);
+    } else {
+      await StartServer(inst.id);
+    }
+    return true;
+  } catch (err) {
+    const msg = errorMessage(err);
+    if (!msg.includes('EULA_REQUIRED:')) {
+      throw err;
+    }
+    const res = await showConfirmDialog({
+      title: t('eula.confirmTitle'),
+      message: t('eula.confirmBody', { name: inst.name }),
+      confirmText: t('eula.confirmBtn'),
+      cancelText: t('common.cancel'),
+    });
+    if (!res.confirmed) {
+      showToast(t('eula.declinedToast'), 'warn', 4500);
+      return false;
+    }
+    await AcceptServerEULA(inst.id);
+    if (mode === 'restart') {
+      await RestartServer(inst.id);
+    } else {
+      await StartServer(inst.id);
+    }
+    return true;
+  }
+}
+
 function renderHeaderControls(inst: model.ServerInstance) {
   if (!headerControlsEl) return;
   clearChildren(headerControlsEl);
@@ -404,8 +438,13 @@ function renderHeaderControls(inst: model.ServerInstance) {
       startBtn.disabled = true;
       startBtn.textContent = t('status.starting');
       try {
-        await StartServer(inst.id);
-        showToast(t('header.startingToast', { name: inst.name }), 'info');
+        const started = await startServerWithEulaPrompt(inst, 'start');
+        if (started) {
+          showToast(t('header.startingToast', { name: inst.name }), 'info');
+        } else {
+          startBtn.disabled = false;
+          renderHeaderControls(inst);
+        }
       } catch (err) {
         showToast(errorMessage(err), 'error', 5000);
         startBtn.disabled = false;
@@ -417,11 +456,18 @@ function renderHeaderControls(inst: model.ServerInstance) {
     const restartBtn = el('button', { className: 'btn', disabled: st.stopping }, icon('restart', 14), t('header.restartBtn')) as HTMLButtonElement;
     restartBtn.addEventListener('click', async () => {
       restartBtn.disabled = true;
-      showToast(t('header.restartingToast', { name: inst.name }), 'info');
       try {
-        await RestartServer(inst.id);
+        const restarted = await startServerWithEulaPrompt(inst, 'restart');
+        if (restarted) {
+          showToast(t('header.restartingToast', { name: inst.name }), 'info');
+        } else {
+          restartBtn.disabled = false;
+          renderHeaderControls(inst);
+        }
       } catch (err) {
         showToast(errorMessage(err), 'error');
+        restartBtn.disabled = false;
+        renderHeaderControls(inst);
       }
     });
 
@@ -526,9 +572,26 @@ async function handleDiagnosticAction(inst: model.ServerInstance, issue: model.D
       }
       break;
     }
-    case 'accept_eula':
-      await StartServer(inst.id).catch((err) => showToast(errorMessage(err), 'error'));
+    case 'accept_eula': {
+      const res = await showConfirmDialog({
+        title: t('eula.confirmTitle'),
+        message: t('eula.confirmBody', { name: inst.name }),
+        confirmText: t('eula.confirmBtn'),
+        cancelText: t('common.cancel'),
+      });
+      if (!res.confirmed) {
+        showToast(t('eula.declinedToast'), 'warn', 4500);
+        break;
+      }
+      try {
+        await AcceptServerEULA(inst.id);
+        await StartServer(inst.id);
+        showToast(t('header.startingToast', { name: inst.name }), 'info');
+      } catch (err) {
+        showToast(errorMessage(err), 'error');
+      }
       break;
+    }
   }
 }
 
@@ -729,8 +792,10 @@ function renderWorkspace() {
         },
         onQuickStart: async (srv) => {
           try {
-            await StartServer(srv.id);
-            showToast(t('header.startingToast', { name: srv.name }), 'info');
+            const started = await startServerWithEulaPrompt(srv, 'start');
+            if (started) {
+              showToast(t('header.startingToast', { name: srv.name }), 'info');
+            }
           } catch (err) {
             showToast(errorMessage(err), 'error', 5000);
           }

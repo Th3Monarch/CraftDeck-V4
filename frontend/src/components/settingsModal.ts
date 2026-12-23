@@ -802,6 +802,9 @@ export function openSettingsModal(
           ),
           el('div', { className: 'discord-head-actions' }, portalBtn, refreshAccBtn, accLogoutBtn),
         ),
+        ...(accountStatus?.storageWarning
+          ? [el('div', { className: 'alert alert-warn', style: 'margin-top:6px;' }, accountStatus.storageWarning)]
+          : []),
         el(
           'div',
           { className: 'field', style: 'margin-top:4px;' },
@@ -930,6 +933,9 @@ export function openSettingsModal(
           ),
           el('div', { className: 'discord-head-actions' }, gLogoutBtn),
         ),
+        ...(gdriveStatus.storageWarning
+          ? [el('div', { className: 'alert alert-warn', style: 'margin-top:6px;' }, gdriveStatus.storageWarning)]
+          : []),
       );
     } else {
       const gConnectBtn = el(

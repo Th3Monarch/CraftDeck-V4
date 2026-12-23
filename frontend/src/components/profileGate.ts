@@ -191,7 +191,7 @@ export function openProfileGate(opts: ProfileGateOptions): void {
         'div',
         {},
         el('div', { className: 'brand-title' }, 'CraftDeck'),
-        el('div', { className: 'brand-sub' }, `v${opts.appVersion || '4.2.0'}`),
+        el('div', { className: 'brand-sub' }, `v${opts.appVersion || '4.2.1'}`),
       ),
     );
 

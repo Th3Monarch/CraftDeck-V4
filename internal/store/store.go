@@ -16,6 +16,7 @@ import (
 
 	"minecraft-server-manager/internal/model"
 	"minecraft-server-manager/internal/paths"
+	"minecraft-server-manager/internal/safefs"
 )
 
 const CurrentSchemaVersion = 5
@@ -148,19 +149,41 @@ func sanitizeInstance(inst *model.ServerInstance) {
 }
 
 func (s *Store) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	_ = safefs.RestrictPrivatePath(dir, true)
 	raw, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".instances-*.tmp")
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(s.filePath)
-	return os.Rename(tmp, s.filePath)
+	tmp := f.Name()
+	_ = safefs.RestrictPrivatePath(tmp, false)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := safefs.ReplaceFile(tmp, s.filePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = safefs.RestrictPrivatePath(s.filePath, false)
+	return nil
 }
 
 // List returns a copy of all configured server instances.
@@ -317,6 +340,20 @@ func (s *Store) Delete(id string) error {
 		return fmt.Errorf("servidor no encontrado: %s", id)
 	}
 	s.data.Instances = filtered
+	return s.saveLocked()
+}
+
+// Restore re-inserts a previously deleted ServerInstance preserving its original ID.
+func (s *Store) Restore(inst model.ServerInstance) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.data.Instances {
+		if existing.ID == inst.ID {
+			return nil
+		}
+	}
+	sanitizeInstance(&inst)
+	s.data.Instances = append(s.data.Instances, inst)
 	return s.saveLocked()
 }
 

@@ -19,7 +19,64 @@ import (
 
 	"minecraft-server-manager/internal/java"
 	"minecraft-server-manager/internal/model"
+	"minecraft-server-manager/internal/safefs"
 )
+
+// EULARequiredPrefix marks errors returned when a server cannot start because eula.txt is not accepted.
+const EULARequiredPrefix = "EULA_REQUIRED:"
+
+// ErrEULANotAccepted is returned by Start/StartWithExtraArgs when eula.txt is missing or not explicitly set to eula=true.
+var ErrEULANotAccepted = errors.New(EULARequiredPrefix + " debes aceptar el EULA de Minecraft (https://aka.ms/MinecraftEULA) antes de iniciar el servidor")
+
+// IsEULAAccepted checks serverDir/eula.txt safely (without following symlinks or matching comments).
+func IsEULAAccepted(serverDir string) (bool, error) {
+	if _, err := safefs.CheckNoSymlinkPath(serverDir, "eula.txt"); err != nil {
+		return false, err
+	}
+	root, err := os.OpenRoot(serverDir)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	raw, err := root.ReadFile("eula.txt")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	accepted := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "!") {
+			continue
+		}
+		key, val, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "eula") {
+			accepted = strings.EqualFold(strings.TrimSpace(val), "true")
+		}
+	}
+	return accepted, nil
+}
+
+// WriteEULAAccepted records explicit user acceptance of the Minecraft EULA in serverDir/eula.txt
+// without following symlinks and using atomic replacement inside os.Root.
+func WriteEULAAccepted(serverDir string) error {
+	if _, err := safefs.CheckNoSymlinkPath(serverDir, "eula.txt"); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(serverDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	content := "# EULA accepted explicitly by user via CraftDeck\n# https://aka.ms/MinecraftEULA\neula=true\n"
+	_, err = safefs.WriteFileAtomicInRoot(root, "eula.txt", strings.NewReader(content), 4096, 0o644)
+	return err
+}
 
 // EventCallbacks decouples runner from Wails runtime for easy unit testing.
 type EventCallbacks struct {
@@ -119,11 +176,10 @@ func BuildJVMArgsWithExtra(inst model.ServerInstance, extraArgs []string) []stri
 			"-XX:MaxTenuringThreshold=1",
 		}
 	case "custom":
-		fields := strings.Fields(inst.CustomArgs)
-		if len(fields) == 0 {
-			args = []string{memFlagMax}
+		if parsed, err := model.ParseAndValidateCustomArgs(inst.CustomArgs); err == nil && len(parsed) > 0 {
+			args = parsed
 		} else {
-			args = fields
+			args = []string{memFlagMax}
 		}
 	default:
 		args = []string{memFlagMax}
@@ -179,13 +235,13 @@ func BuildJVMArgsWithExtra(inst model.ServerInstance, extraArgs []string) []stri
 		// Automatically translate win_args.txt <-> unix_args.txt when a server is moved between Windows and Linux
 		if runtime.GOOS != "windows" && strings.EqualFold(filepath.Base(argsFile), "win_args.txt") {
 			candidate := filepath.Join(filepath.Dir(argsFile), "unix_args.txt")
-			if _, err := os.Stat(filepath.Join(inst.Dir, candidate)); err == nil {
-				argsFile = candidate
+			if safeCand, err := model.ValidateLaunchFilePath(inst.Dir, candidate, ".txt", true); err == nil {
+				argsFile = safeCand
 			}
 		} else if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(argsFile), "unix_args.txt") {
 			candidate := filepath.Join(filepath.Dir(argsFile), "win_args.txt")
-			if _, err := os.Stat(filepath.Join(inst.Dir, candidate)); err == nil {
-				argsFile = candidate
+			if safeCand, err := model.ValidateLaunchFilePath(inst.Dir, candidate, ".txt", true); err == nil {
+				argsFile = safeCand
 			}
 		}
 		args = append(args, "@"+argsFile, "nogui")
@@ -193,6 +249,44 @@ func BuildJVMArgsWithExtra(inst model.ServerInstance, extraArgs []string) []stri
 		args = append(args, "-jar", inst.JarFile, "nogui")
 	}
 	return args
+}
+
+// ValidateLaunchInstance validates LaunchMode, JarFile/ArgsFile (contained, regular, no symlinks),
+// and CustomArgs before starting the Java process.
+func ValidateLaunchInstance(inst model.ServerInstance) (model.ServerInstance, error) {
+	if err := model.ValidateLaunchMode(inst.LaunchMode); err != nil {
+		return inst, err
+	}
+	if inst.JvmPreset == "custom" {
+		if _, err := model.ParseAndValidateCustomArgs(inst.CustomArgs); err != nil {
+			return inst, err
+		}
+	}
+	if inst.LaunchMode == model.LaunchModeArgsFile {
+		safeArgs, err := model.ValidateLaunchFilePath(inst.Dir, inst.ArgsFile, ".txt", true)
+		if err != nil {
+			return inst, err
+		}
+		inst.ArgsFile = safeArgs
+		if runtime.GOOS != "windows" && strings.EqualFold(filepath.Base(safeArgs), "win_args.txt") {
+			candidate := filepath.Join(filepath.Dir(safeArgs), "unix_args.txt")
+			if safeCand, cerr := model.ValidateLaunchFilePath(inst.Dir, candidate, ".txt", true); cerr == nil {
+				inst.ArgsFile = safeCand
+			}
+		} else if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(safeArgs), "unix_args.txt") {
+			candidate := filepath.Join(filepath.Dir(safeArgs), "win_args.txt")
+			if safeCand, cerr := model.ValidateLaunchFilePath(inst.Dir, candidate, ".txt", true); cerr == nil {
+				inst.ArgsFile = safeCand
+			}
+		}
+	} else {
+		safeJar, err := model.ValidateLaunchFilePath(inst.Dir, inst.JarFile, ".jar", true)
+		if err != nil {
+			return inst, err
+		}
+		inst.JarFile = safeJar
+	}
+	return inst, nil
 }
 
 // Start launches a Minecraft server instance.
@@ -218,11 +312,24 @@ func (m *Manager) StartWithExtraArgs(inst model.ServerInstance, extraArgs []stri
 		return errors.New("la carpeta del servidor no existe")
 	}
 
-	// Ensure eula.txt exists and is accepted
-	eulaPath := filepath.Join(inst.Dir, "eula.txt")
-	if raw, err := os.ReadFile(eulaPath); err != nil || !strings.Contains(strings.ToLower(string(raw)), "eula=true") {
-		_ = os.WriteFile(eulaPath, []byte("eula=true\n"), 0o644)
+	// Require explicit EULA acceptance (never silently overwrite eula.txt to eula=true).
+	eulaOK, eulaErr := IsEULAAccepted(inst.Dir)
+	if eulaErr != nil {
+		m.mu.Unlock()
+		return fmt.Errorf("error verificando eula.txt: %w", eulaErr)
 	}
+	if !eulaOK {
+		m.mu.Unlock()
+		return ErrEULANotAccepted
+	}
+
+	// Validate launch mode, jar/args file containment (no symlinks), and custom JVM args before exec.
+	validatedInst, lerr := ValidateLaunchInstance(inst)
+	if lerr != nil {
+		m.mu.Unlock()
+		return fmt.Errorf("configuración de lanzamiento inválida: %w", lerr)
+	}
+	inst = validatedInst
 
 	javaCheck := java.CheckCompatibility(inst.MCVersion, inst.JavaPath)
 	if javaCheck.SelectedPath == "" {

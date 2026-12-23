@@ -170,6 +170,7 @@ func (s *Service) Status() model.AccountStatus {
 		Profile:        prof,
 		LastSyncAt:     s.lastSyncAt,
 		StorageBackend: s.store.BackendName(),
+		StorageWarning: s.store.StorageWarning(),
 	}
 }
 
@@ -202,13 +203,15 @@ func (s *Service) ensureConfig(ctx context.Context) (supaURL, pubKey string) {
 					SupabasePublishableKey string `json:"supabasePublishableKey"`
 				}
 				if jerr := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&cfg); jerr == nil && cfg.Configured && cfg.SupabaseURL != "" && cfg.SupabasePublishableKey != "" {
-					s.mu.Lock()
-					s.supabaseURL = strings.TrimRight(cfg.SupabaseURL, "/")
-					s.publishableKey = strings.TrimSpace(cfg.SupabasePublishableKey)
-					s.configLoaded = true
-					u, k := s.supabaseURL, s.publishableKey
-					s.mu.Unlock()
-					return u, k
+					if _, verr := safenet.ValidateHTTPSURL(cfg.SupabaseURL, accountAllowedHosts); verr == nil {
+						s.mu.Lock()
+						s.supabaseURL = strings.TrimRight(cfg.SupabaseURL, "/")
+						s.publishableKey = strings.TrimSpace(cfg.SupabasePublishableKey)
+						s.configLoaded = true
+						u, k := s.supabaseURL, s.publishableKey
+						s.mu.Unlock()
+						return u, k
+					}
 				}
 			}
 		}

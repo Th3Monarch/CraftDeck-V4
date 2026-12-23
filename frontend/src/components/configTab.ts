@@ -853,7 +853,7 @@ export async function mountConfigTab(
   );
 
   // ── 4. Danger Zone ─────────────────────────────────────
-  const deleteBtn = el('button', { className: 'btn btn-danger-outline btn-sm' }, icon('trash', 14), t('config.deleteServerBtn'));
+  const deleteBtn = el('button', { className: 'btn btn-danger-outline btn-sm', disabled: isRunning() }, icon('trash', 14), t('config.deleteServerBtn'));
   deleteBtn.addEventListener('click', async () => {
     const res = await showConfirmDialog({
       title: t('config.deleteServerTitle', { name: inst.name }),

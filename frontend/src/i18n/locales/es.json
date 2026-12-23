@@ -1395,7 +1395,12 @@
     "phaseCanceled": "Cancelado",
     "phaseError": "Error",
     "driveFreeSpace": "{{free}} libres",
-    "driveUnlimited": "Espacio ilimitado"
+    "driveUnlimited": "Espacio ilimitado",
+    "untrustedLaunchTitle": "Configuración de lanzamiento no confiable",
+    "untrustedLaunchDesc": "Este paquete .craftdeck incluye parámetros de arranque personalizados. Revísalos antes de importar y continúa solo si confías en su origen:",
+    "untrustedLaunchConfirm": "Confío en el origen de este paquete y en su configuración de lanzamiento.",
+    "driveUntrustedConfirmTitle": "Importar paquete de Google Drive",
+    "driveUntrustedConfirmMsg": "El paquete \"{{name}}\" se considera contenido externo hasta que se descargue e inspeccione. ¿Deseas continuar con la importación?"
   },
   "gdrive": {
     "sectionLabel": "Google Drive (Exportación en la nube)",
@@ -1485,5 +1490,11 @@
     "feat6Title": "Bajo consumo y cierre seguro",
     "feat6Desc": "Mínimo uso de CPU y RAM, diagnóstico real de conectividad y limpieza automática de puertos al cerrar.",
     "statusFooter": "En desarrollo..."
+  },
+  "eula": {
+    "confirmTitle": "Aceptar EULA de Minecraft",
+    "confirmBody": "Para iniciar \"{{name}}\", debes aceptar expresamente el Acuerdo de Licencia de Usuario Final (EULA) de Minecraft (https://aka.ms/MinecraftEULA). CraftDeck no lo acepta automáticamente. ¿Confirmas que lo aceptas?",
+    "confirmBtn": "Aceptar EULA e iniciar",
+    "declinedToast": "Inicio cancelado: el EULA de Minecraft no fue aceptado."
   }
 }
