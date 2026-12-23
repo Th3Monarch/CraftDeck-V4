@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -192,11 +191,11 @@ func TestStartWithExtraArgsUsesConfiguredRuntimesDir(t *testing.T) {
 	globalHome := t.TempDir()
 	t.Setenv("CRAFTDECK_HOME", globalHome)
 	globalBin := filepath.Join(globalHome, "runtimes", "temurin-global", "bin")
-	writeFakeJavaBinary(t, globalBin)
+	globalExe := writeFakeJavaBinary(t, globalBin)
 
 	isolated := t.TempDir()
 	localBin := filepath.Join(isolated, "temurin-local", "bin")
-	writeFakeJavaBinary(t, localBin)
+	localExe := writeFakeJavaBinary(t, localBin)
 
 	mgr := NewManager(EventCallbacks{})
 	mgr.SetRuntimesDir(isolated)
@@ -204,22 +203,20 @@ func TestStartWithExtraArgsUsesConfiguredRuntimesDir(t *testing.T) {
 		t.Fatalf("RuntimesDir = %q, want %q", mgr.RuntimesDir(), isolated)
 	}
 
+	globalFI, _ := os.Stat(globalExe)
+	localFI, _ := os.Stat(localExe)
+
 	res := checkJavaForLaunch("1.21.4", "", mgr.RuntimesDir())
-	globalPrefix := strings.ToLower(filepath.Join(globalHome, "runtimes"))
-	if resolved, rerr := filepath.EvalSymlinks(filepath.Join(globalHome, "runtimes")); rerr == nil {
-		globalPrefix = strings.ToLower(resolved)
-	}
-	localPrefix := strings.ToLower(isolated)
-	if resolved, rerr := filepath.EvalSymlinks(isolated); rerr == nil {
-		localPrefix = strings.ToLower(resolved)
-	}
 	sawLocal := false
 	for _, inst := range res.Installations {
-		low := strings.ToLower(inst.Path)
-		if strings.HasPrefix(low, globalPrefix) {
+		fi, err := os.Stat(inst.Path)
+		if err != nil {
+			continue
+		}
+		if globalFI != nil && os.SameFile(fi, globalFI) {
 			t.Fatalf("checkJavaForLaunch leaked runtime from CRAFTDECK_HOME: %s", inst.Path)
 		}
-		if strings.HasPrefix(low, localPrefix) && inst.IsManaged {
+		if localFI != nil && os.SameFile(fi, localFI) && inst.IsManaged {
 			sawLocal = true
 		}
 	}
