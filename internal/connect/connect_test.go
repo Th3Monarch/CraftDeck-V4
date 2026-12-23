@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -365,7 +366,7 @@ func TestNATPMPAndPCPLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pcpConn.Close()
-	var forceMismatch int32
+	var forceMismatch atomic.Bool
 	go func() {
 		buf := make([]byte, 128)
 		for {
@@ -377,7 +378,7 @@ func TestNATPMPAndPCPLoopback(t *testing.T) {
 			copy(resp, buf[:60])
 			resp[1] = 129 // MAP response
 			resp[3] = 0   // SUCCESS
-			if forceMismatch == 1 {
+			if forceMismatch.Load() {
 				binary.BigEndian.PutUint16(resp[42:44], 41234)
 			}
 			resp[54] = 0xff
@@ -390,7 +391,7 @@ func TestNATPMPAndPCPLoopback(t *testing.T) {
 	if ext, port, _, err := pcp.Map(context.Background(), 19132, "UDP", 600, [12]byte{1, 2, 3}); err != nil || ext != testPublicIP || port != 19132 {
 		t.Fatalf("PCP Map failed: ext=%s port=%d err=%v", ext, port, err)
 	}
-	forceMismatch = 1
+	forceMismatch.Store(true)
 	if _, _, _, err := pcp.Map(context.Background(), 19132, "UDP", 600, [12]byte{4, 5, 6}); err == nil {
 		t.Fatal("expected PCP port mismatch to return error")
 	}
