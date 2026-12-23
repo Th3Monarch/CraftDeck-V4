@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 // GeneratePKCE produces a cryptographic OAuth2 PKCE verifier, S256 challenge, and anti-CSRF state token.

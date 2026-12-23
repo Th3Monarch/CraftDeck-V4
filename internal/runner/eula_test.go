@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 func TestEULARequiredAndExplicitAcceptance(t *testing.T) {

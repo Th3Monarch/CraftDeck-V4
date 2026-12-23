@@ -1,0 +1,198 @@
+name: Core Multiplatform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-native:
+    name: Core Native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet Core packages
+        run: go vet ./internal/... ./pkg/... ./cmd/...
+
+      - name: Test Core packages
+        run: go test -v ./internal/safefs ./internal/store ./internal/runner ./internal/core ./internal/java ./internal/paths ./internal/diagnostics ./pkg/craftdeck
+
+      - name: Test all headless packages
+        run: go test ./internal/... ./pkg/... ./cmd/...
+
+      - name: Run race detector on Core packages (CGO enabled)
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./internal/safefs ./internal/store ./internal/runner ./internal/core ./internal/java ./internal/paths ./internal/diagnostics ./pkg/craftdeck
+
+      - name: Run race detector on all headless packages (Unix)
+        if: runner.os != 'Windows'
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./internal/... ./pkg/... ./cmd/...
+
+      - name: Vet and test full module (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path frontend/dist | Out-Null
+          if (-not (Test-Path frontend/dist/index.html)) { "" | Out-File -Encoding ascii frontend/dist/index.html }
+          go vet ./...
+          go test ./...
+
+      - name: Verify pkg/craftdeck has zero Desktop/updater deps
+        shell: bash
+        run: |
+          deps="$(go list -deps ./pkg/craftdeck)"
+          for bad in "github.com/wailsapp/wails" "/internal/tray" "/internal/updater" "/internal/backup" "/internal/downloader" "/internal/serverfiles" "github.com/godbus/dbus"; do
+            if echo "${deps}" | grep -q "${bad}"; then
+              echo "ERROR: forbidden dependency '${bad}' found in pkg/craftdeck" >&2
+              exit 1
+            fi
+          done
+          echo "OK: pkg/craftdeck dependency boundary is clean."
+
+  linux-full-race:
+    name: Linux Full Suite (-race + webkit2_41)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GTK3 / WebKit2GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure frontend/dist placeholder for Go embed
+        run: |
+          mkdir -p frontend/dist
+          [[ -f frontend/dist/index.html ]] || echo "" > frontend/dist/index.html
+
+      - name: Run Go vet (full module)
+        run: go vet -tags webkit2_41 ./...
+
+      - name: Run Go tests with race detector (full module)
+        env:
+          CGO_ENABLED: '1'
+        run: go test -tags webkit2_41 -race ./...
+
+  external-consumer:
+    name: External Consumer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run standalone external consumer smoke & negative internal import test
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_DIR="$(cygpath -m "${GITHUB_WORKSPACE}" 2>/dev/null || printf '%s' "${GITHUB_WORKSPACE}")"
+          EXT_DIR="$(mktemp -d)"
+          trap 'rm -rf "${EXT_DIR}"' EXIT
+
+          cat > "${EXT_DIR}/go.mod" <<EOF
+          module example.com/craftdeck-ci-consumer
+
+          go 1.26.0
+
+          require github.com/Th3Monarch/CraftDeck-V4/v4 v4.2.1
+
+          replace github.com/Th3Monarch/CraftDeck-V4/v4 => ${REPO_DIR}
+          EOF
+
+          cat > "${EXT_DIR}/main.go" <<'EOF'
+          package main
+
+          import (
+            "context"
+            "fmt"
+            "os"
+
+            "github.com/Th3Monarch/CraftDeck-V4/v4/pkg/craftdeck"
+          )
+
+          func main() {
+            dir, err := os.MkdirTemp("", "cd-ci-ext-*")
+            if err != nil {
+              panic(err)
+            }
+            defer os.RemoveAll(dir)
+            app, err := craftdeck.New(context.Background(), craftdeck.Options{DataDir: dir, ServersDir: dir})
+            if err != nil {
+              panic(err)
+            }
+            defer app.Close(context.Background())
+            info, err := app.SystemInfo(context.Background())
+            if err != nil {
+              panic(err)
+            }
+            fmt.Printf("ok core=%s os=%s arch=%s ram=%d\n", info.CoreVersion, info.Platform, info.Arch, info.TotalRAMMB)
+          }
+          EOF
+
+          mkdir -p "${EXT_DIR}/badimport"
+          cat > "${EXT_DIR}/badimport/bad.go" <<'EOF'
+          package badimport
+          import _ "github.com/Th3Monarch/CraftDeck-V4/v4/internal/store"
+          EOF
+
+          (
+            cd "${EXT_DIR}"
+            go mod tidy
+            go run .
+            deps="$(go list -deps .)"
+            for bad in "github.com/wailsapp/wails" "/internal/tray" "/internal/updater"; do
+              if echo "${deps}" | grep -q "${bad}"; then
+                echo "ERROR: forbidden dependency '${bad}' found in external consumer" >&2
+                exit 1
+              fi
+            done
+            if go build ./badimport 2>/dev/null; then
+              echo "ERROR: external consumer was allowed to import internal/store" >&2
+              exit 1
+            fi
+            echo "OK: external consumer ran, deps clean, and internal/store import was rejected."
+          )

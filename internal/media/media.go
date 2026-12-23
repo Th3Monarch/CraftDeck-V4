@@ -20,8 +20,8 @@ import (
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/paths"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/paths"
 )
 
 const (

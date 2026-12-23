@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 var tailscaleAuthURLRe = regexp.MustCompile(`https://login\.tailscale\.com/[A-Za-z0-9/_?=&.-]+`)

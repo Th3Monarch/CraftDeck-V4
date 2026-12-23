@@ -10,7 +10,7 @@ ICON_PATH="${ROOT_DIR}/build/appicon.png"
 cd "${ROOT_DIR}"
 
 echo "==> Building CraftDeck v${VERSION} for Linux (x86_64)..."
-BUILD_ARGS=(-clean -tags webkit2_41 -ldflags "-X minecraft-server-manager/internal/updater.AppVersion=${VERSION}")
+BUILD_ARGS=(-clean -tags webkit2_41 -ldflags "-X github.com/Th3Monarch/CraftDeck-V4/v4/internal/buildinfo.Version=${VERSION}")
 if [[ "${SKIP_FRONTEND}" == "1" ]]; then
   BUILD_ARGS+=(-s)
 fi

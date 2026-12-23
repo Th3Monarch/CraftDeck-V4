@@ -11,7 +11,7 @@ import (
 	"math"
 	"strings"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 var expectedPilotHeader = []string{"site", "direct_java", "direct_bedrock", "relay_java", "relay_bedrock"}

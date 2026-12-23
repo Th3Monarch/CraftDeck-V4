@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 func createPkgZip(t *testing.T, manifest model.CraftDeckManifest, files map[string]string) string {

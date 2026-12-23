@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,20 +16,34 @@ import (
 	"sync"
 	"time"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/paths"
-	"minecraft-server-manager/internal/safefs"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/paths"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safefs"
 )
 
-const CurrentSchemaVersion = 5
+const (
+	CurrentSchemaVersion = 5
+	defaultLockTimeout   = 5 * time.Second
+)
+
+// ErrStoreBusy is returned when a cross-process store lock cannot be acquired before timeout.
+var ErrStoreBusy = safefs.ErrLockBusy
+
+// ErrUnsupportedSchema is returned when attempting to write over a file created by a newer CraftDeck schema version.
+var ErrUnsupportedSchema = errors.New("unsupported newer schema version")
 
 var versionExtractRe = regexp.MustCompile(`(\d+\.\d+(?:\.\d+)?)`)
 
 // Store persists managed server instances in a user-scoped JSON file.
 type Store struct {
-	mu       sync.RWMutex
-	filePath string
-	data     storeData
+	mu                 sync.RWMutex
+	filePath           string
+	readOnly           bool
+	lockTimeout        time.Duration
+	lastHash           [32]byte
+	hasFile            bool
+	newerSchemaVersion int
+	data               storeData
 }
 
 type storeData struct {
@@ -44,24 +60,60 @@ func DefaultStorePath() (string, error) {
 	return filepath.Join(dir, "instances.json"), nil
 }
 
-// New opens or initializes a Store at filePath.
+// New opens or initializes a read-write Store at filePath.
 func New(filePath string) (*Store, error) {
+	return openStore(filePath, false)
+}
+
+// NewReadOnly opens a Store at filePath without creating lock/backup files or writing migrations.
+func NewReadOnly(filePath string) (*Store, error) {
+	return openStore(filePath, true)
+}
+
+func openStore(filePath string, readOnly bool) (*Store, error) {
 	s := &Store{
-		filePath: filePath,
+		filePath:    filePath,
+		readOnly:    readOnly,
+		lockTimeout: defaultLockTimeout,
 		data: storeData{
 			Version:   CurrentSchemaVersion,
 			Instances: []model.ServerInstance{},
 		},
 	}
-	if err := s.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.loadFromDiskLocked(!readOnly); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) load() error {
-	raw, err := os.ReadFile(s.filePath)
+func readFileWithRetry(path string) ([]byte, error) {
+	var lastErr error
+	for i := 0; i < 4; i++ {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			return raw, nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		lastErr = err
+		time.Sleep(15 * time.Millisecond)
+	}
+	return nil, lastErr
+}
+
+func (s *Store) loadFromDiskLocked(allowMigrateWrite bool) error {
+	raw, err := readFileWithRetry(s.filePath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.data = storeData{
+				Version:   CurrentSchemaVersion,
+				Instances: []model.ServerInstance{},
+			}
+			s.hasFile = false
+			s.lastHash = [32]byte{}
+			s.newerSchemaVersion = 0
+		}
 		return err
 	}
 	var parsed storeData
@@ -72,18 +124,133 @@ func (s *Store) load() error {
 		parsed.Instances = []model.ServerInstance{}
 	}
 	migrated := false
+	if parsed.Version > CurrentSchemaVersion {
+		// Refuse to downgrade or strip unknown fields from a newer Desktop/CLI version.
+		s.newerSchemaVersion = parsed.Version
+	} else {
+		s.newerSchemaVersion = 0
+	}
 	if parsed.Version < CurrentSchemaVersion {
-		// Create an automatic pre-migration safety backup before upgrading the schema.
-		bakPath := fmt.Sprintf("%s.v%d.bak", s.filePath, parsed.Version)
-		_ = os.WriteFile(bakPath, raw, 0o600)
-		migrateStoreData(&parsed)
-		migrated = true
+		if allowMigrateWrite && !s.readOnly {
+			fl, lerr := safefs.AcquireFileLock(context.Background(), s.filePath+".lock", s.effectiveLockTimeout())
+			if lerr != nil {
+				return lerr
+			}
+			defer func() { _ = fl.Unlock() }()
+			// Re-read under lock so we never overwrite a concurrent migration.
+			if latestRaw, rerr := readFileWithRetry(s.filePath); rerr == nil {
+				var latestParsed storeData
+				if json.Unmarshal(latestRaw, &latestParsed) == nil {
+					if latestParsed.Instances == nil {
+						latestParsed.Instances = []model.ServerInstance{}
+					}
+					raw = latestRaw
+					parsed = latestParsed
+				}
+			}
+			if parsed.Version > CurrentSchemaVersion {
+				s.newerSchemaVersion = parsed.Version
+			} else if parsed.Version < CurrentSchemaVersion {
+				bakPath := fmt.Sprintf("%s.v%d.bak", s.filePath, parsed.Version)
+				_ = os.WriteFile(bakPath, raw, 0o600)
+				migrateStoreData(&parsed)
+				migrated = true
+			}
+		} else {
+			// Read-only mode: normalize in memory only; never mutate disk or create .bak files.
+			migrateStoreData(&parsed)
+		}
 	}
 	s.data = parsed
+	s.lastHash = sha256.Sum256(raw)
+	s.hasFile = true
 	if migrated {
 		_ = s.saveLocked()
 	}
 	return nil
+}
+
+func (s *Store) effectiveLockTimeout() time.Duration {
+	if s.lockTimeout > 0 {
+		return s.lockTimeout
+	}
+	return defaultLockTimeout
+}
+
+func (s *Store) reloadIfChanged() {
+	raw, err := readFileWithRetry(s.filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.mu.RLock()
+			hadFile := s.hasFile
+			s.mu.RUnlock()
+			if hadFile {
+				s.mu.Lock()
+				if _, serr := os.Stat(s.filePath); errors.Is(serr, os.ErrNotExist) {
+					s.data = storeData{
+						Version:   CurrentSchemaVersion,
+						Instances: []model.ServerInstance{},
+					}
+					s.hasFile = false
+					s.lastHash = [32]byte{}
+				}
+				s.mu.Unlock()
+			}
+		}
+		return
+	}
+	sum := sha256.Sum256(raw)
+
+	s.mu.RLock()
+	unchanged := s.hasFile && sum == s.lastHash
+	s.mu.RUnlock()
+	if unchanged {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasFile && sum == s.lastHash {
+		return
+	}
+	var parsed storeData
+	if json.Unmarshal(raw, &parsed) != nil {
+		return
+	}
+	if parsed.Instances == nil {
+		parsed.Instances = []model.ServerInstance{}
+	}
+	if parsed.Version > CurrentSchemaVersion {
+		s.newerSchemaVersion = parsed.Version
+	} else {
+		s.newerSchemaVersion = 0
+		if parsed.Version < CurrentSchemaVersion {
+			migrateStoreData(&parsed)
+		}
+	}
+	s.data = parsed
+	s.lastHash = sum
+	s.hasFile = true
+}
+
+func (s *Store) withWriteLock(fn func() error) error {
+	if s.readOnly {
+		return errors.New("store is read-only")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fl, err := safefs.AcquireFileLock(context.Background(), s.filePath+".lock", s.effectiveLockTimeout())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fl.Unlock() }()
+	if lerr := s.loadFromDiskLocked(false); lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+		return lerr
+	}
+	if s.newerSchemaVersion > CurrentSchemaVersion {
+		return fmt.Errorf("%w: instances.json version %d exceeds supported %d", ErrUnsupportedSchema, s.newerSchemaVersion, CurrentSchemaVersion)
+	}
+	return fn()
 }
 
 func migrateStoreData(d *storeData) {
@@ -183,11 +350,14 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	_ = safefs.RestrictPrivatePath(s.filePath, false)
+	s.lastHash = sha256.Sum256(raw)
+	s.hasFile = true
 	return nil
 }
 
 // List returns a copy of all configured server instances.
 func (s *Store) List() []model.ServerInstance {
+	s.reloadIfChanged()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]model.ServerInstance, len(s.data.Instances))
@@ -197,6 +367,7 @@ func (s *Store) List() []model.ServerInstance {
 
 // ListByProfile returns server instances owned by profileID (or all instances if profileID is empty).
 func (s *Store) ListByProfile(profileID string) []model.ServerInstance {
+	s.reloadIfChanged()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if strings.TrimSpace(profileID) == "" {
@@ -219,19 +390,19 @@ func (s *Store) AssignOrphanServers(defaultProfileID string) error {
 	if target == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	changed := false
-	for i := range s.data.Instances {
-		if strings.TrimSpace(s.data.Instances[i].ProfileID) == "" {
-			s.data.Instances[i].ProfileID = target
-			changed = true
+	return s.withWriteLock(func() error {
+		changed := false
+		for i := range s.data.Instances {
+			if strings.TrimSpace(s.data.Instances[i].ProfileID) == "" {
+				s.data.Instances[i].ProfileID = target
+				changed = true
+			}
 		}
-	}
-	if !changed {
-		return nil
-	}
-	return s.saveLocked()
+		if !changed {
+			return nil
+		}
+		return s.saveLocked()
+	})
 }
 
 // ReassignProfileServers moves all server instances from fromProfileID to toProfileID without deleting disk files.
@@ -241,19 +412,20 @@ func (s *Store) ReassignProfileServers(fromProfileID, toProfileID string) (int, 
 	if fromID == "" || toID == "" || fromID == toID {
 		return 0, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	count := 0
-	for i := range s.data.Instances {
-		if s.data.Instances[i].ProfileID == fromID {
-			s.data.Instances[i].ProfileID = toID
-			count++
+	err := s.withWriteLock(func() error {
+		for i := range s.data.Instances {
+			if s.data.Instances[i].ProfileID == fromID {
+				s.data.Instances[i].ProfileID = toID
+				count++
+			}
 		}
-	}
-	if count == 0 {
-		return 0, nil
-	}
-	if err := s.saveLocked(); err != nil {
+		if count == 0 {
+			return nil
+		}
+		return s.saveLocked()
+	})
+	if err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -261,6 +433,7 @@ func (s *Store) ReassignProfileServers(fromProfileID, toProfileID string) (int, 
 
 // CountByProfile returns a map of profileID to number of managed servers.
 func (s *Store) CountByProfile() map[string]int {
+	s.reloadIfChanged()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	counts := make(map[string]int)
@@ -272,6 +445,7 @@ func (s *Store) CountByProfile() map[string]int {
 
 // Get finds a server instance by ID.
 func (s *Store) Get(id string) (model.ServerInstance, bool) {
+	s.reloadIfChanged()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, inst := range s.data.Instances {
@@ -284,26 +458,27 @@ func (s *Store) Get(id string) (model.ServerInstance, bool) {
 
 // Add appends a new server instance and persists it.
 func (s *Store) Add(inst model.ServerInstance) (model.ServerInstance, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if inst.ID == "" {
-		inst.ID = generateID()
-	}
-	if inst.CreatedAt == "" {
-		inst.CreatedAt = time.Now().Format(time.RFC3339)
-	}
-	if inst.MemoryMB <= 0 {
-		inst.MemoryMB = 2048
-	}
-	if inst.Port <= 0 || inst.Port > 65535 {
-		inst.Port = 25565
-	}
-	if inst.JvmPreset == "" {
-		inst.JvmPreset = "default"
-	}
-	sanitizeInstance(&inst)
-	s.data.Instances = append(s.data.Instances, inst)
-	if err := s.saveLocked(); err != nil {
+	err := s.withWriteLock(func() error {
+		if inst.ID == "" {
+			inst.ID = generateID()
+		}
+		if inst.CreatedAt == "" {
+			inst.CreatedAt = time.Now().Format(time.RFC3339)
+		}
+		if inst.MemoryMB <= 0 {
+			inst.MemoryMB = 2048
+		}
+		if inst.Port <= 0 || inst.Port > 65535 {
+			inst.Port = 25565
+		}
+		if inst.JvmPreset == "" {
+			inst.JvmPreset = "default"
+		}
+		sanitizeInstance(&inst)
+		s.data.Instances = append(s.data.Instances, inst)
+		return s.saveLocked()
+	})
+	if err != nil {
 		return model.ServerInstance{}, err
 	}
 	return inst, nil
@@ -311,50 +486,50 @@ func (s *Store) Add(inst model.ServerInstance) (model.ServerInstance, error) {
 
 // Update replaces an existing instance by ID.
 func (s *Store) Update(inst model.ServerInstance) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.data.Instances {
-		if s.data.Instances[i].ID == inst.ID {
-			sanitizeInstance(&inst)
-			s.data.Instances[i] = inst
-			return s.saveLocked()
+	return s.withWriteLock(func() error {
+		for i := range s.data.Instances {
+			if s.data.Instances[i].ID == inst.ID {
+				sanitizeInstance(&inst)
+				s.data.Instances[i] = inst
+				return s.saveLocked()
+			}
 		}
-	}
-	return fmt.Errorf("servidor no encontrado: %s", inst.ID)
+		return fmt.Errorf("servidor no encontrado: %s", inst.ID)
+	})
 }
 
 // Delete removes an instance profile from the store (does not delete files unless caller asks).
 func (s *Store) Delete(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	filtered := make([]model.ServerInstance, 0, len(s.data.Instances))
-	found := false
-	for _, inst := range s.data.Instances {
-		if inst.ID == id {
-			found = true
-			continue
+	return s.withWriteLock(func() error {
+		filtered := make([]model.ServerInstance, 0, len(s.data.Instances))
+		found := false
+		for _, inst := range s.data.Instances {
+			if inst.ID == id {
+				found = true
+				continue
+			}
+			filtered = append(filtered, inst)
 		}
-		filtered = append(filtered, inst)
-	}
-	if !found {
-		return fmt.Errorf("servidor no encontrado: %s", id)
-	}
-	s.data.Instances = filtered
-	return s.saveLocked()
+		if !found {
+			return fmt.Errorf("servidor no encontrado: %s", id)
+		}
+		s.data.Instances = filtered
+		return s.saveLocked()
+	})
 }
 
 // Restore re-inserts a previously deleted ServerInstance preserving its original ID.
 func (s *Store) Restore(inst model.ServerInstance) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, existing := range s.data.Instances {
-		if existing.ID == inst.ID {
-			return nil
+	return s.withWriteLock(func() error {
+		for _, existing := range s.data.Instances {
+			if existing.ID == inst.ID {
+				return nil
+			}
 		}
-	}
-	sanitizeInstance(&inst)
-	s.data.Instances = append(s.data.Instances, inst)
-	return s.saveLocked()
+		sanitizeInstance(&inst)
+		s.data.Instances = append(s.data.Instances, inst)
+		return s.saveLocked()
+	})
 }
 
 // DetectExistingServer inspects a folder to auto-fill type, version, and launch mode when importing.

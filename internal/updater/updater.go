@@ -18,15 +18,15 @@ import (
 	"sync"
 	"time"
 
-	"minecraft-server-manager/internal/backup"
-	"minecraft-server-manager/internal/downloader"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/safenet"
-	"minecraft-server-manager/internal/version"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/backup"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/buildinfo"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/downloader"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safenet"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/version"
 )
 
-// AppVersion holds the running CraftDeck build version (overridden via -ldflags in release builds).
-var AppVersion = "4.2.1"
+// AppVersion is kept as a read-only alias source in buildinfo.Version for release tooling.
 
 const (
 	craftDeckUpdatesAPI = "https://craftdeck.space/api/updates"
@@ -295,7 +295,7 @@ func applyCraftDeckManifest(res *model.AppUpdateInfo, mf craftDeckUpdatesManifes
 	}
 	res.ReleaseNotes = mf.ReleaseNotes
 	res.ChecksumsURL = mf.ChecksumsURL
-	if version.Compare(res.LatestVersion, AppVersion) > 0 {
+	if version.Compare(res.LatestVersion, buildinfo.Version) > 0 {
 		res.HasUpdate = true
 	}
 	res.UpdateMode = "manual"
@@ -346,8 +346,8 @@ func CheckAppUpdateForChannel(ctx context.Context, channel string) model.AppUpda
 	updateCacheMu.Unlock()
 
 	res := model.AppUpdateInfo{
-		CurrentVersion: AppVersion,
-		LatestVersion:  AppVersion,
+		CurrentVersion: buildinfo.Version,
+		LatestVersion:  buildinfo.Version,
 		ReleaseURL:     "https://github.com/Th3Monarch/CraftDeck-V4/releases",
 		Channel:        normChannel,
 	}
@@ -359,7 +359,7 @@ func CheckAppUpdateForChannel(ctx context.Context, channel string) model.AppUpda
 	apiCtx, apiCancel := context.WithTimeout(ctx, 6*time.Second)
 	apiReq, err := http.NewRequestWithContext(apiCtx, http.MethodGet, apiURL, nil)
 	if err == nil {
-		apiReq.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+		apiReq.Header.Set("User-Agent", "CraftDeck/"+buildinfo.Version)
 		if apiResp, derr := client.Do(apiReq); derr == nil {
 			if apiResp.StatusCode == http.StatusOK {
 				var mf craftDeckUpdatesManifest
@@ -385,7 +385,7 @@ func CheckAppUpdateForChannel(ctx context.Context, channel string) model.AppUpda
 	if err != nil {
 		return res
 	}
-	req.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+	req.Header.Set("User-Agent", "CraftDeck/"+buildinfo.Version)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -414,7 +414,7 @@ func CheckAppUpdateForChannel(ctx context.Context, channel string) model.AppUpda
 		res.ReleaseURL = rel.HTMLURL
 	}
 	res.ReleaseNotes = rel.Body
-	if version.Compare(cleanLatest, AppVersion) > 0 {
+	if version.Compare(cleanLatest, buildinfo.Version) > 0 {
 		res.HasUpdate = true
 	}
 
@@ -454,7 +454,7 @@ func RecordAppUpdateDownload(ctx context.Context, versionStr, channel, assetKind
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+	req.Header.Set("User-Agent", "CraftDeck/"+buildinfo.Version)
 	client := newUpdateHTTPClient()
 	if resp, derr := client.Do(req); derr == nil {
 		_ = resp.Body.Close()
@@ -554,7 +554,7 @@ func downloadVerifiedAppInstallerWithClient(
 		sumCancel()
 		return "", err
 	}
-	sumReq.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+	sumReq.Header.Set("User-Agent", "CraftDeck/"+buildinfo.Version)
 	sumResp, err := client.Do(sumReq)
 	if err != nil {
 		sumCancel()
@@ -578,7 +578,7 @@ func downloadVerifiedAppInstallerWithClient(
 	if err != nil {
 		return "", err
 	}
-	dlReq.Header.Set("User-Agent", "CraftDeck/"+AppVersion)
+	dlReq.Header.Set("User-Agent", "CraftDeck/"+buildinfo.Version)
 	dlResp, err := client.Do(dlReq)
 	if err != nil {
 		return "", fmt.Errorf("error descargando instalador: %w", err)

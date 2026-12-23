@@ -21,9 +21,9 @@ import (
 	"github.com/shirou/gopsutil/v4/disk"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
-	"minecraft-server-manager/internal/craftdeckpkg"
-	"minecraft-server-manager/internal/gdrive"
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/craftdeckpkg"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/gdrive"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 // ── Portable .craftdeck Packages & Google Drive ───────────

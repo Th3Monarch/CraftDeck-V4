@@ -13,7 +13,7 @@ import (
 	"os"
 	"time"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 const (

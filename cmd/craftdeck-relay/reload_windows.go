@@ -5,7 +5,7 @@
 
 package main
 
-import "minecraft-server-manager/internal/connect"
+import "github.com/Th3Monarch/CraftDeck-V4/v4/internal/connect"
 
 func startTokenReloadListener(_ *connect.NativeRelayServer) func() {
 	return func() {}

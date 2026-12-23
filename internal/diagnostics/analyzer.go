@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/version"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/version"
 )
 
 var (
@@ -339,6 +339,24 @@ func trimLine(s string) string {
 		return s[:160] + "..."
 	}
 	return s
+}
+
+// AnalyzeServer inspects console lines (and crash reports when stopped) and reconciles Java mismatch issues.
+func AnalyzeServer(lines []model.ConsoleLine, mcVersion, serverDir string, running bool, checkJava func() model.JavaCheckResult) []model.DiagnosticIssue {
+	crashDir := serverDir
+	if running {
+		crashDir = ""
+	}
+	issues := Analyze(lines, mcVersion, crashDir)
+	if checkJava != nil {
+		for _, iss := range issues {
+			if iss.ID == "java_version_mismatch" {
+				issues = ReconcileJavaMismatch(issues, checkJava())
+				break
+			}
+		}
+	}
+	return issues
 }
 
 func readLatestCrashReport(serverDir string) string {

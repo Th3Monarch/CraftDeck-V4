@@ -13,8 +13,8 @@ import (
 	"errors"
 	"time"
 
-	"minecraft-server-manager/internal/backup"
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/backup"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 // ── Backups ───────────────────────────────────────────────

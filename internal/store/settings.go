@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +12,11 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/paths"
-	"minecraft-server-manager/internal/safefs"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/paths"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safefs"
 )
 
 const SettingsSchemaVersion = 8
@@ -46,9 +49,14 @@ type ThemeExportProfile struct {
 
 // SettingsStore persists global app settings (theme, language, appearance, alerts, tray, updates).
 type SettingsStore struct {
-	mu       sync.RWMutex
-	filePath string
-	settings model.AppSettings
+	mu                 sync.RWMutex
+	filePath           string
+	readOnly           bool
+	lockTimeout        time.Duration
+	lastHash           [32]byte
+	hasFile            bool
+	newerSchemaVersion int
+	settings           model.AppSettings
 }
 
 // DefaultSettingsPath returns the platform config path for settings.json.
@@ -100,13 +108,31 @@ func DefaultSettings() model.AppSettings {
 	}
 }
 
-// NewSettingsStore opens or initializes SettingsStore.
-func NewSettingsStore(filePath string) *SettingsStore {
+// OpenSettingsStore opens SettingsStore returning any IO or JSON parse error.
+// When readOnly is true, no migration write, .bak backup, or .lock file is ever created.
+func OpenSettingsStore(filePath string, readOnly bool) (*SettingsStore, error) {
 	ss := &SettingsStore{
-		filePath: filePath,
-		settings: DefaultSettings(),
+		filePath:    filePath,
+		readOnly:    readOnly,
+		lockTimeout: defaultLockTimeout,
+		settings:    DefaultSettings(),
 	}
-	_ = ss.load()
+	if err := ss.loadFromDiskLocked(!readOnly); err != nil {
+		return nil, err
+	}
+	return ss, nil
+}
+
+// NewSettingsStore opens or initializes SettingsStore (falling back to defaults on error).
+func NewSettingsStore(filePath string) *SettingsStore {
+	ss, err := OpenSettingsStore(filePath, false)
+	if err != nil {
+		return &SettingsStore{
+			filePath:    filePath,
+			lockTimeout: defaultLockTimeout,
+			settings:    DefaultSettings(),
+		}
+	}
 	return ss
 }
 
@@ -387,10 +413,21 @@ func SanitizeLoopbackURL(raw string) string {
 	return u.String()
 }
 
-func (ss *SettingsStore) load() error {
-	raw, err := os.ReadFile(ss.filePath)
+func (ss *SettingsStore) effectiveLockTimeout() time.Duration {
+	if ss.lockTimeout > 0 {
+		return ss.lockTimeout
+	}
+	return defaultLockTimeout
+}
+
+func (ss *SettingsStore) loadFromDiskLocked(allowMigrateWrite bool) error {
+	raw, err := readFileWithRetry(ss.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			ss.settings = DefaultSettings()
+			ss.hasFile = false
+			ss.lastHash = [32]byte{}
+			ss.newerSchemaVersion = 0
 			return nil
 		}
 		return err
@@ -399,18 +436,117 @@ func (ss *SettingsStore) load() error {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return err
 	}
+	migrated := false
+	if parsed.SchemaVersion > SettingsSchemaVersion {
+		// Refuse to downgrade or strip unknown fields from a newer Desktop/CLI version.
+		ss.newerSchemaVersion = parsed.SchemaVersion
+	} else {
+		ss.newerSchemaVersion = 0
+	}
+	if parsed.SchemaVersion < SettingsSchemaVersion {
+		if allowMigrateWrite && !ss.readOnly {
+			fl, lerr := safefs.AcquireFileLock(context.Background(), ss.filePath+".lock", ss.effectiveLockTimeout())
+			if lerr != nil {
+				return lerr
+			}
+			defer func() { _ = fl.Unlock() }()
+			if latestRaw, rerr := readFileWithRetry(ss.filePath); rerr == nil {
+				latestParsed := persistedSettings{AppSettings: DefaultSettings()}
+				if json.Unmarshal(latestRaw, &latestParsed) == nil {
+					raw = latestRaw
+					parsed = latestParsed
+				}
+			}
+			if parsed.SchemaVersion > SettingsSchemaVersion {
+				ss.newerSchemaVersion = parsed.SchemaVersion
+			} else if parsed.SchemaVersion < SettingsSchemaVersion {
+				bakPath := fmt.Sprintf("%s.v%d.bak", ss.filePath, parsed.SchemaVersion)
+				_ = os.WriteFile(bakPath, raw, 0o600)
+				migrated = true
+			}
+		}
+	}
 	sanitizeSettings(&parsed.AppSettings)
 	ss.settings = parsed.AppSettings
-	if parsed.SchemaVersion < SettingsSchemaVersion {
-		bakPath := fmt.Sprintf("%s.v%d.bak", ss.filePath, parsed.SchemaVersion)
-		_ = os.WriteFile(bakPath, raw, 0o600)
-		_, _ = ss.Save(ss.settings)
+	ss.lastHash = sha256.Sum256(raw)
+	ss.hasFile = true
+	if migrated {
+		_ = ss.writeLocked(ss.settings)
 	}
 	return nil
 }
 
+func (ss *SettingsStore) reloadIfChanged() {
+	raw, err := readFileWithRetry(ss.filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			ss.mu.RLock()
+			hadFile := ss.hasFile
+			ss.mu.RUnlock()
+			if hadFile {
+				ss.mu.Lock()
+				if _, serr := os.Stat(ss.filePath); errors.Is(serr, os.ErrNotExist) {
+					ss.settings = DefaultSettings()
+					ss.hasFile = false
+					ss.lastHash = [32]byte{}
+				}
+				ss.mu.Unlock()
+			}
+		}
+		return
+	}
+	sum := sha256.Sum256(raw)
+
+	ss.mu.RLock()
+	unchanged := ss.hasFile && sum == ss.lastHash
+	ss.mu.RUnlock()
+	if unchanged {
+		return
+	}
+
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.hasFile && sum == ss.lastHash {
+		return
+	}
+	parsed := persistedSettings{AppSettings: DefaultSettings()}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return
+	}
+	if parsed.SchemaVersion > SettingsSchemaVersion {
+		ss.newerSchemaVersion = parsed.SchemaVersion
+	} else {
+		ss.newerSchemaVersion = 0
+	}
+	sanitizeSettings(&parsed.AppSettings)
+	ss.settings = parsed.AppSettings
+	ss.lastHash = sum
+	ss.hasFile = true
+}
+
+func (ss *SettingsStore) withWriteLock(fn func() error) error {
+	if ss.readOnly {
+		return errors.New("settings store is read-only")
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	fl, err := safefs.AcquireFileLock(context.Background(), ss.filePath+".lock", ss.effectiveLockTimeout())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fl.Unlock() }()
+	if lerr := ss.loadFromDiskLocked(false); lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+		return lerr
+	}
+	if ss.newerSchemaVersion > SettingsSchemaVersion {
+		return fmt.Errorf("%w: settings.json schemaVersion %d exceeds supported %d", ErrUnsupportedSchema, ss.newerSchemaVersion, SettingsSchemaVersion)
+	}
+	return fn()
+}
+
 // Get returns current global settings.
 func (ss *SettingsStore) Get() model.AppSettings {
+	ss.reloadIfChanged()
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
 	return cloneAppSettings(ss.settings)
@@ -455,34 +591,42 @@ func (ss *SettingsStore) writeLocked(next model.AppSettings) error {
 		return err
 	}
 	_ = safefs.RestrictPrivatePath(ss.filePath, false)
+	ss.lastHash = sha256.Sum256(raw)
+	ss.hasFile = true
 	return nil
 }
 
 // Save validates and persists updated settings.
 func (ss *SettingsStore) Save(next model.AppSettings) (model.AppSettings, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	var saved model.AppSettings
+	err := ss.withWriteLock(func() error {
+		if len(next.Profiles) == 0 && len(ss.settings.Profiles) > 0 {
+			next.Profiles = cloneProfiles(ss.settings.Profiles)
+			next.ActiveProfileID = ss.settings.ActiveProfileID
+		} else {
+			next.Profiles = cloneProfiles(next.Profiles)
+		}
 
-	if len(next.Profiles) == 0 && len(ss.settings.Profiles) > 0 {
-		next.Profiles = cloneProfiles(ss.settings.Profiles)
-		next.ActiveProfileID = ss.settings.ActiveProfileID
-	} else {
-		next.Profiles = cloneProfiles(next.Profiles)
+		sanitizeSettings(&next)
+
+		// Mirror top-level cosmetic/language/alert/macro/nickname fields into the active profile.
+		if idx := findProfileIndex(next.Profiles, next.ActiveProfileID); idx >= 0 {
+			next.Profiles[idx].Prefs = extractProfilePrefs(next)
+			next.Profiles[idx].MinecraftNick = strings.TrimSpace(next.UserNickname)
+		}
+
+		if err := ss.writeLocked(next); err != nil {
+			saved = cloneAppSettings(ss.settings)
+			return err
+		}
+		ss.settings = next
+		saved = cloneAppSettings(ss.settings)
+		return nil
+	})
+	if err != nil {
+		return saved, err
 	}
-
-	sanitizeSettings(&next)
-
-	// Mirror top-level cosmetic/language/alert/macro/nickname fields into the active profile.
-	if idx := findProfileIndex(next.Profiles, next.ActiveProfileID); idx >= 0 {
-		next.Profiles[idx].Prefs = extractProfilePrefs(next)
-		next.Profiles[idx].MinecraftNick = strings.TrimSpace(next.UserNickname)
-	}
-
-	if err := ss.writeLocked(next); err != nil {
-		return ss.settings, err
-	}
-	ss.settings = next
-	return cloneAppSettings(ss.settings), nil
+	return saved, nil
 }
 
 // ExportThemeProfileJSON builds a portable JSON profile containing appearance settings.

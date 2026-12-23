@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"strings"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 var geyserMCVersionRe = regexp.MustCompile(`(?:\b1\.\d{1,2}(?:\.\d{1,2})?\b|\b2[5-9]\.\d{1,2}(?:\.\d{1,2})?\b)`)

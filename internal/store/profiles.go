@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 const (
@@ -382,19 +382,26 @@ func findProfileIndex(profiles []model.WorkspaceProfile, id string) int {
 
 // EnsureProfilesReady ensures at least one valid workspace profile exists and persists it if migrated.
 func (ss *SettingsStore) EnsureProfilesReady() string {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	beforeLen := len(ss.settings.Profiles)
-	beforeActive := ss.settings.ActiveProfileID
-	ensureProfilesInSettings(&ss.settings)
-	if beforeLen != len(ss.settings.Profiles) || beforeActive != ss.settings.ActiveProfileID {
-		_ = ss.writeLocked(ss.settings)
+	var active string
+	_ = ss.withWriteLock(func() error {
+		beforeLen := len(ss.settings.Profiles)
+		beforeActive := ss.settings.ActiveProfileID
+		ensureProfilesInSettings(&ss.settings)
+		if beforeLen != len(ss.settings.Profiles) || beforeActive != ss.settings.ActiveProfileID {
+			_ = ss.writeLocked(ss.settings)
+		}
+		active = ss.settings.ActiveProfileID
+		return nil
+	})
+	if active == "" {
+		return ss.ActiveProfileID()
 	}
-	return ss.settings.ActiveProfileID
+	return active
 }
 
 // ActiveProfileID returns the ID of the currently selected workspace profile.
 func (ss *SettingsStore) ActiveProfileID() string {
+	ss.reloadIfChanged()
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
 	return ss.settings.ActiveProfileID
@@ -402,178 +409,205 @@ func (ss *SettingsStore) ActiveProfileID() string {
 
 // SwitchProfile snapshots the outgoing profile's prefs, activates profileID, and applies its prefs.
 func (ss *SettingsStore) SwitchProfile(profileID string) (model.WorkspaceProfile, model.AppSettings, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	var outProf model.WorkspaceProfile
+	var outSettings model.AppSettings
+	err := ss.withWriteLock(func() error {
+		ensureProfilesInSettings(&ss.settings)
+		next := ss.settings
+		next.Profiles = cloneProfiles(ss.settings.Profiles)
 
-	ensureProfilesInSettings(&ss.settings)
-	next := ss.settings
-	next.Profiles = cloneProfiles(ss.settings.Profiles)
+		targetIdx := findProfileIndex(next.Profiles, strings.TrimSpace(profileID))
+		if targetIdx < 0 {
+			outSettings = cloneAppSettings(ss.settings)
+			return fmt.Errorf("perfil no encontrado: %s", profileID)
+		}
 
-	targetIdx := findProfileIndex(next.Profiles, strings.TrimSpace(profileID))
-	if targetIdx < 0 {
-		return model.WorkspaceProfile{}, ss.settings, fmt.Errorf("perfil no encontrado: %s", profileID)
-	}
+		// Snapshot current top-level preferences into the currently active profile before switching away.
+		if oldIdx := findProfileIndex(next.Profiles, next.ActiveProfileID); oldIdx >= 0 {
+			next.Profiles[oldIdx].Prefs = extractProfilePrefs(next)
+			next.Profiles[oldIdx].MinecraftNick = strings.TrimSpace(next.UserNickname)
+		}
 
-	// Snapshot current top-level preferences into the currently active profile before switching away.
-	if oldIdx := findProfileIndex(next.Profiles, next.ActiveProfileID); oldIdx >= 0 {
-		next.Profiles[oldIdx].Prefs = extractProfilePrefs(next)
-		next.Profiles[oldIdx].MinecraftNick = strings.TrimSpace(next.UserNickname)
-	}
+		now := time.Now().UTC().Format(time.RFC3339)
+		next.ActiveProfileID = next.Profiles[targetIdx].ID
+		next.Profiles[targetIdx].LastUsedAt = now
+		applyProfilePrefs(&next, next.Profiles[targetIdx].Prefs, next.Profiles[targetIdx].MinecraftNick)
+		sanitizeSettings(&next)
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	next.ActiveProfileID = next.Profiles[targetIdx].ID
-	next.Profiles[targetIdx].LastUsedAt = now
-	applyProfilePrefs(&next, next.Profiles[targetIdx].Prefs, next.Profiles[targetIdx].MinecraftNick)
-	sanitizeSettings(&next)
-
-	if err := ss.writeLocked(next); err != nil {
-		return model.WorkspaceProfile{}, ss.settings, err
-	}
-	ss.settings = next
-	return next.Profiles[targetIdx], cloneAppSettings(next), nil
+		if err := ss.writeLocked(next); err != nil {
+			outSettings = cloneAppSettings(ss.settings)
+			return err
+		}
+		ss.settings = next
+		outProf = next.Profiles[targetIdx]
+		outSettings = cloneAppSettings(next)
+		return nil
+	})
+	return outProf, outSettings, err
 }
 
 // CreateProfile adds a new workspace sub-profile (up to MaxWorkspaceProfiles).
 func (ss *SettingsStore) CreateProfile(req model.CreateWorkspaceProfileRequest) (model.WorkspaceProfile, model.AppSettings, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	var outProf model.WorkspaceProfile
+	var outSettings model.AppSettings
+	err := ss.withWriteLock(func() error {
+		ensureProfilesInSettings(&ss.settings)
+		name := clampUTF8(strings.TrimSpace(req.Name), 24)
+		if name == "" {
+			outSettings = cloneAppSettings(ss.settings)
+			return errors.New("escribe un nombre para el perfil")
+		}
+		if len(ss.settings.Profiles) >= MaxWorkspaceProfiles {
+			outSettings = cloneAppSettings(ss.settings)
+			return fmt.Errorf("máximo %d perfiles permitidos", MaxWorkspaceProfiles)
+		}
 
-	ensureProfilesInSettings(&ss.settings)
-	name := clampUTF8(strings.TrimSpace(req.Name), 24)
-	if name == "" {
-		return model.WorkspaceProfile{}, ss.settings, errors.New("escribe un nombre para el perfil")
-	}
-	if len(ss.settings.Profiles) >= MaxWorkspaceProfiles {
-		return model.WorkspaceProfile{}, ss.settings, fmt.Errorf("máximo %d perfiles permitidos", MaxWorkspaceProfiles)
-	}
+		next := ss.settings
+		next.Profiles = cloneProfiles(ss.settings.Profiles)
 
-	next := ss.settings
-	next.Profiles = cloneProfiles(ss.settings.Profiles)
+		defaults := DefaultSettings()
+		prefs := extractProfilePrefs(defaults)
+		if strings.TrimSpace(req.Theme) != "" {
+			prefs.Theme = strings.TrimSpace(req.Theme)
+		}
+		if strings.TrimSpace(req.Language) != "" {
+			prefs.Language = strings.TrimSpace(req.Language)
+		} else if next.Language != "" {
+			prefs.Language = next.Language
+		}
 
-	defaults := DefaultSettings()
-	prefs := extractProfilePrefs(defaults)
-	if strings.TrimSpace(req.Theme) != "" {
-		prefs.Theme = strings.TrimSpace(req.Theme)
-	}
-	if strings.TrimSpace(req.Language) != "" {
-		prefs.Language = strings.TrimSpace(req.Language)
-	} else if next.Language != "" {
-		prefs.Language = next.Language
-	}
+		now := time.Now().UTC().Format(time.RFC3339)
+		prof := model.WorkspaceProfile{
+			ID:            generateProfileID(),
+			Name:          name,
+			Avatar:        req.Avatar,
+			AccentColor:   req.AccentColor,
+			MinecraftNick: req.MinecraftNick,
+			IsOwner:       false,
+			CreatedAt:     now,
+			LastUsedAt:    now,
+			Prefs:         prefs,
+		}
+		sanitizeWorkspaceProfile(&prof, next)
+		next.Profiles = append(next.Profiles, prof)
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	prof := model.WorkspaceProfile{
-		ID:            generateProfileID(),
-		Name:          name,
-		Avatar:        req.Avatar,
-		AccentColor:   req.AccentColor,
-		MinecraftNick: req.MinecraftNick,
-		IsOwner:       false,
-		CreatedAt:     now,
-		LastUsedAt:    now,
-		Prefs:         prefs,
-	}
-	sanitizeWorkspaceProfile(&prof, next)
-	next.Profiles = append(next.Profiles, prof)
-
-	if err := ss.writeLocked(next); err != nil {
-		return model.WorkspaceProfile{}, ss.settings, err
-	}
-	ss.settings = next
-	return prof, cloneAppSettings(next), nil
+		if err := ss.writeLocked(next); err != nil {
+			outSettings = cloneAppSettings(ss.settings)
+			return err
+		}
+		ss.settings = next
+		outProf = prof
+		outSettings = cloneAppSettings(next)
+		return nil
+	})
+	return outProf, outSettings, err
 }
 
 // UpdateProfile edits an existing profile's display metadata (name, avatar, accent, Minecraft nick).
 func (ss *SettingsStore) UpdateProfile(req model.UpdateWorkspaceProfileRequest) (model.WorkspaceProfile, model.AppSettings, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	var outProf model.WorkspaceProfile
+	var outSettings model.AppSettings
+	err := ss.withWriteLock(func() error {
+		ensureProfilesInSettings(&ss.settings)
+		next := ss.settings
+		next.Profiles = cloneProfiles(ss.settings.Profiles)
 
-	ensureProfilesInSettings(&ss.settings)
-	next := ss.settings
-	next.Profiles = cloneProfiles(ss.settings.Profiles)
+		idx := findProfileIndex(next.Profiles, strings.TrimSpace(req.ID))
+		if idx < 0 {
+			outSettings = cloneAppSettings(ss.settings)
+			return fmt.Errorf("perfil no encontrado: %s", req.ID)
+		}
+		if strings.TrimSpace(req.Name) == "" {
+			outSettings = cloneAppSettings(ss.settings)
+			return errors.New("el nombre del perfil no puede estar vacío")
+		}
 
-	idx := findProfileIndex(next.Profiles, strings.TrimSpace(req.ID))
-	if idx < 0 {
-		return model.WorkspaceProfile{}, ss.settings, fmt.Errorf("perfil no encontrado: %s", req.ID)
-	}
-	if strings.TrimSpace(req.Name) == "" {
-		return model.WorkspaceProfile{}, ss.settings, errors.New("el nombre del perfil no puede estar vacío")
-	}
+		p := next.Profiles[idx]
+		p.Name = req.Name
+		p.Avatar = req.Avatar
+		p.AccentColor = req.AccentColor
+		p.MinecraftNick = req.MinecraftNick
+		sanitizeWorkspaceProfile(&p, next)
+		next.Profiles[idx] = p
 
-	p := next.Profiles[idx]
-	p.Name = req.Name
-	p.Avatar = req.Avatar
-	p.AccentColor = req.AccentColor
-	p.MinecraftNick = req.MinecraftNick
-	sanitizeWorkspaceProfile(&p, next)
-	next.Profiles[idx] = p
+		if next.ActiveProfileID == p.ID {
+			next.UserNickname = p.MinecraftNick
+		}
 
-	if next.ActiveProfileID == p.ID {
-		next.UserNickname = p.MinecraftNick
-	}
-
-	if err := ss.writeLocked(next); err != nil {
-		return model.WorkspaceProfile{}, ss.settings, err
-	}
-	ss.settings = next
-	return p, cloneAppSettings(next), nil
+		if err := ss.writeLocked(next); err != nil {
+			outSettings = cloneAppSettings(ss.settings)
+			return err
+		}
+		ss.settings = next
+		outProf = p
+		outSettings = cloneAppSettings(next)
+		return nil
+	})
+	return outProf, outSettings, err
 }
 
 // DeleteProfile removes a profile (requires at least 1 remaining) and returns the fallback profile ID.
 func (ss *SettingsStore) DeleteProfile(profileID string) (string, model.AppSettings, error) {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-
-	ensureProfilesInSettings(&ss.settings)
-	if len(ss.settings.Profiles) <= 1 {
-		return "", ss.settings, errors.New("debe existir al menos un perfil")
-	}
-
-	targetID := strings.TrimSpace(profileID)
-	idx := findProfileIndex(ss.settings.Profiles, targetID)
-	if idx < 0 {
-		return "", ss.settings, fmt.Errorf("perfil no encontrado: %s", profileID)
-	}
-
-	next := ss.settings
-	orig := cloneProfiles(ss.settings.Profiles)
-	filtered := make([]model.WorkspaceProfile, 0, len(orig)-1)
-	hasOwner := false
-	for _, p := range orig {
-		if p.ID == targetID {
-			continue
+	var fallbackID string
+	var outSettings model.AppSettings
+	err := ss.withWriteLock(func() error {
+		ensureProfilesInSettings(&ss.settings)
+		if len(ss.settings.Profiles) <= 1 {
+			outSettings = cloneAppSettings(ss.settings)
+			return errors.New("debe existir al menos un perfil")
 		}
-		if p.IsOwner {
-			hasOwner = true
-		}
-		filtered = append(filtered, p)
-	}
-	if !hasOwner {
-		filtered[0].IsOwner = true
-	}
 
-	fallbackID := filtered[0].ID
-	for _, p := range filtered {
-		if p.IsOwner {
-			fallbackID = p.ID
-			break
+		targetID := strings.TrimSpace(profileID)
+		idx := findProfileIndex(ss.settings.Profiles, targetID)
+		if idx < 0 {
+			outSettings = cloneAppSettings(ss.settings)
+			return fmt.Errorf("perfil no encontrado: %s", profileID)
 		}
-	}
 
-	next.Profiles = filtered
-	if next.ActiveProfileID == targetID {
-		next.ActiveProfileID = fallbackID
-		if fIdx := findProfileIndex(next.Profiles, fallbackID); fIdx >= 0 {
-			applyProfilePrefs(&next, next.Profiles[fIdx].Prefs, next.Profiles[fIdx].MinecraftNick)
+		next := ss.settings
+		orig := cloneProfiles(ss.settings.Profiles)
+		filtered := make([]model.WorkspaceProfile, 0, len(orig)-1)
+		hasOwner := false
+		for _, p := range orig {
+			if p.ID == targetID {
+				continue
+			}
+			if p.IsOwner {
+				hasOwner = true
+			}
+			filtered = append(filtered, p)
 		}
-		sanitizeSettings(&next)
-	}
+		if !hasOwner {
+			filtered[0].IsOwner = true
+		}
 
-	if err := ss.writeLocked(next); err != nil {
-		return "", ss.settings, err
-	}
-	ss.settings = next
-	return fallbackID, cloneAppSettings(next), nil
+		fb := filtered[0].ID
+		for _, p := range filtered {
+			if p.IsOwner {
+				fb = p.ID
+				break
+			}
+		}
+
+		next.Profiles = filtered
+		if next.ActiveProfileID == targetID {
+			next.ActiveProfileID = fb
+			if fIdx := findProfileIndex(next.Profiles, fb); fIdx >= 0 {
+				applyProfilePrefs(&next, next.Profiles[fIdx].Prefs, next.Profiles[fIdx].MinecraftNick)
+			}
+			sanitizeSettings(&next)
+		}
+
+		if err := ss.writeLocked(next); err != nil {
+			outSettings = cloneAppSettings(ss.settings)
+			return err
+		}
+		ss.settings = next
+		fallbackID = fb
+		outSettings = cloneAppSettings(next)
+		return nil
+	})
+	return fallbackID, outSettings, err
 }
 
 func cloneAppSettings(s model.AppSettings) model.AppSettings {

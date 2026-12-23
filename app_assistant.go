@@ -19,9 +19,9 @@ import (
 	"strings"
 	"time"
 
-	"minecraft-server-manager/internal/assistant"
-	"minecraft-server-manager/internal/craftdeckpkg"
-	"minecraft-server-manager/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/assistant"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/craftdeckpkg"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
 )
 
 // ── Lightweight AI Assistant (Cloudflare Workers AI + Instant Guide) ──

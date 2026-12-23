@@ -18,9 +18,9 @@ import (
 
 	"github.com/shirou/gopsutil/v4/disk"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/safefs"
-	"minecraft-server-manager/internal/serverfiles"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safefs"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/serverfiles"
 )
 
 const (

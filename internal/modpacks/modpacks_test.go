@@ -16,10 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minecraft-server-manager/internal/curseforge"
-	"minecraft-server-manager/internal/downloader"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/modrinth"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/curseforge"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/downloader"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/modrinth"
 )
 
 func buildTestZip(t *testing.T, path string, entries map[string][]byte) {

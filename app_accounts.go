@@ -14,10 +14,10 @@ import (
 	"errors"
 	"strings"
 
-	"minecraft-server-manager/internal/account"
-	"minecraft-server-manager/internal/discord"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/updater"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/account"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/discord"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/updater"
 )
 
 // ── Discord Profile (OAuth2 PKCE) & Rich Presence (IPC) ──

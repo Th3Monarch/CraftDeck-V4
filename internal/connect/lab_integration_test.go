@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"minecraft-server-manager/internal/downloader"
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/modrinth"
-	"minecraft-server-manager/internal/runner"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/downloader"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/modrinth"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/runner"
 )
 
 // TestLivePaperGeyserLab runs ONLY when LIVE_PAPER_LAB=1.

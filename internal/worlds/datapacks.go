@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/serverfiles"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/serverfiles"
 )
 
 const (

@@ -15,10 +15,10 @@ import (
 	"strconv"
 	"strings"
 
-	"minecraft-server-manager/internal/model"
-	"minecraft-server-manager/internal/safenet"
-	"minecraft-server-manager/internal/store"
-	"minecraft-server-manager/internal/version"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/model"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/safenet"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/store"
+	"github.com/Th3Monarch/CraftDeck-V4/v4/internal/version"
 )
 
 const (
