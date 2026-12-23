@@ -82,6 +82,11 @@ func DetectAllIn(runtimesDir string) []model.JavaInstallation {
 	managedLower := ""
 	if managedDir != "" {
 		if absM, err := filepath.Abs(managedDir); err == nil {
+			if runtime.GOOS != "windows" {
+				if resolved, rerr := filepath.EvalSymlinks(absM); rerr == nil {
+					absM = resolved
+				}
+			}
 			managedLower = strings.ToLower(absM)
 		}
 		if entries, err := os.ReadDir(managedDir); err == nil {

@@ -206,7 +206,13 @@ func TestStartWithExtraArgsUsesConfiguredRuntimesDir(t *testing.T) {
 
 	res := checkJavaForLaunch("1.21.4", "", mgr.RuntimesDir())
 	globalPrefix := strings.ToLower(filepath.Join(globalHome, "runtimes"))
+	if resolved, rerr := filepath.EvalSymlinks(filepath.Join(globalHome, "runtimes")); rerr == nil {
+		globalPrefix = strings.ToLower(resolved)
+	}
 	localPrefix := strings.ToLower(isolated)
+	if resolved, rerr := filepath.EvalSymlinks(isolated); rerr == nil {
+		localPrefix = strings.ToLower(resolved)
+	}
 	sawLocal := false
 	for _, inst := range res.Installations {
 		low := strings.ToLower(inst.Path)
