@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -257,13 +258,44 @@ func (a *App) SystemInfo(ctx context.Context) (SystemInfo, error) {
 	}
 	info := a.engine.SystemInfo()
 	return SystemInfo{
-		CoreVersion:      info.AppVersion,
+		CoreVersion:      resolveCoreVersion(info.AppVersion),
 		TotalRAMMB:       info.TotalRAMMB,
 		RecommendedMaxMB: info.RecommendedMaxMB,
 		ServersDir:       info.DefaultBaseDir,
 		Platform:         info.Platform,
 		Arch:             runtime.GOARCH,
 	}, nil
+}
+
+const coreModulePath = "github.com/Th3Monarch/CraftDeck-V4/v4"
+
+func resolveCoreVersion(fallback string) string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return fallback
+	}
+	return coreVersionFromBuildInfo(bi, fallback)
+}
+
+func coreVersionFromBuildInfo(bi *debug.BuildInfo, fallback string) string {
+	if bi == nil || bi.Main.Path == coreModulePath {
+		return fallback
+	}
+	for _, dep := range bi.Deps {
+		if dep.Path != coreModulePath {
+			continue
+		}
+		v := dep.Version
+		if dep.Replace != nil {
+			v = dep.Replace.Version
+		}
+		v = strings.TrimSpace(v)
+		if v == "" || v == "(devel)" {
+			return fallback
+		}
+		return strings.TrimPrefix(v, "v")
+	}
+	return fallback
 }
 
 func (a *App) emit(ev Event) {
