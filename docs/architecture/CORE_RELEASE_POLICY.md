@@ -13,6 +13,8 @@ This repository (`github.com/Th3Monarch/CraftDeck-V4/v4`) hosts both **CraftDeck
 | **Desktop `wails.json` `productVersion`** | `4.2.1` | Remains `4.2.1` | Bumped to `4.3.0` |
 | **Desktop updater (`/releases/latest`)** | Tracks `v4.2.1` | **Untouched** (no Desktop release created) | Tracks `v4.3.0` (`prerelease: false`) |
 
+> **Local `replace` / `go.work` consumers:** when an external consumer builds against a local path `replace` (or an unversioned `go.work` checkout whose build info reports `""` or `"(devel)"`), `SystemInfo.CoreVersion` appends `-dev` (e.g. `4.2.1-dev`) so local builds are never mistaken for published releases. Desktop itself always continues reporting `4.2.1`.
+
 ## 2. Pipeline Separation Matrix
 
 | Git Event / Ref | `release.yml` (Desktop) | `core-ci.yml` (Go Core) | `releases/latest` |
