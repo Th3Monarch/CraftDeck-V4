@@ -282,20 +282,40 @@ func coreVersionFromBuildInfo(bi *debug.BuildInfo, fallback string) string {
 		return fallback
 	}
 	for _, dep := range bi.Deps {
-		if dep.Path != coreModulePath {
+		if dep == nil || dep.Path != coreModulePath {
 			continue
 		}
-		v := dep.Version
 		if dep.Replace != nil {
-			v = dep.Replace.Version
+			rv := strings.TrimSpace(dep.Replace.Version)
+			if rv == "" || rv == "(devel)" {
+				return devCoreVersion(fallback)
+			}
+			return strings.TrimPrefix(rv, "v")
 		}
-		v = strings.TrimSpace(v)
-		if v == "" || v == "(devel)" {
+		v := strings.TrimSpace(dep.Version)
+		if v == "(devel)" {
+			return devCoreVersion(fallback)
+		}
+		if v == "" {
 			return fallback
 		}
 		return strings.TrimPrefix(v, "v")
 	}
 	return fallback
+}
+
+func devCoreVersion(fallback string) string {
+	fb := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(fallback), "v"))
+	if fb == "" {
+		return "devel"
+	}
+	if strings.HasSuffix(fb, "-dev") || strings.HasSuffix(fb, ".dev") {
+		return fb
+	}
+	if strings.Contains(fb, "-") {
+		return fb + ".dev"
+	}
+	return fb + "-dev"
 }
 
 func (a *App) emit(ev Event) {
